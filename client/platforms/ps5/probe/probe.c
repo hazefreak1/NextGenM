@@ -985,6 +985,18 @@ static void cmd_pwatch(pid_t pid, uint64_t addr, uint64_t timeout_ms, uint64_t l
         if (w == pid && WIFSTOPPED(st)) {
             int sig = WSTOPSIG(st);
             struct ptrace_lwpinfo li;
+            static int dbg;
+            memset(&li, 0, sizeof(li));
+            if (sig != SIGSTOP && dbg < 12) {
+                int lr = sys_ptrace(PT_LWPINFO, pid, (caddr_t)&li, sizeof(li));
+                struct reg r0;
+                memset(&r0, 0, sizeof(r0));
+                sys_ptrace(PT_GETREGS, li.pl_lwpid, (caddr_t)&r0, 0);
+                out("info stop sig %d lwpinfo %d tid %d flags %x si_signo %d si_addr %llx rip %llx\n", sig, lr,
+                    (int)li.pl_lwpid, li.pl_flags, li.pl_siginfo.si_signo, (unsigned long long)li.pl_siginfo.si_addr,
+                    (unsigned long long)r0.r_rip);
+                dbg++;
+            }
             if ((sig == SIGSEGV || sig == SIGBUS) && sys_ptrace(PT_LWPINFO, pid, (caddr_t)&li, sizeof(li)) == 0 &&
                 (li.pl_flags & PL_FLAG_SI)) {
                 uint64_t fa = (uint64_t)li.pl_siginfo.si_addr;
