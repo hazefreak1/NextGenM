@@ -2,6 +2,8 @@
 
 Lädt NextGenM als Payload auf einer gejailbreakten PS5, während GTA VI läuft.
 
+> **Inoffiziell – nicht mit Rockstar Games oder Take-Two Interactive verbunden.** Du brauchst deine eigene, legal gekaufte Kopie von GTA VI. Wir rufen nicht dazu auf, sich das Spiel illegal zu besorgen, und verbreiten keine Spieldateien.
+
 ## Stand
 
 | Teil | Status |

@@ -3,8 +3,13 @@
 **Eine offene Multiplayer-Plattform für GTA VI – im Stil von FiveM.**
 Jeder kann einen eigenen Server (z. B. auf einem Ubuntu-VPS) betreiben; Spieler treten über „Online Modus“ im Hauptmenü bei und sind gemeinsam in derselben Welt.
 
-> Inoffizielles Community-Projekt. Nicht mit Rockstar Games oder Take-Two Interactive verbunden.
-> Es werden keine Spieldateien verbreitet. Du brauchst eine eigene, legal erworbene Kopie des Spiels.
+> [!CAUTION]
+> ## ⚠️ Inoffizielles Fan-Projekt – nicht von Rockstar Games
+> - **NextGenM ist in keiner Weise mit Rockstar Games, Take-Two Interactive oder deren Partnern verbunden, wird nicht von ihnen unterstützt und ist nicht von ihnen genehmigt.** „Grand Theft Auto“, „GTA“ und „GTA VI“ sind Marken von Take-Two Interactive.
+> - **Wir rufen nicht dazu auf, sich das Spiel illegal zu besorgen.** Du brauchst eine **eigene, legal gekaufte** Kopie von GTA VI. Frag hier nicht nach Spielkopien, Dumps, Keys oder Download-Links – solche Anfragen werden gelöscht.
+> - **Dieses Repository enthält keine Spieldateien, keine Spiel-Assets und keinen Spielcode.** Es wird nichts davon verbreitet.
+> - Nur für Einzelspieler-Spielstände und eigene Server gedacht. Nicht mit Rockstar-Onlinediensten benutzen, nicht zum Schummeln oder um anderen zu schaden.
+> - Benutzung auf eigenes Risiko: Mods können Spielstände beschädigen oder das Spiel abstürzen lassen.
 
 ## Stand (v0.1.0 – Fundament)
 
