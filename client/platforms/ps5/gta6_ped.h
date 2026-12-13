@@ -59,7 +59,7 @@ int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped);
 int gta6_vehicles_ready(int pid, const gta6_offsets *o);
 
 /* Creates a vehicle of `model` (64-bit model key) at pos facing heading
- * (radians, atan2 convention). Blocks up to about 10 s. Returns the vehicle's
+ * (radians, atan2 convention). Blocks up to about 7 s. Returns the vehicle's
  * address in the game, 0 on failure. */
 uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float heading);
 

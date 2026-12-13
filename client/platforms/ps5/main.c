@@ -37,6 +37,16 @@ static void read_line(const char *path, char *out, size_t cap) {
     fclose(f);
 }
 
+static void autoconnect_try(ngm_client *client, const char *address) {
+    char host[NGM_MAX_HOST_LEN + 1];
+    uint16_t port;
+    if (ngm_parse_address(address, host, sizeof(host), &port) == NGM_OK &&
+        ngm_client_connect(client, host, port, now_ms()) == NGM_OK)
+        printf("[NextGenM] autoconnect to %s:%u\n", host, (unsigned)port);
+    else
+        printf("[NextGenM] autoconnect.txt: %s\n", ngm_client_last_error(client));
+}
+
 int main(void) {
     ngm_game_api api;
     ngm_client_config cfg;
@@ -78,18 +88,16 @@ int main(void) {
            hooks == NGM_OK ? "active" : "not yet (autoconnect only)");
 
     read_line(NGM_AUTOCONNECT_FILE, autoconnect, sizeof(autoconnect));
-    if (autoconnect[0]) {
-        char host[NGM_MAX_HOST_LEN + 1];
-        uint16_t port;
-        if (ngm_parse_address(autoconnect, host, sizeof(host), &port) == NGM_OK &&
-            ngm_client_connect(client, host, port, now_ms()) == NGM_OK)
-            printf("[NextGenM] autoconnect to %s:%u\n", host, (unsigned)port);
-        else
-            printf("[NextGenM] autoconnect.txt: %s\n", ngm_client_last_error(client));
-    }
+    if (autoconnect[0]) autoconnect_try(client, autoconnect);
 
     for (;;) {
         uint64_t t = now_ms();
+        static uint64_t last_try;
+        /* autoconnect: connect again after a lost connection (e.g. a game restart) */
+        if (autoconnect[0] && ngm_client_state(client) == NGM_CONN_DISCONNECTED && t - last_try >= 10000) {
+            last_try = t;
+            autoconnect_try(client, autoconnect);
+        }
         ps5_game_poll(menu, t);
         ngm_menu_update(menu, t);
         ps5_game_set_player_id(ngm_client_player_id(client));

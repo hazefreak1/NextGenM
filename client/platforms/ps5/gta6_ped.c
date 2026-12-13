@@ -353,13 +353,13 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
         set_err("queue refused the model");
     } else {
         t0 = ms_now();
-        while (ms_now() - t0 < 10000) {
+        while (ms_now() - t0 < 6000) {
             if (rd(pid, block + 16, &status, 4) != 0) break;
             if (status) break;
             usleep(20 * 1000);
         }
         if (status == 1) rd(pid, block + 8, &ped, 8);
-        else set_err(status ? "game reported a creation error" : "no answer within 10 s");
+        else set_err(status ? "game reported a creation error" : "no answer within 6 s");
     }
     {
         uint64_t a[3] = {BASE, 1, block}; /* drop our reference; the job keeps its own */

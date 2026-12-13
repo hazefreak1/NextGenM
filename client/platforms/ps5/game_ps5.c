@@ -261,14 +261,23 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
     peds_check_process();
     if (ped_of(id)) return 0;
     if (!player_in_world()) return -1; /* the core asks again with the next update */
-    for (i = 0; i < MAX_PEDS && !r; i++)
-        if (!g_peds[i].ped) r = &g_peds[i];
-    if (!r) return -1;
-    memset(r, 0, sizeof(*r));
-    r->ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
-    if (!r->ped) {
-        printf("[NextGenM] #%u %s: ped not created: %s\n", id, name, gta6_ped_error());
-        return -1; /* the core tries again on the next update */
+    { /* creating blocks the payload for seconds when the game does not answer:
+         after a failure wait before the next try, so the connection stays alive */
+        static uint64_t fail_ms[MAX_PEDS];
+        uint64_t now = mono_ms();
+        if (fail_ms[id % MAX_PEDS] && now - fail_ms[id % MAX_PEDS] < 15000) return -1;
+        fail_ms[id % MAX_PEDS] = 0;
+        for (i = 0; i < MAX_PEDS && !r; i++)
+            if (!g_peds[i].ped) r = &g_peds[i];
+        if (!r) return -1;
+        memset(r, 0, sizeof(*r));
+        r->ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
+        if (!r->ped) {
+            fail_ms[id % MAX_PEDS] = mono_ms();
+            printf("[NextGenM] #%u %s: ped not created: %s\n", id, name, gta6_ped_error());
+            g_game.last_verify_ms = 0; /* maybe the game is gone: check now */
+            return -1;
+        }
     }
     r->id = id;
     ngm_loco_reset(&r->loco);
@@ -375,7 +384,7 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s) {
         ngm_drive_cmd c;
         if (r->car && r->car_model != s->vehicle_model) car_forget(r, 1);
         if (!r->car) {
-            if (now - r->car_try_ms < 3000) return r->seated != 0;
+            if (r->car_fails && now - r->car_try_ms < 15000) return r->seated != 0;
             r->car_try_ms = now;
             r->car = gta6_veh_spawn(pid, o, s->vehicle_model, s->pos, s->heading);
             if (r->car && gta6_ped_ref(pid, o, r->car, &r->car_ref) != 0) {
