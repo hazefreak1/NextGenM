@@ -31,6 +31,9 @@ extern "C" {
 #define NGM_LOCO_ARRIVE_M 0.6f     /* standing: walk back if further off than this */
 #define NGM_LOCO_TURN_RAD 0.45f    /* standing: turn if the heading is off by more (about 25 deg) */
 #define NGM_LOCO_MAX_AGE_MS 500u   /* do not extrapolate older samples further */
+#define NGM_LOCO_STUCK_M 1.5f      /* further off than this ... */
+#define NGM_LOCO_STUCK_MS 2000u    /* ... and moved less than STUCK_MOVE_M in this time: snap */
+#define NGM_LOCO_STUCK_MOVE_M 0.3f
 
 typedef enum {
     NGM_LOCO_NONE = 0, /* leave the character alone this time */
@@ -52,6 +55,9 @@ typedef struct ngm_loco {
     uint32_t order_ms;
     int have_order;
     int was_moving;
+    float check_pos[3]; /* where the character was at check_ms (stuck detection) */
+    uint32_t check_ms;
+    int have_check;
 } ngm_loco;
 
 void ngm_loco_reset(ngm_loco *l);

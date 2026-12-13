@@ -34,7 +34,7 @@ static int finite3(const float v[3]) { return isfinite(v[0]) && isfinite(v[1]) &
 ngm_loco_action ngm_loco_step(ngm_loco *l, const float ped_pos[3], float ped_heading, const ngm_player_state *s,
                               uint32_t age_ms, uint32_t now_ms, ngm_loco_cmd *out) {
     float now_pos[3], lead[3], speed, err, age;
-    int moving, i;
+    int moving, i, stuck;
     memset(out, 0, sizeof(*out));
     out->heading = s->heading;
     if (!finite3(s->pos) || !finite3(s->vel) || !isfinite(s->heading) || !finite3(ped_pos)) return NGM_LOCO_NONE;
@@ -49,7 +49,17 @@ ngm_loco_action ngm_loco_step(ngm_loco *l, const float ped_pos[3], float ped_hea
     lead[2] = now_pos[2];
 
     err = dist2d(ped_pos, now_pos);
-    if (err > NGM_LOCO_SNAP_M || fabsf(ped_pos[2] - now_pos[2]) > NGM_LOCO_SNAP_M) {
+    stuck = 0;
+    if (err <= NGM_LOCO_STUCK_M || !l->have_check) { /* close enough, or first look: restart the watch */
+        memcpy(l->check_pos, ped_pos, sizeof(l->check_pos));
+        l->check_ms = now_ms;
+        l->have_check = 1;
+    } else if (now_ms - l->check_ms >= NGM_LOCO_STUCK_MS) {
+        stuck = dist2d(ped_pos, l->check_pos) < NGM_LOCO_STUCK_MOVE_M; /* blocked by a wall, a car, a person */
+        memcpy(l->check_pos, ped_pos, sizeof(l->check_pos));
+        l->check_ms = now_ms;
+    }
+    if (stuck || err > NGM_LOCO_SNAP_M || fabsf(ped_pos[2] - now_pos[2]) > NGM_LOCO_SNAP_M) {
         memcpy(out->target, now_pos, sizeof(now_pos));
         out->action = NGM_LOCO_SNAP;
         l->have_order = 0;

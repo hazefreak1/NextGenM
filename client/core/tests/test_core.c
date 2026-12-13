@@ -231,6 +231,24 @@ static void test_loco(void) {
     ngm_loco_reset(&l);
     CHECK(ngm_loco_step(&l, ped, -3.1f, &s, 0, 8000, &c) == NGM_LOCO_NONE);
 
+    /* stuck: 3 m off and not moving for 2 s while the player walks: snap */
+    ngm_loco_reset(&l);
+    s.heading = 0.0f;
+    s.pos[0] = 3.0f;
+    s.pos[1] = 0.0f;
+    s.vel[0] = 0.0f;
+    s.vel[1] = 1.4f;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 10000, &c) == NGM_LOCO_WALK);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 11000, &c) != NGM_LOCO_SNAP);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 12100, &c) == NGM_LOCO_SNAP);
+    /* but a character that makes progress is left to walk */
+    ngm_loco_reset(&l);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 20000, &c) == NGM_LOCO_WALK);
+    {
+        float moved[3] = {1.0f, 0.0f, 0.0f};
+        CHECK(ngm_loco_step(&l, moved, 0.0f, &s, 0, 22100, &c) != NGM_LOCO_SNAP);
+    }
+
     /* broken input is ignored */
     s.pos[1] = NAN;
     CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 9000, &c) == NGM_LOCO_NONE);
