@@ -180,6 +180,7 @@ typedef struct remote_ped {
     uint16_t id;    /* remote player id */
     gta6_ref ref;   /* script reference for natives */
     int have_ref;
+    int fails; /* orders failed in a row (log only the first) */
     ngm_loco loco;
 } remote_ped;
 
@@ -274,7 +275,11 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
     }
     if (rc != 0) { /* order not taken: try again next update */
         ngm_loco_reset(&r->loco);
-        printf("[NextGenM] #%u: order failed: %s\n", id, gta6_ped_error());
+        if (r->fails++ == 0) printf("[NextGenM] #%u: order failed: %s\n", id, gta6_ped_error());
+        g_game.last_verify_ms = 0; /* maybe the game is gone: check now */
+    } else if (r->fails) {
+        printf("[NextGenM] #%u: orders work again (%d failed)\n", id, r->fails);
+        r->fails = 0;
     }
 }
 
