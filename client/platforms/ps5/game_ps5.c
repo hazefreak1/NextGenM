@@ -42,13 +42,14 @@ typedef struct game_state {
     int pid;                     /* -1 = not found */
     const gta6_offsets *off;
     uint64_t last_search_ms;
+    uint64_t last_verify_ms;
     int have_prev;
     float prev[3];
     uint64_t prev_ms;
     float heading;
 } game_state;
 
-static game_state g_game = {-1, NULL, 0, 0, {0, 0, 0}, 0, 0};
+static game_state g_game = {-1, NULL, 0, 0, 0, {0, 0, 0}, 0, 0};
 
 static uint64_t mono_ms(void) {
     struct timespec ts;
@@ -118,6 +119,19 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
         find_game();
         if (!g_game.off) return 0;
     }
+    if (now - g_game.last_verify_ms >= 2000) {
+        /* Reading a finished game's pid can still succeed with foreign data
+         * (proven after a restart), so check the version signature again. */
+        uint64_t v = 0;
+        g_game.last_verify_ms = now;
+        if (game_read(g_game.off->sig_addr, &v, 8) != 0 || v != g_game.off->sig_value) {
+            printf("[NextGenM] game (pid %d) is gone, searching again\n", g_game.pid);
+            g_game.off = NULL;
+            g_game.pid = -1;
+            g_game.have_prev = 0;
+            return 0;
+        }
+    }
     if (game_read(g_game.off->player_pos, pos, sizeof(pos)) != 0) {
         g_game.off = NULL; /* game closed or restarted */
         g_game.have_prev = 0;
@@ -185,6 +199,13 @@ static void peds_check_process(void) {
     }
 }
 
+/* Peds can only be made while the local player is in the world (the script
+ * thread that runs our calls is idle while loading). */
+static int player_in_world(void) {
+    uint64_t ped = 0;
+    return g_game.off && game_read(g_game.off->ped.player_ped, &ped, 8) == 0 && ped != 0;
+}
+
 static remote_ped *ped_of(uint16_t id) {
     int i;
     for (i = 0; i < MAX_PEDS; i++)
@@ -199,6 +220,7 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
     if (!g_game.off) return -1;
     peds_check_process();
     if (ped_of(id)) return 0;
+    if (!player_in_world()) return -1; /* the core asks again with the next update */
     for (i = 0; i < MAX_PEDS && !r; i++)
         if (!g_peds[i].ped) r = &g_peds[i];
     if (!r) return -1;
@@ -225,7 +247,14 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
     if (!g_game.off) return;
     peds_check_process();
     r = ped_of(id);
-    if (!r) return;
+    if (!r) { /* lost with a game restart: make it again, at most every 3 s */
+        static uint64_t last_try[MAX_PEDS];
+        uint64_t now = mono_ms();
+        if (now - last_try[id % MAX_PEDS] < 3000) return;
+        last_try[id % MAX_PEDS] = now;
+        ps5_remote_spawn(user, id, "(again)", NGM_PLATFORM_UNKNOWN, s);
+        return;
+    }
     if (!r->have_ref || gta6_ped_read(g_game.pid, r->ped, pos, &heading) != 0) {
         gta6_ped_place(g_game.pid, r->ped, s->pos, s->heading);
         return;
