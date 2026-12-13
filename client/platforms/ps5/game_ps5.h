@@ -7,6 +7,10 @@
 /* Game version of the running GTA VI (e.g. 1002001), 0 if not found/unsupported. */
 uint32_t ps5_game_version(void);
 
+/* Our player id on the server (0 = not connected), so a remote player who
+ * rides in our vehicle can be seated in it. */
+void ps5_game_set_player_id(uint16_t id);
+
 /* Fills the ngm_game_api table with the PS5 implementation. */
 void ps5_game_api(ngm_game_api *api);
 

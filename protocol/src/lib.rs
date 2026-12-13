@@ -1,4 +1,4 @@
-//! NextGenM network protocol, version 1. See `docs/PROTOCOL.md`.
+//! NextGenM network protocol, version 2. See `docs/PROTOCOL.md`.
 //!
 //! The C client (`client/core/src/ngm_protocol.c`) implements the same format;
 //! CI tests both against each other.
@@ -6,12 +6,12 @@
 use std::fmt;
 
 pub const MAGIC: [u8; 2] = *b"NG";
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 pub const DEFAULT_PORT: u16 = 27450;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_PACKET: usize = 1200;
 pub const MAX_NAME_LEN: usize = 32;
-pub const MAX_SNAPSHOT_ENTRIES: usize = 32;
+pub const MAX_SNAPSHOT_ENTRIES: usize = 22;
 pub const MAX_ROSTER_ENTRIES: usize = 16;
 pub const MAX_COORD: f32 = 100_000.0;
 pub const MAX_SPEED: f32 = 1_000.0;
@@ -85,10 +85,23 @@ pub struct PlayerState {
     pub heading: f32,
     pub vel: [f32; 3],
     pub flags: u8,
+    /// Vehicle model key (0 = on foot). Only meaningful with `FLAG_IN_VEHICLE`.
+    pub vehicle_model: u64,
+    /// Player id whose vehicle this is; 0 = the sender's own vehicle (then
+    /// pos/heading/vel/pitch/roll describe that vehicle).
+    pub vehicle_owner: u16,
+    /// Seat: -1 = driver, 0.. = passenger seats.
+    pub seat: i8,
+    pub pitch: f32,
+    pub roll: f32,
 }
 
+pub const FLAG_IN_VEHICLE: u8 = 0x01;
+pub const FLAG_SPRINTING: u8 = 0x02;
+pub const FLAG_JUMPING: u8 = 0x04;
+
 impl PlayerState {
-    pub const WIRE_LEN: usize = 29;
+    pub const WIRE_LEN: usize = 48;
 
     /// True if all values are finite and inside the allowed range.
     pub fn is_valid(&self) -> bool {
@@ -100,6 +113,8 @@ impl PlayerState {
                 .iter()
                 .all(|v| v.is_finite() && v.abs() < MAX_SPEED)
             && self.heading.is_finite()
+            && self.pitch.is_finite()
+            && self.roll.is_finite()
     }
 }
 
@@ -246,6 +261,9 @@ impl Writer {
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     fn f32(&mut self, v: f32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -264,6 +282,11 @@ impl Writer {
             self.f32(v);
         }
         self.u8(s.flags);
+        self.u64(s.vehicle_model);
+        self.u16(s.vehicle_owner);
+        self.u8(s.seat as u8);
+        self.f32(s.pitch);
+        self.f32(s.roll);
     }
 }
 
@@ -534,6 +557,9 @@ impl Reader<'_> {
     fn u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
     fn f32(&mut self) -> Result<f32, DecodeError> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -548,6 +574,11 @@ impl Reader<'_> {
             heading: self.f32()?,
             vel: [self.f32()?, self.f32()?, self.f32()?],
             flags: self.u8()?,
+            vehicle_model: self.u64()?,
+            vehicle_owner: self.u16()?,
+            seat: self.u8()? as i8,
+            pitch: self.f32()?,
+            roll: self.f32()?,
         })
     }
 }
@@ -575,6 +606,11 @@ mod tests {
             heading: 1.5,
             vel: [0.1, 0.2, 0.3],
             flags: 3,
+            vehicle_model: 0x1A57_DBC3_7E9F_7092,
+            vehicle_owner: 7,
+            seat: -1,
+            pitch: 0.25,
+            roll: -0.5,
         }
     }
 
@@ -683,7 +719,7 @@ mod tests {
             Err(DecodeError::VersionMismatch(9))
         );
         assert_eq!(
-            Packet::decode(b"NG\x01\x99"),
+            Packet::decode(b"NG\x02\x99"),
             Err(DecodeError::UnknownType(0x99))
         );
     }
@@ -701,7 +737,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             b,
-            [b'N', b'G', 1, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
+            [b'N', b'G', 2, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
         );
         let s = Packet::State {
             session_token: 1,
@@ -711,6 +747,14 @@ mod tests {
         .encode()
         .unwrap();
         assert_eq!(s.len(), HEADER_LEN + 8 + PlayerState::WIRE_LEN);
+        // Vehicle block (same bytes in the C test): model, owner, seat, pitch, roll.
+        assert_eq!(
+            s[s.len() - 19..],
+            [
+                0x92, 0x70, 0x9F, 0x7E, 0xC3, 0xDB, 0x57, 0x1A, 7, 0, 0xFF, 0x00, 0x00, 0x80, 0x3E,
+                0x00, 0x00, 0x00, 0xBF
+            ]
+        );
     }
 
     #[test]

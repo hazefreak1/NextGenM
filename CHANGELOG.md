@@ -6,6 +6,10 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 ## [Unreleased]
 
 ### Added
+- **Vehicles (protocol v2).** `PlayerState` carries the vehicle: model key, owner (0 = own vehicle), seat, pitch and roll; a SNAPSHOT holds at most 22 entries now. **Protocol version 2: v1 clients and servers cannot join each other.**
+- Client core: `ngm_drive` (unit tested) moves another player's vehicle copy: the sender's velocity plus a pull toward the reported position, direct placement when more than 6 m off.
+- **PS5: vehicles.** The local player's vehicle is sent (own vehicle: its position and rotation; someone's copy: their id). Other players' vehicles appear as copies of the right model, driven by `ngm_drive`; their peds are seated (driver or passenger), also in our own car; a copy whose driver seat we take becomes ours. Vehicle functions are checked at run time like the natives (ids, call chain, byte signature). Creation request, vehicle pool and delete as used by OpenLeonidaLoader's menu.
+- Simulator: `--car MODEL_HEX` (drive a vehicle), `--ride OWNER_ID SEAT` (ride in someone's), `--speed`.
 - **PS5: other players walk and run with the game's own animation.** Each update the client core (`ngm_loco`, unit tested) decides whether the character gets a new "go straight to" order (aimed 0.25 s ahead of the player, renewed only when that point moved, at a pace blended between the measured walk 1.5 m/s, run 4.9 m/s and sprint 6.3 m/s), a turn when standing, or a direct placement (more than 6 m off, or stuck for 2 s). Tested on the console: the character follows a second player walking a 3 m circle (measured radius 2.75–3.07 m, same angular speed), and the game keeps its feet on the ground.
 - **PS5: characters are deleted** when their player leaves (the game's own entity removal; checked in the game's ped pool).
 - **PS5: script natives called directly** on the game's script thread (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_ACHIEVE_HEADING`, `SET_ENTITY_COORDS_NO_OFFSET`, `SET_ENTITY_HEADING`). Every handler is checked at run time against its native id, so a wrong address is refused instead of called.

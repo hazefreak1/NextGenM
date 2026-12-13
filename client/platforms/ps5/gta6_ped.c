@@ -554,6 +554,236 @@ int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
     return (ok & 0xFF) ? 0 : (set_err("game refused the delete"), -1);
 }
 
+/* ------------------------------------------------------------ vehicles
+ * Proven on 01.002.001 (docs/research/PPSA38500.md): the creation request
+ * makes a vehicle at the requested place (status 5 = done), the new vehicle
+ * appears in the vehicle pool, SET_PED_INTO_VEHICLE seats a ped, rotation is
+ * in radians, and `remove` deletes it. Method from OpenLeonidaLoader's menu. */
+
+static int g_veh_pid = -1;
+static int g_vbuf_pid = -1;
+static uint64_t g_vbuf; /* 0x200 bytes of game memory for the creation request */
+
+int gta6_vehicles_ready(int pid, const gta6_offsets *o) {
+    const struct {
+        uint64_t h, id;
+        const char *name;
+    } want[] = {
+        {o->veh.delete_vehicle, GTA6_NAT_DELETE_VEHICLE, "DELETE_VEHICLE"},
+        {o->veh.using, GTA6_NAT_GET_VEHICLE_PED_IS_USING, "GET_VEHICLE_PED_IS_USING"},
+        {o->veh.seat_using, GTA6_NAT_GET_SEAT_PED_IS_USING, "GET_SEAT_PED_IS_USING"},
+        {o->veh.into_vehicle, GTA6_NAT_SET_PED_INTO_VEHICLE, "SET_PED_INTO_VEHICLE"},
+        {o->veh.set_rotation, GTA6_NAT_SET_ENTITY_ROTATION, "SET_ENTITY_ROTATION"},
+        {o->veh.set_velocity, GTA6_NAT_SET_ENTITY_VELOCITY, "SET_ENTITY_VELOCITY"},
+        {o->veh.request_model, GTA6_NAT_REQUEST_MODEL, "REQUEST_MODEL"},
+        {o->veh.model_unneeded, GTA6_NAT_SET_MODEL_AS_NO_LONGER_NEEDED, "SET_MODEL_AS_NO_LONGER_NEEDED"},
+    };
+    uint8_t sig[16];
+    uint64_t pool;
+    size_t i;
+    if (g_veh_pid == pid) return 0;
+    if (g_nat_pid != pid) return set_err("natives not ready"), -1;
+    for (i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        if (!native_has_id(pid, want[i].h, want[i].id)) {
+            snprintf(g_err, sizeof(g_err), "native %s does not match this game version", want[i].name);
+            return -1;
+        }
+    }
+    if (!calls_at(pid, o->veh.delete_vehicle + 0x54, o->veh.ptr_of))
+        return set_err("reference lookup not found (DELETE_VEHICLE+0x54)"), -1;
+    if (!calls_at(pid, o->veh.delete_vehicle + 0x11D, o->veh.layout) || !calls_at(pid, o->veh.remove + 0xF, o->veh.layout))
+        return set_err("vehicle delete function does not match"), -1;
+    if (rd(pid, o->veh.create, sig, sizeof(sig)) != 0 || memcmp(sig, o->veh.create_sig, sizeof(sig)) != 0)
+        return set_err("vehicle creation function does not match"), -1;
+    pool = rd64(pid, o->veh.pool);
+    if (!pool) return set_err("no vehicle pool"), -1;
+    g_veh_pid = pid;
+    return 0;
+}
+
+/* Used slots of the vehicle pool as a bitmap (up to 4096 slots). */
+typedef struct veh_pool {
+    uint64_t items;
+    uint32_t stride, count;
+    uint8_t used[512];
+} veh_pool;
+
+static int pool_read(int pid, const gta6_offsets *o, veh_pool *p) {
+    static uint32_t flags[4096];
+    uint8_t h[0x28];
+    uint64_t pool = rd64(pid, o->veh.pool), fl;
+    uint32_t i;
+    if (!pool || rd(pid, pool, h, sizeof(h)) != 0) return -1;
+    memcpy(&p->items, h, 8);
+    memcpy(&p->stride, h + 8, 4);
+    memcpy(&p->count, h + 12, 4);
+    memcpy(&fl, h + 0x20, 8);
+    if (!p->items || !fl || p->count > 4096 || p->stride < 0xA0) return -1;
+    if (rd(pid, fl, flags, 4ull * p->count) != 0) return -1;
+    memset(p->used, 0, sizeof(p->used));
+    for (i = 0; i < p->count; i++)
+        if ((flags[i] & 0x1FFFF) == 0x1FFFF) p->used[i >> 3] |= (uint8_t)(1u << (i & 7));
+    return 0;
+}
+
+static uint64_t veh_model(int pid, uint64_t veh) {
+    uint64_t info = rd64(pid, veh + 0x20);
+    return info ? rd64(pid, info + 0x60) : 0;
+}
+
+uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float heading) {
+    static veh_pool before, after;
+    uint8_t req[0xA0] = {0}, zero[0x60] = {0};
+    uint64_t t0, ret = 0, veh = 0, a[3];
+    int32_t status = 0, minus1 = -1;
+    float f;
+    uint32_t i;
+    g_err[0] = 0;
+    if (g_veh_pid != pid) return set_err("vehicles not ready"), 0;
+    if (g_vbuf_pid != pid) {
+        uint64_t sz[2] = {0x200, 16};
+        g_vbuf = 0;
+        if (call_fn(pid, o, o->ped.alloc_fn, sz, 2, &g_vbuf) != 0 || !g_vbuf) return set_err("no memory in the game"), 0;
+        g_vbuf_pid = pid;
+    }
+    { /* REQUEST_MODEL(model, false) */
+        uint64_t m[2] = {model, 0};
+        if (native_call(pid, o, o->veh.request_model, m, sizeof(m), 2, NULL, 0) != 0) return 0;
+    }
+    if (pool_read(pid, o, &before) != 0) return set_err("vehicle pool not readable"), 0;
+    put64(req, 0, model);
+    memcpy(req + 0x1C, &minus1, 4);
+    memcpy(req + 0x20, pos, 12);
+    f = game_heading(heading);
+    memcpy(req + 0x30, &f, 4);
+    req[0x3A] = 1;
+    req[0x45] = 1;
+    f = 3.0f;
+    memcpy(req + 0x54, &f, 4);
+    a[0] = g_vbuf;
+    a[1] = g_vbuf + 0xA0;
+    a[2] = g_vbuf + 0x100;
+    t0 = ms_now();
+    for (;;) { /* status 1: the model is still loading, ask again */
+        status = 0;
+        if (wr(pid, g_vbuf, req, sizeof(req)) != 0 || wr(pid, g_vbuf + 0xA0, zero, sizeof(zero)) != 0 ||
+            wr(pid, g_vbuf + 0x100, &status, 4) != 0)
+            return set_err("request not writable"), 0;
+        if (call_fn(pid, o, o->veh.create, a, 3, &ret) != 0) goto done;
+        rd(pid, g_vbuf + 0x100, &status, 4);
+        if (status == 5 && (int32_t)ret != -1) break;
+        if (status != 1 || ms_now() - t0 > 10000) {
+            snprintf(g_err, sizeof(g_err), "vehicle request refused (status %d)", (int)status);
+            goto done;
+        }
+        usleep(30 * 1000);
+    }
+    t0 = ms_now();
+    while (!veh && ms_now() - t0 < 3000) { /* the new vehicle: a newly used slot with our model */
+        if (pool_read(pid, o, &after) == 0 && after.items == before.items && after.stride == before.stride) {
+            for (i = 0; i < after.count && !veh; i++) {
+                uint64_t v = after.items + (uint64_t)i * after.stride;
+                if (!(after.used[i >> 3] & (1u << (i & 7))) || (i < before.count && (before.used[i >> 3] & (1u << (i & 7)))))
+                    continue;
+                if (veh_model(pid, v) == model) veh = v;
+            }
+        }
+        if (!veh) usleep(30 * 1000);
+    }
+    if (!veh) set_err("vehicle did not appear");
+done:
+    native_call(pid, o, o->veh.model_unneeded, &model, 8, 1, NULL, 0);
+    return veh;
+}
+
+int gta6_veh_delete(int pid, const gta6_offsets *o, uint64_t veh) {
+    uint64_t ok = 0;
+    if (!veh || g_veh_pid != pid) return -1;
+    if (call_fn(pid, o, o->veh.remove, &veh, 1, &ok) != 0) return -1;
+    return (ok & 0xFF) ? 0 : (set_err("game refused the delete"), -1);
+}
+
+int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pitch, float *roll, uint64_t *model) {
+    uint8_t m[64];
+    float r[3], f[3], u[3];
+    int16_t sec[2];
+    if (!veh || rd(pid, veh + 0x40, m, sizeof(m)) != 0) return -1;
+    memcpy(r, m, 12);        /* right */
+    memcpy(f, m + 0x10, 12); /* forward */
+    memcpy(u, m + 0x20, 12); /* up */
+    memcpy(pos, m + 0x30, 12);
+    memcpy(sec, m + 0x3C, 4);
+    pos[0] += 32.0f * sec[0];
+    pos[1] += 32.0f * sec[1];
+    /* matches GET_ENTITY_ROTATION to 4 digits (checked on the console) */
+    *heading = atan2f(f[1], f[0]);
+    *pitch = asinf(f[2] > 1.0f ? 1.0f : f[2] < -1.0f ? -1.0f : f[2]);
+    *roll = atan2f(-r[2], u[2]);
+    if (model) *model = veh_model(pid, veh);
+    return isfinite(*heading) && isfinite(*pitch) && isfinite(*roll) ? 0 : -1;
+}
+
+int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64_t *veh, int *seat) {
+    uint8_t a[0x18] = {0}, ref[16];
+    static const uint8_t zero[16];
+    int32_t st = 0;
+    *veh = 0;
+    *seat = 0;
+    if (g_veh_pid != pid) return -1;
+    memcpy(a, ped->b, 16); /* GET_VEHICLE_PED_IS_USING(ped, false) */
+    if (native_call(pid, o, o->veh.using, a, sizeof(a), 3, ref, 16) != 0) return -1;
+    if (!memcmp(ref, zero, 16)) return 0;
+    {
+        uint64_t p = o->ped.mailbox + MB_NOUT;
+        if (wr(pid, p, ref, 16) != 0 || call_fn(pid, o, o->veh.ptr_of, &p, 1, veh) != 0) return -1;
+    }
+    if (native_call(pid, o, o->veh.seat_using, ped->b, 16, 2, &st, 4) != 0) return -1;
+    *seat = st;
+    return 0;
+}
+
+int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta6_ref *veh, int seat) {
+    uint8_t a[0x28] = {0};
+    int64_t s64 = seat;
+    if (g_veh_pid != pid) return -1;
+    memcpy(a, ped->b, 16); /* SET_PED_INTO_VEHICLE: ped +0, vehicle +0x10, seat +0x20 */
+    memcpy(a + 0x10, veh->b, 16);
+    memcpy(a + 0x20, &s64, 8);
+    return native_call(pid, o, o->veh.into_vehicle, a, sizeof(a), 5, NULL, 0);
+}
+
+int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
+                  float heading, const float vel[3]) {
+    uint8_t a[0x40] = {0};
+    float v[4] = {0, 0, 0, 0};
+    int64_t order = 2, yes = 1;
+    if (g_veh_pid != pid) return -1;
+    if (pos) { /* SET_ENTITY_COORDS_NO_OFFSET: ref +0, pos +0x10 */
+        memcpy(a, veh->b, 16);
+        memcpy(v, pos, 12);
+        memcpy(a + 0x10, v, 16);
+        if (native_call(pid, o, o->nat.coords_no_offset, a, sizeof(a), 8, NULL, 0) != 0) return -1;
+        memset(a, 0, sizeof(a));
+    }
+    /* SET_ENTITY_ROTATION: ref +0, (pitch, roll, yaw) radians +0x10, order +0x20, bool +0x28 */
+    memcpy(a, veh->b, 16);
+    v[0] = pitch;
+    v[1] = roll;
+    v[2] = game_heading(heading);
+    v[3] = 0;
+    memcpy(a + 0x10, v, 16);
+    memcpy(a + 0x20, &order, 8);
+    memcpy(a + 0x28, &yes, 8);
+    if (native_call(pid, o, o->veh.set_rotation, a, 0x30, 6, NULL, 0) != 0) return -1;
+    /* SET_ENTITY_VELOCITY: ref +0, vector +0x10 */
+    memset(a, 0, sizeof(a));
+    memcpy(a, veh->b, 16);
+    memcpy(v, vel, 12);
+    v[3] = 0;
+    memcpy(a + 0x10, v, 16);
+    return native_call(pid, o, o->veh.set_velocity, a, 0x20, 4, NULL, 0);
+}
+
 #else /* desktop builds: nothing to touch */
 
 uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, const float pos[3], float heading) {
@@ -590,6 +820,32 @@ int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float
 }
 int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
     (void)pid; (void)o; (void)ped;
+    return -1;
+}
+
+int gta6_vehicles_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; set_err("PS5 only"); return -1; }
+uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float heading) {
+    (void)pid; (void)o; (void)model; (void)pos; (void)heading;
+    return 0;
+}
+int gta6_veh_delete(int pid, const gta6_offsets *o, uint64_t veh) { (void)pid; (void)o; (void)veh; return -1; }
+int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pitch, float *roll, uint64_t *model) {
+    (void)pid; (void)veh; (void)pos; (void)heading; (void)pitch; (void)roll; (void)model;
+    return -1;
+}
+int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64_t *veh, int *seat) {
+    (void)pid; (void)o; (void)ped;
+    *veh = 0;
+    *seat = 0;
+    return -1;
+}
+int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta6_ref *veh, int seat) {
+    (void)pid; (void)o; (void)ped; (void)veh; (void)seat;
+    return -1;
+}
+int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
+                  float heading, const float vel[3]) {
+    (void)pid; (void)o; (void)veh; (void)pos; (void)pitch; (void)roll; (void)heading; (void)vel;
     return -1;
 }
 

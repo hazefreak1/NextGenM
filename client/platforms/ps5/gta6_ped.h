@@ -53,7 +53,35 @@ int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float
 /* Removes a ped from the game. 0 when the game reported it removed. */
 int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped);
 
-/* Last error text (German, for the payload log). */
+/* --- vehicles ---
+ * Checks o->veh against the running game (once per process, after
+ * gta6_natives_ready). 0 when everything matches. */
+int gta6_vehicles_ready(int pid, const gta6_offsets *o);
+
+/* Creates a vehicle of `model` (64-bit model key) at pos facing heading
+ * (radians, atan2 convention). Blocks up to about 10 s. Returns the vehicle's
+ * address in the game, 0 on failure. */
+uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float heading);
+
+/* Removes a vehicle (the game deletes it at its next chance). */
+int gta6_veh_delete(int pid, const gta6_offsets *o, uint64_t veh);
+
+/* Reads a vehicle's position, heading (atan2 convention), pitch and roll
+ * (radians) and model key from its memory. 0 on success. */
+int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pitch, float *roll, uint64_t *model);
+
+/* The vehicle a ped is in (0 when on foot) and its seat (-1 = driver). */
+int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64_t *veh, int *seat);
+
+/* Puts a ped straight into a seat (-1 = driver). */
+int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta6_ref *veh, int seat);
+
+/* Sets a vehicle's rotation (pitch, roll, heading; heading in atan2
+ * convention) and velocity; with pos != NULL it is first placed there. */
+int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
+                  float heading, const float vel[3]);
+
+/* Last error text (for the payload log). */
 const char *gta6_ped_error(void);
 
 #endif

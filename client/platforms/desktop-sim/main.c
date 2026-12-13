@@ -43,12 +43,15 @@ typedef struct sim {
 static int g_verbose = 0;
 static int g_have_at = 0;
 static float g_at[3], g_radius = 10.0f;
+static float g_speed = 1.4f;            /* m/s along the circle */
+static uint64_t g_car_model = 0;        /* --car: drive our own vehicle of this model */
+static int g_ride_owner = 0, g_ride_seat = 0; /* --ride: passenger in another player's vehicle */
 
 static int sim_get_local_state(void *u, ngm_player_state *s) {
     sim *g = (sim *)u;
     float t = (float)(now_ms() - g->start) / 1000.0f;
     memset(s, 0, sizeof(*s));
-    float w = 1.4f / g->radius; /* walking speed, 1.4 m/s */
+    float w = g_speed / g->radius;
     t *= w;
     s->pos[0] = g->cx + g->radius * cosf(t);
     s->pos[1] = g->cy + g->radius * sinf(t);
@@ -56,6 +59,15 @@ static int sim_get_local_state(void *u, ngm_player_state *s) {
     s->vel[0] = -g->radius * w * sinf(t);
     s->vel[1] = g->radius * w * cosf(t);
     s->heading = atan2f(s->vel[1], s->vel[0]);
+    if (g_car_model) {
+        s->flags |= NGM_FLAG_IN_VEHICLE;
+        s->vehicle_model = g_car_model;
+        s->seat = NGM_SEAT_DRIVER;
+    } else if (g_ride_owner) {
+        s->flags |= NGM_FLAG_IN_VEHICLE;
+        s->vehicle_owner = (uint16_t)g_ride_owner;
+        s->seat = (int8_t)g_ride_seat;
+    }
     return 1;
 }
 
@@ -69,7 +81,12 @@ static int sim_remote_spawn(void *u, uint16_t id, const char *name, uint8_t plat
 
 static void sim_remote_update(void *u, uint16_t id, const ngm_player_state *s) {
     (void)u;
-    if (g_verbose) printf("[update]  #%u %.1f %.1f %.1f\n", id, s->pos[0], s->pos[1], s->pos[2]);
+    if (!g_verbose) return;
+    if (s->flags & NGM_FLAG_IN_VEHICLE)
+        printf("[update]  #%u %.1f %.1f %.1f in vehicle %016llx owner %u seat %d\n", id, s->pos[0], s->pos[1], s->pos[2],
+               (unsigned long long)s->vehicle_model, s->vehicle_owner, s->seat);
+    else
+        printf("[update]  #%u %.1f %.1f %.1f\n", id, s->pos[0], s->pos[1], s->pos[2]);
 }
 
 static void sim_remote_despawn(void *u, uint16_t id) {
@@ -254,7 +271,8 @@ static void usage(void) {
             "NextGenM desktop simulator\n"
             "  ngm-sim query <address>\n"
             "  ngm-sim join  <address> <name> [--seconds N] [--expect N] [--platform ps5|xbox|pc] [--verbose]\n"
-            "                [--at X Y Z] [--radius R]\n"
+            "                [--at X Y Z] [--radius R] [--speed M/S]\n"
+            "                [--car MODEL_HEX | --ride OWNER_ID SEAT]   drive a vehicle / ride in someone's\n"
             "  ngm-sim menu  <address> <name>\n");
 }
 
@@ -280,9 +298,18 @@ int main(int argc, char **argv) {
                 g_have_at = 1;
                 i += 3;
             } else if (!strcmp(argv[i], "--radius") && i + 1 < argc) g_radius = (float)atof(argv[++i]);
+            else if (!strcmp(argv[i], "--speed") && i + 1 < argc) g_speed = (float)atof(argv[++i]);
+            else if (!strcmp(argv[i], "--car") && i + 1 < argc) g_car_model = strtoull(argv[++i], NULL, 16);
+            else if (!strcmp(argv[i], "--ride") && i + 2 < argc) {
+                g_ride_owner = atoi(argv[i + 1]);
+                g_ride_seat = atoi(argv[i + 2]);
+                i += 2;
+            }
             else { usage(); return 2; }
         }
-        if (seconds <= 0 || seconds > 3600 || platform == NGM_PLATFORM_UNKNOWN || !(g_radius >= 0.5f && g_radius <= 1000.0f)) {
+        if (seconds <= 0 || seconds > 3600 || platform == NGM_PLATFORM_UNKNOWN || !(g_radius >= 0.5f && g_radius <= 1000.0f) ||
+            !(g_speed > 0.0f && g_speed <= 100.0f) || (g_car_model && g_ride_owner) || g_ride_owner < 0 ||
+            g_ride_owner > 65535 || g_ride_seat < -1 || g_ride_seat > 15) {
             usage();
             return 2;
         }

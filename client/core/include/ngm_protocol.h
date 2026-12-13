@@ -1,4 +1,4 @@
-/* NextGenM network protocol v1 – C implementation. Spec: docs/PROTOCOL.md
+/* NextGenM network protocol v2 – C implementation. Spec: docs/PROTOCOL.md
  * Must stay byte-compatible with protocol/src/lib.rs (tested in CI). */
 #ifndef NGM_PROTOCOL_H
 #define NGM_PROTOCOL_H
@@ -10,12 +10,12 @@
 extern "C" {
 #endif
 
-#define NGM_PROTOCOL_VERSION 1
+#define NGM_PROTOCOL_VERSION 2
 #define NGM_DEFAULT_PORT 27450
 #define NGM_HEADER_LEN 4
 #define NGM_MAX_PACKET 1200
 #define NGM_MAX_NAME_LEN 32
-#define NGM_MAX_SNAPSHOT_ENTRIES 32
+#define NGM_MAX_SNAPSHOT_ENTRIES 22
 #define NGM_MAX_ROSTER_ENTRIES 16
 #define NGM_MAX_STR 255
 
@@ -84,9 +84,16 @@ typedef struct ngm_player_state {
     float heading;
     float vel[3];
     uint8_t flags;
+    /* Vehicle (only meaningful with NGM_FLAG_IN_VEHICLE). */
+    uint64_t vehicle_model;  /* model key, 0 = on foot */
+    uint16_t vehicle_owner;  /* player id whose vehicle this is; 0 = the sender's own
+                                vehicle (then pos/heading/vel/pitch/roll describe it) */
+    int8_t seat;             /* -1 = driver, 0.. = passenger seats */
+    float pitch, roll;       /* vehicle rotation in radians */
 } ngm_player_state;
 
-#define NGM_PLAYER_STATE_WIRE_LEN 29
+#define NGM_PLAYER_STATE_WIRE_LEN 48
+#define NGM_SEAT_DRIVER (-1)
 
 typedef struct ngm_snapshot_entry {
     uint16_t player_id;

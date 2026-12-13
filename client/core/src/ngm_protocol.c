@@ -18,6 +18,7 @@ static void w_u32(wr *w, uint32_t v) {
     uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
     w_bytes(w, b, 4);
 }
+static void w_u64(wr *w, uint64_t v) { w_u32(w, (uint32_t)v); w_u32(w, (uint32_t)(v >> 32)); }
 static void w_f32(wr *w, float f) { uint32_t v; memcpy(&v, &f, 4); w_u32(w, v); }
 static void w_str(wr *w, const char *s) {
     size_t n = strlen(s);
@@ -31,6 +32,11 @@ static void w_state(wr *w, const ngm_player_state *s) {
     w_f32(w, s->heading);
     for (i = 0; i < 3; i++) w_f32(w, s->vel[i]);
     w_u8(w, s->flags);
+    w_u64(w, s->vehicle_model);
+    w_u8(w, (uint8_t)s->vehicle_owner); w_u8(w, (uint8_t)(s->vehicle_owner >> 8));
+    w_u8(w, (uint8_t)s->seat);
+    w_f32(w, s->pitch);
+    w_f32(w, s->roll);
 }
 static void w_header(wr *w, uint8_t type) {
     w_u8(w, 'N'); w_u8(w, 'G'); w_u8(w, NGM_PROTOCOL_VERSION); w_u8(w, type);
@@ -118,6 +124,12 @@ static void r_state(rd *r, ngm_player_state *s) {
     s->heading = r_f32(r);
     for (i = 0; i < 3; i++) s->vel[i] = r_f32(r);
     s->flags = r_u8(r);
+    s->vehicle_model = r_u32(r);
+    s->vehicle_model |= (uint64_t)r_u32(r) << 32;
+    s->vehicle_owner = r_u16(r);
+    s->seat = (int8_t)r_u8(r);
+    s->pitch = r_f32(r);
+    s->roll = r_f32(r);
 }
 
 int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_version) {
@@ -215,7 +227,7 @@ static int ok_f(float v, float lim) { return isfinite(v) && fabsf(v) < lim; }
 
 int ngm_state_is_valid(const ngm_player_state *s) {
     int i;
-    if (!s || !isfinite(s->heading)) return 0;
+    if (!s || !isfinite(s->heading) || !isfinite(s->pitch) || !isfinite(s->roll)) return 0;
     for (i = 0; i < 3; i++)
         if (!ok_f(s->pos[i], 100000.0f) || !ok_f(s->vel[i], 1000.0f)) return 0;
     return 1;

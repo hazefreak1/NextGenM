@@ -12,7 +12,11 @@
  *                         (gta6_ped.c).
  *   3. remote_update    – DONE: the game walks the ped (TASK_GO_STRAIGHT_TO_COORD,
  *                         pace from speed, see ngm_loco), direct placement only when far.
- *   4. remote_despawn   – DONE: deletes the ped.
+ *   4. remote_despawn   – DONE: deletes the ped (and its vehicle copy).
+ *   vehicles            – DONE: the local player's vehicle (own or someone's
+ *                         copy) is sent; other players' vehicles are copied
+ *                         (right model), driven by velocity + pull (ngm_drive),
+ *                         and peds are seated in them, also in our own car.
  *   5. hooks            – add an "Online Mode" item to the main menu, draw
  *                         ngm_menu_view, forward buttons, open the system
  *                         keyboard for the server address.
@@ -21,6 +25,7 @@
 #include "game_ps5.h"
 #include "gta6_offsets.h"
 #include "gta6_ped.h"
+#include "ngm_drive.h"
 #include "ngm_loco.h"
 
 #include <math.h>
@@ -106,6 +111,8 @@ uint32_t ps5_game_version(void) {
     return g_game.off ? g_game.off->game_version : 0;
 }
 
+static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], float *heading);
+
 /* Reads the local player. Position comes straight from the game; velocity
  * and heading are derived from consecutive samples until the player entity
  * itself is mapped (see docs/research/PPSA38500.md). */
@@ -140,6 +147,14 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
     if (!(isfinite(pos[0]) && isfinite(pos[1]) && isfinite(pos[2])) || (pos[0] == 0 && pos[1] == 0)) return 0;
 
     memset(out, 0, sizeof(*out));
+    { /* the player's own facing, from its matrix (proven layout, gta6_ped_read) */
+        uint64_t ped = 0;
+        float ppos[3], h;
+        if (game_read(g_game.off->ped.player_ped, &ped, 8) == 0 && ped &&
+            gta6_ped_read(g_game.pid, ped, ppos, &h) == 0 && isfinite(h))
+            g_game.heading = h;
+    }
+    local_vehicle(now, out, pos, &g_game.heading); /* in our own vehicle: its position and rotation */
     memcpy(out->pos, pos, sizeof(pos));
     if (g_game.have_prev && now > g_game.prev_ms) {
         float dt = (float)(now - g_game.prev_ms) / 1000.0f;
@@ -147,16 +162,8 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
         for (i = 0; i < 3; i++) out->vel[i] = (pos[i] - g_game.prev[i]) / dt;
         if (fabsf(out->vel[0]) > 999 || fabsf(out->vel[1]) > 999 || fabsf(out->vel[2]) > 999)
             memset(out->vel, 0, sizeof(out->vel)); /* teleport/respawn */
-        if (out->vel[0] * out->vel[0] + out->vel[1] * out->vel[1] > 0.25f)
-            g_game.heading = atan2f(out->vel[1], out->vel[0]);
-        if (out->vel[0] * out->vel[0] + out->vel[1] * out->vel[1] > 30.0f) out->flags |= NGM_FLAG_SPRINTING;
-    }
-    { /* the player's own facing, from its matrix (proven layout, gta6_ped_read) */
-        uint64_t ped = 0;
-        float ppos[3], h;
-        if (game_read(g_game.off->ped.player_ped, &ped, 8) == 0 && ped &&
-            gta6_ped_read(g_game.pid, ped, ppos, &h) == 0 && isfinite(h))
-            g_game.heading = h;
+        if (!(out->flags & NGM_FLAG_IN_VEHICLE) && out->vel[0] * out->vel[0] + out->vel[1] * out->vel[1] > 30.0f)
+            out->flags |= NGM_FLAG_SPRINTING;
     }
     out->heading = g_game.heading;
     memcpy(g_game.prev, pos, sizeof(pos));
@@ -182,21 +189,53 @@ typedef struct remote_ped {
     int have_ref;
     int fails; /* orders failed in a row (log only the first) */
     ngm_loco loco;
+    /* the copy of this player's own vehicle (0 = none) */
+    uint64_t car, car_model;
+    gta6_ref car_ref;
+    uint64_t car_try_ms; /* last creation attempt */
+    int car_fails;
+    /* the vehicle we seated the ped in (0 = on foot) */
+    uint64_t seated;
+    int seat;
+    uint64_t seat_check_ms;
 } remote_ped;
+
+/* The local player's vehicle, polled every 500 ms (natives). */
+static struct {
+    int pid;
+    uint64_t ped;      /* player ped the reference belongs to */
+    gta6_ref ref;
+    uint64_t veh;      /* 0 = on foot */
+    gta6_ref veh_ref;
+    int seat;
+    uint64_t poll_ms;
+} g_local = {-1, 0, {{0}}, 0, {{0}}, 0, 0};
+
+static uint16_t g_my_id; /* our player id on the server (for "riding in our car") */
+
+void ps5_game_set_player_id(uint16_t id) { g_my_id = id; }
 
 static remote_ped g_peds[MAX_PEDS];
 static int g_peds_pid = -1;
 static int g_natives_ok = 0; /* 1 = natives checked for this process, -1 = unusable */
+static int g_vehicles_ok = 0; /* same for the vehicle functions */
 
 static void peds_check_process(void) {
     if (g_peds_pid != g_game.pid) { /* game restarted: old addresses are gone */
         memset(g_peds, 0, sizeof(g_peds));
         g_peds_pid = g_game.pid;
         g_natives_ok = 0;
+        g_vehicles_ok = 0;
+        memset(&g_local, 0, sizeof(g_local));
+        g_local.pid = -1;
     }
     if (!g_natives_ok && g_game.off) {
         g_natives_ok = gta6_natives_ready(g_game.pid, g_game.off) == 0 ? 1 : -1;
         if (g_natives_ok < 0) printf("[NextGenM] natives unavailable, placing peds directly: %s\n", gta6_ped_error());
+    }
+    if (!g_vehicles_ok && g_natives_ok > 0) {
+        g_vehicles_ok = gta6_vehicles_ready(g_game.pid, g_game.off) == 0 ? 1 : -1;
+        if (g_vehicles_ok < 0) printf("[NextGenM] vehicles unavailable: %s\n", gta6_ped_error());
     }
 }
 
@@ -239,6 +278,163 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
     return 0;
 }
 
+/* ------------------------------------------------------------ vehicles */
+
+static remote_ped *car_owner(uint64_t veh) {
+    int i;
+    for (i = 0; i < MAX_PEDS && veh; i++)
+        if (g_peds[i].ped && g_peds[i].car == veh) return &g_peds[i];
+    return NULL;
+}
+
+static void car_forget(remote_ped *r, int remove) {
+    int i;
+    if (!r->car) return;
+    for (i = 0; i < MAX_PEDS; i++) /* peds seated in it are handled again on their next update */
+        if (g_peds[i].seated == r->car) g_peds[i].seated = 0;
+    if (remove && gta6_veh_delete(g_game.pid, g_game.off, r->car) != 0)
+        printf("[NextGenM] #%u: vehicle not deleted: %s\n", r->id, gta6_ped_error());
+    r->car = 0;
+    r->car_model = 0;
+}
+
+/* The local player's vehicle (polled) and, for our own vehicle, its state in
+ * place of the player's: position, heading, pitch, roll. A copy of someone
+ * else's vehicle is reported as theirs (owner id); when we take its driver
+ * seat it becomes ours. */
+static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], float *heading) {
+    remote_ped *owner;
+    peds_check_process();
+    if (g_vehicles_ok <= 0) return;
+    if (now - g_local.poll_ms >= 500) {
+        uint64_t ped = 0, veh = 0;
+        int seat = 0;
+        g_local.poll_ms = now;
+        if (game_read(g_game.off->ped.player_ped, &ped, 8) != 0 || !ped) return;
+        if (g_local.pid != g_game.pid || g_local.ped != ped) { /* new process or player ped */
+            g_local.pid = -1;
+            if (gta6_ped_ref(g_game.pid, g_game.off, ped, &g_local.ref) != 0) return;
+            g_local.pid = g_game.pid;
+            g_local.ped = ped;
+        }
+        if (gta6_ped_vehicle(g_game.pid, g_game.off, &g_local.ref, &veh, &seat) != 0) return;
+        if (veh != g_local.veh) {
+            g_local.veh = 0;
+            if (veh && gta6_ped_ref(g_game.pid, g_game.off, veh, &g_local.veh_ref) != 0) return;
+            if (veh) printf("[NextGenM] in a vehicle (seat %d)\n", seat);
+            else printf("[NextGenM] on foot\n");
+        }
+        g_local.veh = veh;
+        g_local.seat = seat;
+    }
+    if (!g_local.veh) return;
+    owner = car_owner(g_local.veh);
+    if (owner && g_local.seat == NGM_SEAT_DRIVER) { /* we drive someone's copy: it is ours now */
+        printf("[NextGenM] we took the copy of #%u's vehicle\n", owner->id);
+        car_forget(owner, 0);
+        owner = NULL;
+    }
+    out->flags |= NGM_FLAG_IN_VEHICLE;
+    out->seat = (int8_t)g_local.seat;
+    if (owner) {
+        out->vehicle_owner = owner->id;
+        out->vehicle_model = owner->car_model;
+        return;
+    }
+    {
+        float vpos[3], h, pitch, roll;
+        uint64_t model = 0;
+        if (gta6_veh_read(g_game.pid, g_local.veh, vpos, &h, &pitch, &roll, &model) != 0) return;
+        memcpy(pos, vpos, sizeof(vpos));
+        *heading = h;
+        out->pitch = pitch;
+        out->roll = roll;
+        out->vehicle_model = model;
+    }
+}
+
+/* Handles a remote player who is in a vehicle. Returns 1 when the ped is (or
+ * is being) seated, 0 to let it walk instead. */
+static int remote_vehicle(remote_ped *r, const ngm_player_state *s) {
+    const int pid = g_game.pid;
+    const gta6_offsets *o = g_game.off;
+    uint64_t now = mono_ms(), target = 0;
+    const gta6_ref *tref = NULL;
+
+    if (!(s->flags & NGM_FLAG_IN_VEHICLE) || !s->vehicle_model) {
+        if (r->seated) { /* got out: put the ped next to where the player is now */
+            r->seated = 0;
+            ngm_loco_reset(&r->loco);
+            gta6_ped_snap(pid, o, &r->ref, s->pos, s->heading);
+        }
+        return 0; /* their vehicle copy stays parked */
+    }
+
+    if (s->vehicle_owner == 0) { /* their own vehicle: our copy of it */
+        float cpos[3], h, pitch, roll;
+        ngm_drive_cmd c;
+        if (r->car && r->car_model != s->vehicle_model) car_forget(r, 1);
+        if (!r->car) {
+            if (now - r->car_try_ms < 3000) return r->seated != 0;
+            r->car_try_ms = now;
+            r->car = gta6_veh_spawn(pid, o, s->vehicle_model, s->pos, s->heading);
+            if (r->car && gta6_ped_ref(pid, o, r->car, &r->car_ref) != 0) {
+                gta6_veh_delete(pid, o, r->car);
+                r->car = 0;
+            }
+            if (!r->car) {
+                if (r->car_fails++ == 0)
+                    printf("[NextGenM] #%u: vehicle %016llx not created: %s\n", r->id,
+                           (unsigned long long)s->vehicle_model, gta6_ped_error());
+                return 0;
+            }
+            r->car_fails = 0;
+            r->car_model = s->vehicle_model;
+            printf("[NextGenM] #%u: vehicle %016llx -> 0x%llx\n", r->id, (unsigned long long)s->vehicle_model,
+                   (unsigned long long)r->car);
+        }
+        if (gta6_veh_read(pid, r->car, cpos, &h, &pitch, &roll, NULL) == 0) {
+            int a = ngm_drive_step(cpos, s, 0, &c);
+            if (a != NGM_DRIVE_NONE &&
+                gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll, c.heading, c.vel) != 0 &&
+                r->fails++ == 0)
+                printf("[NextGenM] #%u: vehicle order failed: %s\n", r->id, gta6_ped_error());
+        }
+        target = r->car;
+        tref = &r->car_ref;
+    } else if (s->vehicle_owner == g_my_id) { /* riding in our vehicle */
+        if (g_local.veh && g_local.pid == pid && s->seat != g_local.seat) {
+            target = g_local.veh;
+            tref = &g_local.veh_ref;
+        }
+    } else { /* riding in a third player's vehicle: in our copy of it */
+        remote_ped *ow = ped_of(s->vehicle_owner);
+        if (ow && ow->car) {
+            target = ow->car;
+            tref = &ow->car_ref;
+        }
+    }
+    if (!target) return 0;
+
+    if (r->seated != target || r->seat != s->seat || now - r->seat_check_ms >= 2000) {
+        uint64_t in = 0;
+        int seat = 0;
+        r->seat_check_ms = now;
+        if (r->seated == target && r->seat == s->seat &&
+            gta6_ped_vehicle(pid, o, &r->ref, &in, &seat) == 0 && in == target && seat == s->seat)
+            return 1; /* still seated */
+        if (gta6_ped_into(pid, o, &r->ref, tref, s->seat) != 0) {
+            printf("[NextGenM] #%u: not seated: %s\n", r->id, gta6_ped_error());
+            r->seated = 0;
+            return 0;
+        }
+        if (r->seated != target) printf("[NextGenM] #%u: seated in 0x%llx, seat %d\n", r->id, (unsigned long long)target, s->seat);
+        r->seated = target;
+        r->seat = s->seat;
+    }
+    return 1;
+}
+
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
     remote_ped *r;
     float pos[3], heading;
@@ -260,6 +456,7 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
         gta6_ped_place(g_game.pid, r->ped, s->pos, s->heading);
         return;
     }
+    if (g_vehicles_ok > 0 && remote_vehicle(r, s)) return; /* seated: the vehicle moves it */
     switch (ngm_loco_step(&r->loco, pos, heading, s, 0, (uint32_t)mono_ms(), &c)) {
     case NGM_LOCO_WALK:
         rc = gta6_ped_walk(g_game.pid, g_game.off, &r->ref, c.target, c.blend, c.heading);
@@ -290,6 +487,7 @@ static void ps5_remote_despawn(void *user, uint16_t id) {
     r = ped_of(id);
     printf("[NextGenM] despawn #%u\n", id);
     if (!r) return;
+    car_forget(r, 1);
     if (g_natives_ok > 0 && gta6_ped_delete(g_game.pid, g_game.off, r->ped) == 0) {
         memset(r, 0, sizeof(*r));
         return;

@@ -92,6 +92,7 @@ int main(void) {
         uint64_t t = now_ms();
         ps5_game_poll(menu, t);
         ngm_menu_update(menu, t);
+        ps5_game_set_player_id(ngm_client_player_id(client));
         usleep(10 * 1000);
     }
     /* not reached: the payload lives as long as the game process */

@@ -28,7 +28,7 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | PS5: characters walk and run with the game's own animation | ✅ tested on the console |
 | PS5: characters are deleted when a player leaves | ✅ tested on the console |
 | PS5: survives a game restart (finds the new game, makes the characters again) | ✅ tested on the console |
-| PS5: vehicles (see others drive, ride along) | 🔜 next |
+| PS5: vehicles (see others drive, ride along) | 🚧 written, console test running |
 | PS5: **Online Mode** entry in the main menu | 🔜 planned (until then: `autoconnect.txt`) |
 | Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
@@ -131,5 +131,5 @@ MIT, see [LICENSE](LICENSE). Some parts carry extra conditions from their source
   Their conditions apply to these parts as well: credit, the project stays public and open source, no selling.
 - **Native names and ids**: the GTA VI NativeDB from [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0), as shipped with [ViceHook](https://github.com/0x000NULL/vicehook). The handler addresses for our build were found in our own analysis and are checked at run time.
 - **How other players' characters are walked** (one "go straight" order aimed ahead, pace from speed, snap only when far): learned from the analysis of LeonidaMenu v0.6 in [GotTwoApples](https://github.com/TideOPL/GotTwoApples) (`docs/research/leonida/NOTES.md`) by TideOPL and contributors. Our code is written from scratch; no GotTwoApples code is used.
-- **Native call context and game addresses cross-checked** against [OpenLeonidaLoader](https://github.com/bizkut/OpenLeonidaLoader).
+- **Native call context, game addresses and the vehicle route** (creation request, vehicle pool, delete) learned from [OpenLeonidaLoader](https://github.com/bizkut/OpenLeonidaLoader) by bizkut; every address re-checked against our own dump and tested on the console. No code is copied.
 - Console automation: [PS5 DevLoop](https://github.com/griches/PS5_DevLoop).

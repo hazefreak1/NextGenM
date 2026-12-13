@@ -1,6 +1,7 @@
 /* Unit tests for the C client core (no network needed). */
 #include "ngm_menu.h"
 #include "ngm_loco.h"
+#include "ngm_drive.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -12,19 +13,37 @@ static int failures = 0;
 
 static void test_wire_layout(void) {
     /* Same bytes as protocol/src/lib.rs::wire_layout_is_stable */
-    const uint8_t expect[] = {'N', 'G', 1, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, 'a', 'b'};
-    uint8_t buf[64];
-    ngm_player_state s = {{1, 2, 3}, 1.5f, {0.1f, 0.2f, 0.3f}, 3};
+    const uint8_t expect[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, 'a', 'b'};
+    /* Vehicle block, same bytes as the Rust test: model, owner 7, seat -1, pitch 0.25, roll -0.5 */
+    const uint8_t veh[] = {0x92, 0x70, 0x9F, 0x7E, 0xC3, 0xDB, 0x57, 0x1A, 7, 0, 0xFF,
+                           0x00, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x00, 0xBF};
+    uint8_t buf[64], snap[128];
+    ngm_player_state s = {{1, 2, 3}, 1.5f, {0.1f, 0.2f, 0.3f}, 3, 0x1A57DBC37E9F7092ull, 7, -1, 0.25f, -0.5f};
+    ngm_packet *p = (ngm_packet *)malloc(sizeof(*p));
     int n = ngm_encode_hello(buf, sizeof(buf), NGM_PLATFORM_PS5, 0x01020304, 0xAABBCCDD, "ab");
     CHECK(n == (int)sizeof(expect));
     CHECK(memcmp(buf, expect, sizeof(expect)) == 0);
-    CHECK(ngm_encode_state(buf, sizeof(buf), 1, 2, &s) == NGM_HEADER_LEN + 8 + NGM_PLAYER_STATE_WIRE_LEN);
+    n = ngm_encode_state(buf, sizeof(buf), 1, 2, &s);
+    CHECK(n == NGM_HEADER_LEN + 8 + NGM_PLAYER_STATE_WIRE_LEN);
+    CHECK(n == (int)sizeof(buf) - 4 && memcmp(buf + n - sizeof(veh), veh, sizeof(veh)) == 0);
+    /* The same state inside a SNAPSHOT decodes back to every field. */
+    {
+        const uint8_t head[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x11, 9, 0, 0, 0, 1, 5, 0};
+        memcpy(snap, head, sizeof(head));
+        memcpy(snap + sizeof(head), buf + NGM_HEADER_LEN + 8, NGM_PLAYER_STATE_WIRE_LEN);
+        CHECK(ngm_decode(snap, sizeof(head) + NGM_PLAYER_STATE_WIRE_LEN, p, NULL) == NGM_OK);
+        CHECK(p->u.snapshot.count == 1 && p->u.snapshot.entries[0].player_id == 5);
+        CHECK(p->u.snapshot.entries[0].state.vehicle_model == 0x1A57DBC37E9F7092ull);
+        CHECK(p->u.snapshot.entries[0].state.vehicle_owner == 7 && p->u.snapshot.entries[0].state.seat == -1);
+        CHECK(p->u.snapshot.entries[0].state.pitch == 0.25f && p->u.snapshot.entries[0].state.roll == -0.5f);
+    }
     CHECK(ngm_encode_hello(buf, 5, NGM_PLATFORM_PS5, 0, 0, "ab") == NGM_ERR_SPACE);
+    free(p);
 }
 
 static void test_decode(void) {
     /* WELCOME nonce=42 id=3 token=0xDEADBEEF tick=20 max=32 name="Test" */
-    const uint8_t welcome[] = {'N', 'G', 1, 0x02, 42, 0, 0, 0, 3, 0, 0xEF, 0xBE, 0xAD, 0xDE, 20, 0, 32, 0, 4, 'T', 'e', 's', 't'};
+    const uint8_t welcome[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x02, 42, 0, 0, 0, 3, 0, 0xEF, 0xBE, 0xAD, 0xDE, 20, 0, 32, 0, 4, 'T', 'e', 's', 't'};
     ngm_packet *p = (ngm_packet *)malloc(sizeof(*p));
     uint8_t v = 0;
     size_t i;
@@ -45,10 +64,10 @@ static void test_decode(void) {
     }
     {
         /* SNAPSHOT with an absurd count must be rejected */
-        const uint8_t snap[] = {'N', 'G', 1, 0x11, 0, 0, 0, 0, 200};
+        const uint8_t snap[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x11, 0, 0, 0, 0, 200};
         CHECK(ngm_decode(snap, sizeof(snap), p, NULL) == NGM_ERR_COUNT);
         /* ROSTER name longer than 32 bytes */
-        uint8_t ro[64] = {'N', 'G', 1, 0x12, 1, 1, 0, 1, 33};
+        uint8_t ro[64] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x12, 1, 1, 0, 1, 33};
         memset(ro + 9, 'x', 33);
         CHECK(ngm_decode(ro, 9 + 33, p, NULL) == NGM_ERR_STRING);
     }
@@ -170,6 +189,45 @@ static void test_menu_flow(void) {
     remove(path);
 }
 
+static void test_drive(void) {
+    ngm_player_state s;
+    ngm_drive_cmd c;
+    float car[3] = {0, 0, 0};
+    memset(&s, 0, sizeof(s));
+    s.flags = NGM_FLAG_IN_VEHICLE;
+    s.vehicle_model = 1;
+    s.heading = 0.5f; s.pitch = 0.1f; s.roll = -0.2f;
+    /* parked and in place: nothing to do */
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_NONE);
+    /* moving, in place: same velocity, rotation follows */
+    s.vel[0] = 10;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH);
+    CHECK(c.vel[0] == 10 && c.vel[1] == 0 && c.heading == 0.5f && c.pitch == 0.1f && c.roll == -0.2f);
+    /* 1 m behind: pulled forward by NGM_DRIVE_PULL */
+    s.pos[0] = 1;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH && fabsf(c.vel[0] - (10 + NGM_DRIVE_PULL)) < 1e-4f);
+    /* the pull is capped */
+    s.pos[0] = 5.9f;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH && fabsf(c.vel[0] - (10 + NGM_DRIVE_MAX_PULL)) < 1e-3f);
+    /* dead reckoning: 0.3 s old at 10 m/s puts the target 3 m ahead */
+    s.pos[0] = 0;
+    CHECK(ngm_drive_step(car, &s, 0.3f, &c) == NGM_DRIVE_PUSH && fabsf(c.vel[0] - (10 + 3 * NGM_DRIVE_PULL)) < 1e-3f);
+    /* age is capped: 10 s old is treated as NGM_DRIVE_MAX_AGE_S */
+    CHECK(ngm_drive_step(car, &s, 10.0f, &c) == NGM_DRIVE_PUSH && fabsf(c.vel[0] - (10 + 5 * NGM_DRIVE_PULL * 0.8f)) < 1e-3f);
+    /* far off: snap to the target */
+    s.pos[1] = 7;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_SNAP && c.pos[1] == 7 && c.vel[0] == 10);
+    /* parked but displaced: pulled back */
+    s.vel[0] = 0; s.pos[1] = 0; s.pos[0] = 1;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH && c.vel[0] > 0);
+    /* bad input */
+    s.pitch = NAN;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_NONE);
+    s.pitch = 0; car[2] = NAN;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_NONE);
+    CHECK(ngm_drive_step(NULL, &s, 0, &c) == NGM_DRIVE_NONE && ngm_drive_step(car, NULL, 0, &c) == NGM_DRIVE_NONE);
+}
+
 static void test_loco(void) {
     ngm_loco l;
     ngm_loco_cmd c;
@@ -263,6 +321,7 @@ int main(void) {
     test_serverlist_persistence();
     test_menu_flow();
     test_loco();
+    test_drive();
     ngm_net_shutdown();
     if (failures) {
         fprintf(stderr, "%d test(s) failed\n", failures);

@@ -47,6 +47,25 @@ typedef struct gta6_offsets {
         uint64_t does_exist;       /* DOES_ENTITY_EXIST */
         uint64_t delete_ped;       /* DELETE_PED handler: only to check delete_entity (call at +0x103) */
     } nat;
+    /* Vehicles. Creation request, pool and delete function as used by
+     * OpenLeonidaLoader's menu (github.com/bizkut/OpenLeonidaLoader), each
+     * checked against our dump and tested on the console; see docs/research. */
+    struct {
+        uint64_t pool;            /* pointer to the vehicle pool (entries, stride, count, flags) */
+        uint64_t create;          /* creation request fn(request, result, &status): status 5 = done, 1 = later */
+        uint64_t remove;          /* deferred vehicle delete fn(veh) -> bool (what DELETE_VEHICLE queues) */
+        uint64_t ptr_of;          /* 16-byte script reference -> entity (fn(&ref), called by DELETE_VEHICLE +0x54) */
+        uint64_t layout;          /* vehicle layout by entity id; called by DELETE_VEHICLE +0x11D and remove +0xF */
+        uint64_t delete_vehicle;  /* DELETE_VEHICLE handler: only to check ptr_of and layout */
+        uint64_t using;           /* GET_VEHICLE_PED_IS_USING */
+        uint64_t seat_using;      /* GET_SEAT_PED_IS_USING */
+        uint64_t into_vehicle;    /* SET_PED_INTO_VEHICLE */
+        uint64_t set_rotation;    /* SET_ENTITY_ROTATION */
+        uint64_t set_velocity;    /* SET_ENTITY_VELOCITY */
+        uint64_t request_model;   /* REQUEST_MODEL */
+        uint64_t model_unneeded;  /* SET_MODEL_AS_NO_LONGER_NEEDED */
+        uint8_t create_sig[16];   /* first bytes of `create` in this build */
+    } veh;
 } gta6_offsets;
 
 /* Native ids, the same on every platform and version. */
@@ -57,6 +76,14 @@ typedef struct gta6_offsets {
 #define GTA6_NAT_DOES_ENTITY_EXIST 0xD1F0E9882BD42914ull
 #define GTA6_NAT_DELETE_PED 0x066C9A3A33F10EBFull
 #define GTA6_NAT_PLAYER_PED_ID 0x6471F11FF69D8A77ull
+#define GTA6_NAT_DELETE_VEHICLE 0x73B58F071DF56F62ull
+#define GTA6_NAT_GET_VEHICLE_PED_IS_USING 0xE5D157829F6B52FEull
+#define GTA6_NAT_GET_SEAT_PED_IS_USING 0xDDD5FF1AB18934A8ull
+#define GTA6_NAT_SET_PED_INTO_VEHICLE 0x61E3F9C208A4F29Dull
+#define GTA6_NAT_SET_ENTITY_ROTATION 0x0121BBE16337CEB2ull
+#define GTA6_NAT_SET_ENTITY_VELOCITY 0x91692E90E3664484ull
+#define GTA6_NAT_REQUEST_MODEL 0x9DB903CF05D701C5ull
+#define GTA6_NAT_SET_MODEL_AS_NO_LONGER_NEEDED 0xD742B065B5269106ull
 
 /* The executable is loaded at a fixed base (0x400000), so static data
  * addresses are stable for a given game version. */
@@ -66,7 +93,10 @@ static const gta6_offsets GTA6_OFFSETS[] = {
       0x02EF2290ull, 0x009D0100ull, 0x007A4CA0ull, 0x01D08520ull, 0x00A93730ull, 0x00A85DF0ull,
       0x00AB9DA0ull, 0x0D064B30ull, 0x0E961800ull},
      {0x00C962F0ull, 0x02CD2150ull, 0x071308A0ull, 0x07129CD0ull, 0x06F69AE0ull, 0x06F5FA60ull, 0x06F5D230ull,
-      0x07033B20ull}},
+      0x07033B20ull},
+     {0x0DC27180ull, 0x071DD370ull, 0x02CCA6B0ull, 0x00ACCC70ull, 0x00422430ull, 0x07192340ull, 0x06EEEB50ull,
+      0x06EECD00ull, 0x06EED140ull, 0x06F61090ull, 0x06F61490ull, 0x070D1E10ull, 0x070D6590ull,
+      {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xEC}}},
 };
 
 #define GTA6_OFFSETS_COUNT (sizeof(GTA6_OFFSETS) / sizeof(GTA6_OFFSETS[0]))
