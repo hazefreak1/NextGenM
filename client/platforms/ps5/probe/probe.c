@@ -1071,6 +1071,15 @@ static void cmd_pwatch(pid_t pid, uint64_t addr, uint64_t timeout_ms, uint64_t l
             struct ptrace_lwpinfo li;
             int j;
             if (sys_ptrace(PT_GETREGS, tids[k], (caddr_t)&r, 0) != 0) continue;
+            if ((uint64_t)r.r_rip >= 0x400000 && (uint64_t)r.r_rip < 0x936C000)
+                out("thread %d rip %llx rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx rsp %llx "
+                    "r8 %llx r9 %llx r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx\n", (int)tids[k],
+                    (unsigned long long)r.r_rip, (unsigned long long)r.r_rax, (unsigned long long)r.r_rbx,
+                    (unsigned long long)r.r_rcx, (unsigned long long)r.r_rdx, (unsigned long long)r.r_rsi,
+                    (unsigned long long)r.r_rdi, (unsigned long long)r.r_rbp, (unsigned long long)r.r_rsp,
+                    (unsigned long long)r.r_r8, (unsigned long long)r.r_r9, (unsigned long long)r.r_r10,
+                    (unsigned long long)r.r_r11, (unsigned long long)r.r_r12, (unsigned long long)r.r_r13,
+                    (unsigned long long)r.r_r14, (unsigned long long)r.r_r15);
             if (proc_read(pid, (uint64_t)r.r_rsp, stk, sizeof(stk)) != 0) continue;
             for (j = 0; j < 0x2000; j++) {
                 if (stk[j] >= addr - 0x80 && stk[j] < addr + len + 0x80) {
