@@ -21,6 +21,7 @@ Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://k
 - **CI** baut zusätzlich das fremde Automatisierungs-Werkzeug [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (GPL-3.0, unverändert, fester Commit) als Artefakt `ps5-devloop`: virtueller DualSense und Screenshots für automatisiertes Testen.
 
 ### Geändert
+- Analyse-Notizen: Erzeugungsweg für Figuren aus dem öffentlichen Projekt `gta6-web-menu` (0x6162, XeMo) gegen unseren Dump und das laufende Spiel geprüft (Signaturen, freie Stellen, Jasons Modell-ID). Ausgeführt ist er noch nicht.
 - Analyse-Notizen: `0x031340C0` legt nur einen Registereintrag an, keine ganze Figur. Dazu Aufbau und Größen der Spieldateien (`RPF9`, Kopf verschlüsselt).
 - `ngm-probe`: neuer Befehl `pwatch` (Daten-Watchpoint über Seitenschutz). Er hat auf der PS5 bisher keinen Treffer geliefert und gilt als **nicht verlässlich**. Ein Versuch mit Hardware-Debug-Registern hat das Spiel beendet und wurde wieder entfernt.
 - Analyse-Notizen: warum fremde Figuren beim Versetzen zurückspringen (Frame-Update `0x0545D960` → `0x0057BA70`). Ein früherer Messfehler ist korrigiert. Neues Ziel ist eine eigene Figur ohne KI.
