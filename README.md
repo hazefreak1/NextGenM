@@ -15,8 +15,10 @@ Jeder kann einen eigenen Server (z. B. auf einem Ubuntu-VPS) betreiben; Spieler 
 | Installation auf Ubuntu (systemd), Docker | ✅ |
 | Client-Kern (C) – Verbinden, Mitspieler-Sync, Serverliste per IP/Domain, Menü „Online Modus“ | ✅ fertig, getestet |
 | Desktop-Simulator (Testclient ohne Spiel) | ✅ |
-| PS5-Payload – Netzwerk-Thread, Konfiguration, Auto-Connect | 🟡 geschrieben, noch nicht auf Konsole getestet |
-| PS5-Spiel-Hooks – Menüeintrag, Spieler lesen, Mitspieler anzeigen | ❌ offen (braucht Reverse Engineering der Spielversion) |
+| PS5-Payload – Netzwerk, Konfiguration, Auto-Connect | ✅ auf der Konsole getestet (GTA VI 01.002.001) |
+| PS5: eigenen Spieler lesen | ✅ |
+| PS5: Mitspieler anzeigen (Jason-Figur, Position und Blickrichtung vom Server) | ✅ auf der Konsole gesehen; noch ohne Laufanimation, Löschen fehlt (Figur wird geparkt) |
+| PS5: Menüeintrag „Online Modus“ | ❌ offen |
 | Xbox / PC | 🔜 vorbereitet (gleiches Protokoll, gleicher Client-Kern) |
 
 Was im Spiel aktuell möglich sein soll: Server beitreten und die anderen Spieler sehen – noch keine weiteren Aktionen (bewusst, siehe Roadmap).
@@ -96,3 +98,11 @@ Alle Änderungen stehen in [CHANGELOG.md](CHANGELOG.md).
 ## Lizenz
 
 MIT – siehe [LICENSE](LICENSE).
+
+### Danksagung und übernommener Code
+
+Das Erzeugen von Figuren auf der PS5 (`client/platforms/ps5/gta6_ped.c`: Weg über die Erzeugungs-Warteschlange, Aufruf-Höhle, Aufruf-Stub und Erzeugungs-Adapter) stammt aus dem
+[GTA VI Web Menu](https://github.com/firmanjml/gta6-web-menu). Es baut auf
+[GTA VI Live Mods](https://github.com/0xOthmanGTA/GTA6-Live-Mods) von **0x6162** und
+[Basic Menu](https://github.com/OnlyMoisties/basic-menu-src) von **XeMo** auf. Danke!
+Für diese Teile gelten zusätzlich deren Bedingungen: Namensnennung, das Projekt bleibt öffentlich und quelloffen, kein Verkauf.

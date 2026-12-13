@@ -6,6 +6,8 @@ Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://k
 ## [Unreleased]
 
 ### Hinzugefügt
+- **PS5: Mitspieler im Spiel sichtbar.** Für jeden Mitspieler erzeugt der Payload eine Jason-Figur über die Erzeugungs-Warteschlange von GTA VI (`gta6_ped.c`) und setzt bei jedem Update Position und Blickrichtung vom Server. Auf der Konsole mit Server und zweitem Spieler getestet. Weg und Adapter-Code aus dem GTA VI Web Menu (0x6162, XeMo; siehe README). Noch ohne Laufanimation; verlassene Spieler werden geparkt statt gelöscht.
+- Simulator: `--at X Y Z` und `--radius R`, damit ein Test-Spieler um einen bestimmten Weltpunkt läuft.
 - **PS5: Spielerposition aus GTA VI** (PPSA38500, nur Version 01.002.001): Der Payload liest die Position des lokalen Spielers (nur lesend) und sendet sie an den Server. Adressen stehen in `client/platforms/ps5/gta6_offsets.h`. Vor dem Lesen wird anhand eines bekannten Werts geprüft, ob genau diese Spielversion läuft; sonst wird nichts gelesen.
 - Die an den Server gemeldete Spielversion kommt jetzt aus der erkannten Spielversion (`ps5_game_version()`, 0 solange das Spiel nicht läuft) statt aus einer Konstante beim Bauen.
 - **Forschungs-Payload `ngm-probe`** (`client/platforms/ps5/probe/`, Port 9050): liest Spielspeicher nur lesend; Suche nach Werten, 16-Byte-ausgerichteten Positionsvektoren (Filter auf x/y) und Zeigern.

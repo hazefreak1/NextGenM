@@ -39,7 +39,7 @@ Unter `/data/nextgenm/`:
 Alles in `game_ps5.c`, für **eine** bestimmte Spielversion (`NGM_PS5_GAME_VERSION`):
 
 1. **Lokalen Spieler lesen**: Position, Blickrichtung, Geschwindigkeit, Flags.
-2. **Mitspieler darstellen**: Figur (Ped) erzeugen, KI aus, pro Spieler-ID merken; bewegen (zwischen Updates interpolieren); löschen.
+2. **Mitspieler darstellen**: ✅ `gta6_ped.c` erzeugt eine Jason-Figur über die Erzeugungs-Warteschlange des Spiels und setzt Position und Blickrichtung bei jedem Update; die Figur bleibt, wo wir sie hinstellen (keine KI-Bewegung beobachtet). Offen: Laufanimation, Interpolation, echtes Löschen (zurzeit wird geparkt und wiederverwendet), anderer Skin (Modell-Hash statt `GTA6_MODEL_JASON`).
 3. **Menü**: Eintrag „Online Modus“ im Hauptmenü, `ngm_menu_view` zeichnen, Tasten weiterleiten, Systemtastatur für die Adresse öffnen.
 4. **Threading**: Spielfunktionen nur im Spiel-Thread aufrufen; der Netzwerk-Thread reicht Arbeit über eine Warteschlange weiter (`ps5_game_poll`).
 5. **Benachrichtigungen**: `ps5_notify` → System-Toast (siehe SDK-Beispiel `samples/notify`).
