@@ -6,6 +6,8 @@
  *
  *   ngm-sim query <address>
  *   ngm-sim join  <address> <name> [--seconds N] [--expect N] [--platform ps5|xbox|pc]
+ *                 [--at X Y Z] [--radius R]   walk around this world point (e.g. next to
+ *                                            a console player, to see the figure in game)
  *   ngm-sim menu  <address> <name>      scripted walk through the "Online Modus" menu
  */
 #include "ngm_menu.h"
@@ -34,22 +36,26 @@ static void sleep_ms(unsigned ms) {
 
 typedef struct sim {
     uint64_t start;
-    float cx, cy;
+    float cx, cy, cz, radius;
     int spawned_total;
 } sim;
 
 static int g_verbose = 0;
+static int g_have_at = 0;
+static float g_at[3], g_radius = 10.0f;
 
 static int sim_get_local_state(void *u, ngm_player_state *s) {
     sim *g = (sim *)u;
     float t = (float)(now_ms() - g->start) / 1000.0f;
     memset(s, 0, sizeof(*s));
-    s->pos[0] = g->cx + 10.0f * cosf(t);
-    s->pos[1] = g->cy + 10.0f * sinf(t);
-    s->pos[2] = 30.0f;
-    s->heading = t;
-    s->vel[0] = -10.0f * sinf(t);
-    s->vel[1] = 10.0f * cosf(t);
+    float w = 1.4f / g->radius; /* walking speed, 1.4 m/s */
+    t *= w;
+    s->pos[0] = g->cx + g->radius * cosf(t);
+    s->pos[1] = g->cy + g->radius * sinf(t);
+    s->pos[2] = g->cz;
+    s->vel[0] = -g->radius * w * sinf(t);
+    s->vel[1] = g->radius * w * cosf(t);
+    s->heading = atan2f(s->vel[1], s->vel[0]);
     return 1;
 }
 
@@ -103,8 +109,10 @@ static ngm_client *make_client(sim *g, const char *name, uint8_t platform) {
     snprintf(cfg.name, sizeof(cfg.name), "%s", name);
     for (p = name; *p; p++) h = h * 31 + (unsigned char)*p;
     g->start = now_ms();
-    g->cx = (float)(h % 200);
-    g->cy = (float)((h / 200) % 200);
+    g->cx = g_have_at ? g_at[0] : (float)(h % 200);
+    g->cy = g_have_at ? g_at[1] : (float)((h / 200) % 200);
+    g->cz = g_have_at ? g_at[2] : 30.0f;
+    g->radius = g_radius;
     return ngm_client_create(&cfg, &api);
 }
 
@@ -246,6 +254,7 @@ static void usage(void) {
             "NextGenM Desktop-Simulator\n"
             "  ngm-sim query <adresse>\n"
             "  ngm-sim join  <adresse> <name> [--seconds N] [--expect N] [--platform ps5|xbox|pc] [--verbose]\n"
+            "                [--at X Y Z] [--radius R]\n"
             "  ngm-sim menu  <adresse> <name>\n");
 }
 
@@ -264,9 +273,19 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--expect") && i + 1 < argc) expect = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--platform") && i + 1 < argc) platform = parse_platform(argv[++i]);
             else if (!strcmp(argv[i], "--verbose")) g_verbose = 1;
+            else if (!strcmp(argv[i], "--at") && i + 3 < argc) {
+                g_at[0] = (float)atof(argv[i + 1]);
+                g_at[1] = (float)atof(argv[i + 2]);
+                g_at[2] = (float)atof(argv[i + 3]);
+                g_have_at = 1;
+                i += 3;
+            } else if (!strcmp(argv[i], "--radius") && i + 1 < argc) g_radius = (float)atof(argv[++i]);
             else { usage(); return 2; }
         }
-        if (seconds <= 0 || seconds > 3600 || platform == NGM_PLATFORM_UNKNOWN) { usage(); return 2; }
+        if (seconds <= 0 || seconds > 3600 || platform == NGM_PLATFORM_UNKNOWN || !(g_radius >= 0.5f && g_radius <= 1000.0f)) {
+            usage();
+            return 2;
+        }
         rc = cmd_join(argv[2], argv[3], seconds, expect, platform);
     } else if (!strcmp(argv[1], "menu") && argc >= 4) {
         rc = cmd_menu(argv[2], argv[3]);
