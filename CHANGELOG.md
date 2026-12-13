@@ -21,6 +21,8 @@ Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://k
 - **CI** baut zusätzlich das fremde Automatisierungs-Werkzeug [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (GPL-3.0, unverändert, fester Commit) als Artefakt `ps5-devloop`: virtueller DualSense und Screenshots für automatisiertes Testen.
 
 ### Geändert
+- `ngm-probe`: neuer Befehl `pwatch` (Daten-Watchpoint über Seitenschutz). Er hat auf der PS5 bisher keinen Treffer geliefert und gilt als **nicht verlässlich**. Ein Versuch mit Hardware-Debug-Registern hat das Spiel beendet und wurde wieder entfernt.
+- Analyse-Notizen: warum fremde Figuren beim Versetzen zurückspringen (Frame-Update `0x0545D960` → `0x0057BA70`). Ein früherer Messfehler ist korrigiert. Neues Ziel ist eine eigene Figur ohne KI.
 - CI: Die Microsoft-Paketquelle des Runners wird vor `apt-get update` entfernt (sie antwortete zeitweise mit 403 und brach den Build ab).
 - `ngm-probe`: neuer Befehl `bp` (Haltepunkt). Er wartet, bis das Spiel eine Code-Adresse ausführt, und meldet dann Register, Aufrufkette und Stack dieses Threads. Danach stellt er den Code wieder her und lässt das Spiel weiterlaufen. Treffen mehrere Threads gleichzeitig auf den Haltepunkt, werden die Nachzügler zurückgesetzt und ihre Signale abgefangen. (Beim ersten Versuch ohne diesen Schutz ist das Spiel beim 5. Treffer beendet worden; die genaue Ursache ist nicht bewiesen.)
 - `ngm-probe` bedient jede Verbindung in einem eigenen Thread mit Sende-Zeitlimit und ignoriert SIGPIPE. Eine abgebrochene oder hängende Verbindung blockiert den Payload nicht mehr.
