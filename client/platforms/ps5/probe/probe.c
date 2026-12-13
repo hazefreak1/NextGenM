@@ -28,10 +28,6 @@
  *   alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> "OK addr"
  *   bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,
  *                              backtrace and stack bytes of that thread, then continue
- *   watch <pid> <addr> [ms] [len] [rw] [hits]  hardware watchpoint (debug registers of
- *                              every thread): reports each different code address that
- *                              touches addr (len 1/2/4/8, rw 1 = write, 3 = read+write;
- *                              default 4, 1; stops after hits, default 32, or ms, 5000)
  *   notify <text>              on-screen notification
  *   app                        app id of the running title (0 or negative: none)
  *   kill                       close the running title
@@ -100,8 +96,6 @@
     " alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> \"OK addr\"\n" \
     " bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,\n" \
     "                              backtrace and stack bytes of that thread, then continue\n" \
-    " watch <pid> <addr> [ms] [len] [rw] [hits]  hardware watchpoint: each code address\n" \
-    "                            touching addr (len 1/2/4/8, rw 1 write, 3 read+write)\n" \
     " notify <text>              on-screen notification\n" \
     " app                        app id of the running title (0 or negative: none)\n" \
     " kill                       close the running title\n" \
@@ -958,122 +952,6 @@ static void cmd_bp(pid_t pid, uint64_t addr, uint64_t timeout_ms, size_t stack_b
     else out("ERR timeout (no hit)\n");
 }
 
-#ifndef PT_GETDBREGS
-#define PT_GETDBREGS 37
-#define PT_SETDBREGS 38
-#endif
-
-/* Set (dr7 != 0) or clear (dr7 = 0) debug register 0 on every thread of a
- * stopped process. Returns the number of threads changed, -1 on no threads. */
-static int set_watch_all(pid_t pid, uint64_t addr, uint64_t dr7) {
-    static lwpid_t tids[2048];
-    int nt = get_threads(pid, tids, 2048), k, ok = 0;
-    for (k = 0; k < nt; k++) {
-        struct dbreg d;
-        if (sys_ptrace(PT_GETDBREGS, tids[k], (caddr_t)&d, 0) != 0) continue;
-        d.dr[0] = dr7 ? addr : 0;
-        d.dr[6] = 0;
-        d.dr[7] = (d.dr[7] & ~(uint64_t)0xF0003) | dr7;
-        if (sys_ptrace(PT_SETDBREGS, tids[k], (caddr_t)&d, 0) == 0) ok++;
-    }
-    return nt < 0 ? -1 : ok;
-}
-
-/* Hardware watchpoint: every thread traps right after an instruction that
- * touches [addr, addr+len). Each different code address is reported once with
- * registers and backtrace; the game continues after every hit. */
-static void cmd_watch(pid_t pid, uint64_t addr, uint64_t timeout_ms, int len, int rw, int maxhits) {
-    static uint64_t seen[64];
-    int nseen = 0, hits = 0, st, nset, lenbits, done = 0;
-    uint64_t t0, dr7;
-    switch (len) { case 1: lenbits = 0; break; case 2: lenbits = 1; break; case 8: lenbits = 2; break; default: len = 4; lenbits = 3; }
-    if (rw != 3) rw = 1;
-    if (addr & (uint64_t)(len - 1)) { out("ERR addr must be aligned to len\n"); return; }
-    dr7 = 1 | ((uint64_t)rw << 16) | ((uint64_t)lenbits << 18);
-    if (pt_attach(pid) != 0) { out("ERR attach %d\n", errno); return; }
-    nset = set_watch_all(pid, addr, dr7);
-    if (nset <= 0) { pt_detach(pid); out("ERR setdbregs %d (threads %d)\n", errno, nset); return; }
-    out("armed %d threads\n", nset);
-    if (sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) != 0) { set_watch_all(pid, addr, 0); pt_detach(pid); out("ERR continue\n"); return; }
-    t0 = ms_now();
-    while (!done) {
-        pid_t w = waitpid(pid, &st, WNOHANG);
-        if (w < 0 && errno != EINTR) break;
-        if (w == pid && (WIFEXITED(st) || WIFSIGNALED(st))) { out("ERR process died\n"); return; }
-        if (w == pid && WIFSTOPPED(st)) {
-            int sig = WSTOPSIG(st), k, known = 0;
-            struct ptrace_lwpinfo li;
-            struct dbreg d;
-            struct reg r;
-            if (sig == SIGTRAP && sys_ptrace(PT_LWPINFO, pid, (caddr_t)&li, sizeof(li)) == 0 &&
-                sys_ptrace(PT_GETDBREGS, li.pl_lwpid, (caddr_t)&d, 0) == 0 && (d.dr[6] & 1)) {
-                d.dr[6] = 0;
-                sys_ptrace(PT_SETDBREGS, li.pl_lwpid, (caddr_t)&d, 0);
-                sig = 0;
-                hits++;
-                if (sys_ptrace(PT_GETREGS, li.pl_lwpid, (caddr_t)&r, 0) == 0) {
-                    for (k = 0; k < nseen; k++) if (seen[k] == (uint64_t)r.r_rip) known = 1;
-                    if (!known && nseen < 64) {
-                        uint64_t rbp = (uint64_t)r.r_rbp;
-                        seen[nseen++] = (uint64_t)r.r_rip;
-                        out("hit tid %d rip %llx (after the access)\n", (int)li.pl_lwpid, (unsigned long long)r.r_rip);
-                        out("rdi %llx rsi %llx rdx %llx rcx %llx r8 %llx r9 %llx rax %llx rbx %llx\n",
-                            (unsigned long long)r.r_rdi, (unsigned long long)r.r_rsi, (unsigned long long)r.r_rdx,
-                            (unsigned long long)r.r_rcx, (unsigned long long)r.r_r8, (unsigned long long)r.r_r9,
-                            (unsigned long long)r.r_rax, (unsigned long long)r.r_rbx);
-                        out("r12 %llx r13 %llx r14 %llx r15 %llx rsp %llx rbp %llx\n",
-                            (unsigned long long)r.r_r12, (unsigned long long)r.r_r13, (unsigned long long)r.r_r14,
-                            (unsigned long long)r.r_r15, (unsigned long long)r.r_rsp, (unsigned long long)r.r_rbp);
-                        for (k = 0; k < 12 && rbp; k++) {
-                            uint64_t fr[2];
-                            if (proc_read(pid, rbp, fr, 16) != 0) break;
-                            out("bt %llx\n", (unsigned long long)fr[1]);
-                            if (fr[0] <= rbp) break;
-                            rbp = fr[0];
-                        }
-                    }
-                }
-                if (hits >= maxhits) done = 1;
-            }
-            if (done) break; /* stays stopped */
-            sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, sig == SIGSTOP ? 0 : sig);
-            continue;
-        }
-        if (ms_now() - t0 > timeout_ms) {
-            kill(pid, SIGSTOP);
-            for (;;) {
-                if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) == SIGSTOP) break;
-                sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st));
-            }
-            break;
-        }
-        usleep(200);
-    }
-    /* stopped: disarm every thread, then swallow traps that were already pending */
-    set_watch_all(pid, addr, 0);
-    {
-        uint64_t d0 = ms_now();
-        if (sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) == 0) {
-            while (ms_now() - d0 < 300) {
-                pid_t w = waitpid(pid, &st, WNOHANG);
-                if (w == pid && WIFSTOPPED(st)) {
-                    int sig = WSTOPSIG(st);
-                    sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, (sig == SIGTRAP || sig == SIGSTOP) ? 0 : sig);
-                } else if (w == pid) { out("ERR process died\n"); return; }
-                usleep(500);
-            }
-            kill(pid, SIGSTOP);
-            for (;;) {
-                if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) == SIGSTOP) break;
-                sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st));
-            }
-        }
-    }
-    pt_detach(pid);
-    out("hits %d sites %d\n", hits, nseen);
-    out("END\n");
-}
-
 typedef struct notify_request {
     char useless[45];
     char message[3075];
@@ -1211,9 +1089,6 @@ static int handle(int fd, char *line) {
         cmd_alloc(pid, (size_t)parse_num(argv[2]), argc >= 4 ? (int)parse_num(argv[3]) : PROT_READ | PROT_WRITE);
     else if (!strcmp(cmd, "bp") && argc >= 3)
         cmd_bp(pid, parse_hex(argv[2]), argc >= 4 ? parse_num(argv[3]) : 30000, argc >= 5 ? (size_t)parse_num(argv[4]) : 0x100);
-    else if (!strcmp(cmd, "watch") && argc >= 3)
-        cmd_watch(pid, parse_hex(argv[2]), argc >= 4 ? parse_num(argv[3]) : 5000, argc >= 5 ? (int)parse_num(argv[4]) : 4,
-                  argc >= 6 ? (int)parse_num(argv[5]) : 1, argc >= 7 ? (int)parse_num(argv[6]) : 32);
     else if (!strcmp(cmd, "notify")) cmd_notify(rest ? rest : "");
     else if (!strcmp(cmd, "app")) cmd_app();
     else if (!strcmp(cmd, "kill")) cmd_kill();
