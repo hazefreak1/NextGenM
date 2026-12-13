@@ -20,9 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Bauen
+      - name: Build
         run: cargo build --release -p ngm-server
-      - name: Packen
+      - name: Package
         run: |
           name=ngm-server-${{ matrix.target }}.tar.gz
           tar -czf "$name" -C target/release ngm-server
@@ -41,7 +41,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Release anlegen
+      - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

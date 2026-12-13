@@ -1,25 +1,27 @@
-# Automatisierung der PS5 (Tests ohne Person an der Konsole)
+# Driving the PS5 automatically (tests without a person at the console)
 
-Getestet am 13.12.2026 auf Firmware 13.60 (`fw=0x13600007`).
+Tested on 2026-12-13/14, firmware 13.60.
 
-| Was | Werkzeug | Befehl |
+| What | Tool | Command |
 |---|---|---|
-| Spiel starten / beenden | `ngm-probe` (Port 9050) | `tools/ngm_probe.py <ip> cmd "launch PPSA38500"`, `cmd kill`, `cmd app` |
-| Nach Absturz neu starten | `tools/ngm_watch.py` | `python tools/ngm_watch.py <ip>` (Log: `~/nextgenm-logs/watch.log`) |
-| Controller bedienen | [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (Port 9112, GPL-3.0, eigenes Werkzeug) | `tools/ps5loop.py open`, `seq right cross wait:1000`, `close` |
+| Start / close the game | `ngm-probe` (port 9050) | `tools/ngm_probe.py <ip> cmd "launch PPSA38500"`, `cmd kill`, `cmd app` |
+| Restart after a crash | `tools/ngm_watch.py` | `python tools/ngm_watch.py <ip>` (log: `~/nextgenm-logs/watch.log`) |
+| Replace the NextGenM payload | `tools/ps5_redeploy.py` | `python tools/ps5_redeploy.py <ip> nextgenm.elf` |
+| Read the payload's log | FTP (port 2121) | `/data/nextgenm/client.log` |
+| Use the controller | [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (port 9112, GPL-3.0, separate tool) | `tools/ps5loop.py open`, `seq right cross wait:1000`, `close` |
 | Screenshot | PS5 DevLoop | `tools/ps5loop.py shot` → `captures/shot-*.jpg` |
+| A second player | desktop simulator | `ngm-sim join <server> Tester --at X Y Z --radius 3` |
 
-Einrichtung:
+Setup:
 
-1. Payloads aus der CI holen: `gh run download <run> -D ~/nextgenm-payloads` (Artefakte `ps5-payloads`, `ps5-devloop`).
-2. Probe ersetzen: `tools/ngm_probe.py <ip> cmd quit`, dann `deploy …/ngm-probe.elf`.
-3. DevLoop laden: `tools/ngm_probe.py <ip> deploy …/ps5loop.elf`. Den PC-Teil von DevLoop gibt es
-   als Klon auf demselben Commit (`118000a`), dort `.env` mit `PS5_HOST=<ip>` anlegen.
+1. Get the payloads from CI: `gh run download <run> -D ~/nextgenm-payloads` (artifacts `ps5-payloads`, `ps5-devloop`).
+2. Replace the probe: `tools/ngm_probe.py <ip> cmd quit`, then `deploy …/ngm-probe.elf`.
+3. Load DevLoop: `tools/ngm_probe.py <ip> deploy …/ps5loop.elf`. Its PC side is a clone at the same commit (`118000a`) with `.env` containing `PS5_HOST=<ip>`.
 
-Hinweise:
+Notes:
 
-- `ps5loop.py open` trennt den echten Controller, mit der PS-Taste kommt er zurück.
-- `shot` hält 1,2 s lang Create gedrückt und löscht das Bild danach wieder aus der Galerie. Ohne HDR ist das Bild ein JPEG.
-  Den Schritt zum Verkleinern mit ImageMagick (`magick`) überspringt man, wenn es nicht installiert ist; das Original bleibt dann erhalten.
-- Geprüft: `launch PPSA38500` startet GTA VI (App-ID zurückgemeldet, Prozess läuft). Screenshot vom Home-Bildschirm funktioniert.
-  Steuerung im Spiel ist noch nicht ausprobiert.
+- `ps5loop.py open` disconnects the real controller; the PS button brings it back.
+- `shot` holds Create for 1.2 s and deletes the picture from the gallery afterwards. Without HDR it is a JPEG. The resize step needs ImageMagick (`magick`); without it the original is kept.
+- `cmd kill` answers `ERR kill 80940017` but the game still closes; wait about 12 s before `launch`, otherwise the console shows "cannot start".
+- After a launch the game continues the last save into the world by itself (about 45 s).
+- When the game camera turns cinematic (idle), a short push on the right stick brings the play camera back.

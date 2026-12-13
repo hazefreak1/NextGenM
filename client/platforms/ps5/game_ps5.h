@@ -10,7 +10,7 @@ uint32_t ps5_game_version(void);
 /* Fills the ngm_game_api table with the PS5 implementation. */
 void ps5_game_api(ngm_game_api *api);
 
-/* Hooks the game's main/pause menu ("Online Modus" entry, input, drawing,
+/* Hooks the game's main/pause menu ("Online Mode" entry, input, drawing,
  * keyboard). Returns NGM_OK or NGM_ERR_UNIMPLEMENTED while the game offsets
  * are not known yet. */
 int ps5_game_install_hooks(ngm_menu *menu);

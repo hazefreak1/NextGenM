@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# NextGenM Server – Installation auf Ubuntu/Debian (systemd).
+# NextGenM server – install on Ubuntu/Debian (systemd).
 #
 #   curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install.sh | sudo bash
 #
-# oder aus einem geklonten Repo:  sudo ./deploy/install.sh
+# or from a cloned repo:  sudo ./deploy/install.sh
 #
-# Optionen (Umgebungsvariablen):
-#   NGM_VERSION=v0.1.0   bestimmte Release-Version statt der neuesten
-#   NGM_FROM_SOURCE=1    aus dem Quellcode bauen (installiert Rust, falls nötig)
+# Options (environment variables):
+#   NGM_VERSION=v0.1.0   a specific release instead of the latest
+#   NGM_FROM_SOURCE=1    build from source (installs Rust if needed)
 set -euo pipefail
 
 REPO="skbenni/NextGenM"
@@ -15,11 +15,11 @@ PREFIX=/opt/nextgenm
 CONF_DIR=/etc/nextgenm
 SERVICE=/etc/systemd/system/nextgenm.service
 
-die() { echo "Fehler: $*" >&2; exit 1; }
+die() { echo "Error: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
 
-[ "$(id -u)" -eq 0 ] || die "bitte mit sudo ausführen"
-command -v systemctl >/dev/null || die "systemd wird benötigt"
+[ "$(id -u)" -eq 0 ] || die "please run with sudo"
+command -v systemctl >/dev/null || die "systemd is required"
 
 # Run from a cloned repo? (When piped through bash there is no script file.)
 SRC_ROOT=""
@@ -37,19 +37,19 @@ get_binary() {
   case "$arch" in
     x86_64) target="x86_64-unknown-linux-gnu" ;;
     aarch64|arm64) target="aarch64-unknown-linux-gnu" ;;
-    *) die "Architektur $arch wird nicht als fertiges Paket angeboten – NGM_FROM_SOURCE=1 verwenden" ;;
+    *) die "no ready-made package for architecture $arch – use NGM_FROM_SOURCE=1" ;;
   esac
   if [ -n "${NGM_VERSION:-}" ]; then
     url="https://github.com/$REPO/releases/download/$NGM_VERSION/ngm-server-$target.tar.gz"
   else
     url="https://github.com/$REPO/releases/latest/download/ngm-server-$target.tar.gz"
   fi
-  info "lade $url"
+  info "downloading $url"
   curl -fsSL "$url" -o "$TMP/ngm.tar.gz" || return 1
-  curl -fsSL "$url.sha256" -o "$TMP/ngm.tar.gz.sha256" || die "Prüfsumme fehlt im Release"
-  (cd "$TMP" && echo "$(cut -d' ' -f1 ngm.tar.gz.sha256)  ngm.tar.gz" | sha256sum -c --quiet) || die "Prüfsumme stimmt nicht"
+  curl -fsSL "$url.sha256" -o "$TMP/ngm.tar.gz.sha256" || die "checksum missing in the release"
+  (cd "$TMP" && echo "$(cut -d' ' -f1 ngm.tar.gz.sha256)  ngm.tar.gz" | sha256sum -c --quiet) || die "checksum does not match"
   tar -xzf "$TMP/ngm.tar.gz" -C "$TMP"
-  [ -x "$TMP/ngm-server" ] || die "Archiv enthält kein ngm-server"
+  [ -x "$TMP/ngm-server" ] || die "archive contains no ngm-server"
   BIN="$TMP/ngm-server"
 }
 
@@ -61,13 +61,13 @@ build_from_source() {
     root="$TMP/src"
   fi
   if ! command -v cargo >/dev/null; then
-    info "installiere Build-Werkzeuge und Rust"
+    info "installing build tools and Rust"
     apt-get update -q && apt-get install -yq build-essential curl
     curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
     # shellcheck disable=SC1091
     . "$HOME/.cargo/env"
   fi
-  info "baue ngm-server (kann einige Minuten dauern)"
+  info "building ngm-server (may take a few minutes)"
   (cd "$root" && cargo build --release -p ngm-server)
   BIN="$root/target/release/ngm-server"
 }
@@ -76,20 +76,20 @@ BIN=""
 if [ "${NGM_FROM_SOURCE:-0}" = "1" ]; then
   build_from_source
 elif ! get_binary; then
-  info "kein fertiges Release gefunden – baue aus dem Quellcode"
+  info "no ready-made release found – building from source"
   build_from_source
 fi
 
-info "installiere nach $PREFIX"
+info "installing to $PREFIX"
 id nextgenm >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin nextgenm
 install -d -m 0755 "$PREFIX" "$CONF_DIR"
 install -m 0755 "$BIN" "$PREFIX/ngm-server"
 
 if [ ! -f "$CONF_DIR/server.toml" ]; then
   "$PREFIX/ngm-server" --print-config > "$CONF_DIR/server.toml"
-  info "Konfiguration angelegt: $CONF_DIR/server.toml"
+  info "config created: $CONF_DIR/server.toml"
 else
-  info "bestehende Konfiguration bleibt: $CONF_DIR/server.toml"
+  info "keeping existing config: $CONF_DIR/server.toml"
 fi
 chmod 0644 "$CONF_DIR/server.toml"
 
@@ -103,7 +103,7 @@ fi
 PORT="$(sed -n 's/^[[:space:]]*port[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p' "$CONF_DIR/server.toml" | head -1)"
 PORT="${PORT:-27450}"
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-  info "öffne UDP-Port $PORT in ufw"
+  info "opening UDP port $PORT in ufw"
   ufw allow "$PORT/udp" >/dev/null
 fi
 
@@ -115,9 +115,9 @@ systemctl --no-pager --lines=5 status nextgenm.service || true
 
 cat <<MSG
 
-NextGenM-Server läuft auf UDP-Port $PORT.
-  Konfiguration:  $CONF_DIR/server.toml   (danach: sudo systemctl restart nextgenm)
-  Logs:           journalctl -u nextgenm -f
-  Im Spiel:       Online Modus → Server hinzufügen → <IP-oder-Domain>:$PORT
-Hinter einem Router muss UDP $PORT an diesen Server weitergeleitet werden.
+NextGenM server running on UDP port $PORT.
+  Config:   $CONF_DIR/server.toml   (then: sudo systemctl restart nextgenm)
+  Logs:     journalctl -u nextgenm -f
+  In game:  Online Mode → Add server → <IP-or-domain>:$PORT
+Behind a router, forward UDP $PORT to this server.
 MSG

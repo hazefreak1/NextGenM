@@ -15,60 +15,60 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
-      - name: Rust – Format
+      - name: Rust – format
         run: cargo fmt --all -- --check
       - name: Rust – Clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: Rust – Tests
+      - name: Rust – tests
         run: cargo test --all
-      - name: Server bauen
+      - name: Build server
         run: cargo build --release -p ngm-server
 
-      - name: C-Client bauen
+      - name: Build C client
         run: |
           cmake -S client -B client/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror"
           cmake --build client/build
-      - name: C-Client – Tests
+      - name: C client – tests
         run: ctest --test-dir client/build --output-on-failure
 
-      - name: Interop – Rust-Server + C-Clients (PS5 + PC)
+      - name: Interop – Rust server + C clients (PS5 + PC)
         run: scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim
 
-      - name: PS5-Quellen – Syntaxprüfung (Host-Compiler)
+      - name: PS5 sources – syntax check (host compiler)
         run: gcc -std=c99 -D_DEFAULT_SOURCE -Wall -Werror -fsyntax-only -Iclient/core/include client/platforms/ps5/*.c
 
-      - name: Installationsskript prüfen
+      - name: Check install script
         run: shellcheck deploy/install.sh scripts/interop-test.sh
 
   ps5-payloads:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Werkzeuge
+      - name: Tools
         # The runner's Microsoft package source sometimes answers 403; we don't need it.
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
-      - name: ps5-payload-sdk holen
+      - name: Get ps5-payload-sdk
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v0.50 -R ps5-payload-dev/sdk -p ps5-payload-sdk.zip -D /tmp
           unzip -q /tmp/ps5-payload-sdk.zip -d /opt
           echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
-      - name: Payloads bauen
+      - name: Build payloads
         run: |
           make -C client/platforms/ps5
           make -C client/platforms/ps5/probe
       # Third-party automation payload (virtual controller + screenshots), GPL-3.0,
       # built unchanged at a fixed commit. Not part of NextGenM's code.
-      - name: PS5 DevLoop holen
+      - name: Get PS5 DevLoop
         uses: actions/checkout@v4
         with:
           repository: griches/PS5_DevLoop
           ref: 118000a73dc726f134ee5053b9b04d8bc4605556
           path: third_party/PS5_DevLoop
-      - name: PS5 DevLoop bauen
+      - name: Build PS5 DevLoop
         run: make -C third_party/PS5_DevLoop/payload
       - uses: actions/upload-artifact@v4
         with:

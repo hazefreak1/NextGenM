@@ -16,7 +16,7 @@ struct ngm_menu {
     int line_count;
 };
 
-/* SERVERS screen layout: 0 = "+ Server hinzufügen", 1..count = servers, last = "Zurück". */
+/* SERVERS screen layout: 0 = "+ Add server", 1..count = servers, last = "Back". */
 static int servers_line_count(const ngm_menu *m) { return m->servers.count + 2; }
 
 static void set_status(ngm_menu *m, const char *s) { snprintf(m->status, sizeof(m->status), "%s", s ? s : ""); }
@@ -50,7 +50,7 @@ void ngm_menu_open(ngm_menu *m, uint64_t now_ms) {
     }
     m->screen = NGM_SCREEN_SERVERS;
     m->selected = 0;
-    set_status(m, m->servers.count ? "" : "Noch keine Server – füge einen mit IP oder Domain hinzu");
+    set_status(m, m->servers.count ? "" : "No servers yet – add one by IP or domain");
     ngm_serverlist_refresh(&m->servers, now_ms);
 }
 
@@ -66,7 +66,7 @@ static void connect_selected(ngm_menu *m, int idx, uint64_t now_ms) {
         return;
     }
     m->screen = NGM_SCREEN_CONNECTING;
-    snprintf(msg, sizeof(msg), "Verbinde mit %s:%u …", e->host, (unsigned)e->port);
+    snprintf(msg, sizeof(msg), "Connecting to %s:%u …", e->host, (unsigned)e->port);
     set_status(m, msg);
 }
 
@@ -84,7 +84,7 @@ void ngm_menu_input(ngm_menu *m, ngm_menu_input_t in, uint64_t now_ms) {
             ngm_serverlist_remove(&m->servers, m->selected - 1);
             ngm_serverlist_save(&m->servers, m->path);
             if (m->selected > m->servers.count) m->selected = m->servers.count;
-            set_status(m, "Server entfernt");
+            set_status(m, "Server removed");
         } else if (in == NGM_IN_ACCEPT) {
             if (m->selected == 0) {
                 m->screen = NGM_SCREEN_ADD;
@@ -103,18 +103,18 @@ void ngm_menu_input(ngm_menu *m, ngm_menu_input_t in, uint64_t now_ms) {
         if (in == NGM_IN_BACK) {
             ngm_client_disconnect(m->client);
             m->screen = NGM_SCREEN_SERVERS;
-            set_status(m, "Abgebrochen");
+            set_status(m, "Cancelled");
         }
         break;
     case NGM_SCREEN_SESSION:
-        /* 0 = Weiterspielen, 1 = Server verlassen */
+        /* 0 = Resume, 1 = Leave server */
         if (in == NGM_IN_UP || in == NGM_IN_DOWN) m->selected ^= 1;
         else if (in == NGM_IN_BACK || (in == NGM_IN_ACCEPT && m->selected == 0)) ngm_menu_close(m);
         else if (in == NGM_IN_ACCEPT && m->selected == 1) {
             ngm_client_disconnect(m->client);
             m->screen = NGM_SCREEN_SERVERS;
             m->selected = 0;
-            set_status(m, "Server verlassen");
+            set_status(m, "Left the server");
             ngm_serverlist_refresh(&m->servers, now_ms);
         }
         break;
@@ -130,11 +130,11 @@ void ngm_menu_text(ngm_menu *m, const char *text, uint64_t now_ms) {
     if (!text || !*text) return;
     idx = ngm_serverlist_add(&m->servers, text);
     if (idx < 0) {
-        set_status(m, idx == NGM_ERR_SPACE ? "Serverliste ist voll" : "Ungültige Adresse – Beispiel: 203.0.113.5:27450 oder play.example.com");
+        set_status(m, idx == NGM_ERR_SPACE ? "Server list is full" : "Invalid address – example: 203.0.113.5:27450 or play.example.com");
         return;
     }
-    if (ngm_serverlist_save(&m->servers, m->path) != NGM_OK) set_status(m, "Server hinzugefügt (konnte nicht gespeichert werden)");
-    else set_status(m, "Server hinzugefügt");
+    if (ngm_serverlist_save(&m->servers, m->path) != NGM_OK) set_status(m, "Server added (could not be saved)");
+    else set_status(m, "Server added");
     m->selected = idx + 1;
     ngm_serverlist_refresh(&m->servers, now_ms);
 }
@@ -163,11 +163,11 @@ void ngm_menu_update(ngm_menu *m, uint64_t now_ms) {
 static void server_line(const ngm_server_entry *e, char *out, size_t cap) {
     switch (e->status) {
     case NGM_SRV_ONLINE:
-        snprintf(out, cap, "%s   %u/%u Spieler   %d ms", e->name, (unsigned)e->players, (unsigned)e->max_players, e->ping_ms);
+        snprintf(out, cap, "%s   %u/%u players   %d ms", e->name, (unsigned)e->players, (unsigned)e->max_players, e->ping_ms);
         break;
     case NGM_SRV_QUERYING: snprintf(out, cap, "%s:%u   …", e->host, (unsigned)e->port); break;
     case NGM_SRV_OFFLINE: snprintf(out, cap, "%s:%u   offline", e->host, (unsigned)e->port); break;
-    case NGM_SRV_BAD_ADDRESS: snprintf(out, cap, "%s:%u   Adresse nicht gefunden", e->host, (unsigned)e->port); break;
+    case NGM_SRV_BAD_ADDRESS: snprintf(out, cap, "%s:%u   address not found", e->host, (unsigned)e->port); break;
     default: snprintf(out, cap, "%s:%u", e->host, (unsigned)e->port); break;
     }
 }
@@ -184,24 +184,24 @@ void ngm_menu_view_get(ngm_menu *m, ngm_menu_view *v) {
         return;
     case NGM_SCREEN_SERVERS:
     case NGM_SCREEN_ADD:
-        snprintf(m->title, sizeof(m->title), "Online Modus – Server");
-        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "+ Server hinzufügen");
+        snprintf(m->title, sizeof(m->title), "Online Mode – Servers");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "+ Add server");
         for (i = 0; i < m->servers.count; i++) server_line(&m->servers.entries[i], m->lines[m->line_count++], NGM_MENU_LINE_LEN);
-        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Zurück");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Back");
         if (m->screen == NGM_SCREEN_ADD) {
             v->wants_text = 1;
-            v->text_prompt = "Server-Adresse (IP oder Domain, optional :Port)";
+            v->text_prompt = "Server address (IP or domain, optional :port)";
         }
         break;
     case NGM_SCREEN_CONNECTING:
-        snprintf(m->title, sizeof(m->title), "Online Modus");
-        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Abbrechen");
+        snprintf(m->title, sizeof(m->title), "Online Mode");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Cancel");
         break;
     case NGM_SCREEN_SESSION:
-        snprintf(m->title, sizeof(m->title), "%s – %d Mitspieler – %d ms", ngm_client_server_name(m->client),
+        snprintf(m->title, sizeof(m->title), "%s – players: %d – %d ms", ngm_client_server_name(m->client),
                  ngm_client_remote_count(m->client), ngm_client_ping_ms(m->client));
-        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Weiterspielen");
-        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Server verlassen");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Resume");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Leave server");
         break;
     }
     v->visible = 1;

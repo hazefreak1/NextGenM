@@ -1,48 +1,63 @@
 # NextGenM
 
-**Eine offene Multiplayer-Plattform für GTA VI – im Stil von FiveM.**
-Jeder kann einen eigenen Server (z. B. auf einem Ubuntu-VPS) betreiben; Spieler treten über „Online Modus“ im Hauptmenü bei und sind gemeinsam in derselben Welt.
+**An open multiplayer platform for GTA VI, in the spirit of FiveM.**
+Anyone can run their own server (for example on an Ubuntu VPS). Players join through **Online Mode** in the game's main menu and share one world.
 
 > [!CAUTION]
-> ## ⚠️ Inoffizielles Fan-Projekt – nicht von Rockstar Games
-> - **NextGenM ist in keiner Weise mit Rockstar Games, Take-Two Interactive oder deren Partnern verbunden, wird nicht von ihnen unterstützt und ist nicht von ihnen genehmigt.** „Grand Theft Auto“, „GTA“ und „GTA VI“ sind Marken von Take-Two Interactive.
-> - **Wir rufen nicht dazu auf, sich das Spiel illegal zu besorgen.** Du brauchst eine **eigene, legal gekaufte** Kopie von GTA VI. Frag hier nicht nach Spielkopien, Dumps, Keys oder Download-Links – solche Anfragen werden gelöscht.
-> - **Dieses Repository enthält keine Spieldateien, keine Spiel-Assets und keinen Spielcode.** Es wird nichts davon verbreitet.
-> - Nur für Einzelspieler-Spielstände und eigene Server gedacht. Nicht mit Rockstar-Onlinediensten benutzen, nicht zum Schummeln oder um anderen zu schaden.
-> - Benutzung auf eigenes Risiko: Mods können Spielstände beschädigen oder das Spiel abstürzen lassen.
+> ## ⚠️ Unofficial fan project – not made by Rockstar Games
+> - **NextGenM is not affiliated with, endorsed, sponsored or approved by Rockstar Games, Take-Two Interactive or their partners in any way.** "Grand Theft Auto", "GTA" and "GTA VI" are trademarks of Take-Two Interactive.
+> - **We do not encourage anyone to obtain the game illegally.** You need **your own, legally purchased** copy of GTA VI. Do not ask here for game copies, dumps, keys or download links; such requests will be deleted.
+> - **This repository contains no game files, no game assets and no game code**, and none are distributed.
+> - Meant for single-player saves and your own servers only. Do not use it with Rockstar's online services, to cheat, or to harm other people.
+> - Use at your own risk: mods can damage saves or crash the game.
 
-## Stand (v0.1.0 – Fundament)
+## Status
 
-| Baustein | Status |
+Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken console).
+
+| Part | Status |
 |---|---|
-| Netzwerkprotokoll v1 (UDP, plattformneutral) | ✅ fertig, dokumentiert ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
-| Server `ngm-server` (Rust) – Lobby, Positionsabgleich, Serverliste, Timeouts | ✅ fertig, getestet |
-| Installation auf Ubuntu (systemd), Docker | ✅ |
-| Client-Kern (C) – Verbinden, Mitspieler-Sync, Serverliste per IP/Domain, Menü „Online Modus“ | ✅ fertig, getestet |
-| Desktop-Simulator (Testclient ohne Spiel) | ✅ |
-| PS5-Payload – Netzwerk, Konfiguration, Auto-Connect | ✅ auf der Konsole getestet (GTA VI 01.002.001) |
-| PS5: eigenen Spieler lesen | ✅ |
-| PS5: Mitspieler anzeigen (Jason-Figur, Position und Blickrichtung vom Server) | ✅ auf der Konsole gesehen; noch ohne Laufanimation, Löschen fehlt (Figur wird geparkt) |
-| PS5: Menüeintrag „Online Modus“ | ❌ offen |
-| Xbox / PC | 🔜 vorbereitet (gleiches Protokoll, gleicher Client-Kern) |
+| Network protocol v1 (UDP, platform neutral) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
+| Server `ngm-server` (Rust): lobby, position relay, server list, timeouts | ✅ done, tested |
+| Install on Ubuntu (systemd), Docker | ✅ |
+| Client core (C): connect, player sync, server list by IP/domain, Online Mode menu logic, movement logic | ✅ done, tested |
+| Desktop simulator (test client without the game) | ✅ |
+| PS5 payload: network, config, autoconnect, log file | ✅ tested on the console |
+| PS5: read the local player (position, facing) | ✅ |
+| PS5: show other players as characters (Jason for now) | ✅ seen on the console |
+| PS5: characters walk and run with the game's own animation | ✅ tested on the console |
+| PS5: characters are deleted when a player leaves | ✅ tested on the console |
+| PS5: survives a game restart (finds the new game, makes the characters again) | ✅ tested on the console |
+| PS5: vehicles (see others drive, ride along) | 🔜 next |
+| PS5: **Online Mode** entry in the main menu | 🔜 planned (until then: `autoconnect.txt`) |
+| Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
-Was im Spiel aktuell möglich sein soll: Server beitreten und die anderen Spieler sehen – noch keine weiteren Aktionen (bewusst, siehe Roadmap).
+What works in game today: join a server and see the other players walk and run. Nothing else yet, on purpose (see the roadmap in [CHANGELOG.md](CHANGELOG.md)).
 
-## Server installieren (Ubuntu / Debian)
+## Try it on a PS5
+
+1. Run a server (below) and note its address.
+2. On the console, put the address into `/data/nextgenm/autoconnect.txt` (for example over FTP), e.g. `192.168.1.10:27450`. Optional: your name in `/data/nextgenm/name.txt`.
+3. Start GTA VI, load into the world, then send `nextgenm.elf` (from the CI artifacts) to your ELF loader (port 9021).
+4. The payload logs to `/data/nextgenm/client.log`.
+
+Details: [client/platforms/ps5/README.md](client/platforms/ps5/README.md).
+
+## Install a server (Ubuntu / Debian)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install.sh | sudo bash
 ```
 
-Das Skript installiert `ngm-server` nach `/opt/nextgenm`, legt `/etc/nextgenm/server.toml` an, richtet den systemd-Dienst `nextgenm` ein und öffnet UDP-Port **27450** in `ufw` (falls aktiv). Gibt es noch kein Release, baut es aus dem Quellcode.
+The script installs `ngm-server` to `/opt/nextgenm`, creates `/etc/nextgenm/server.toml`, sets up the systemd service `nextgenm` and opens UDP port **27450** in `ufw` (if active). Without a release it builds from source.
 
 ```sh
-sudo nano /etc/nextgenm/server.toml     # Name, Beschreibung, max. Spieler …
+sudo nano /etc/nextgenm/server.toml     # name, description, max players ...
 sudo systemctl restart nextgenm
-journalctl -u nextgenm -f               # Logs
+journalctl -u nextgenm -f               # logs
 ```
 
-Läuft der Server zu Hause hinter einem Router: **UDP 27450** weiterleiten.
+Server at home behind a router: forward **UDP 27450**.
 
 **Docker:**
 
@@ -51,7 +66,7 @@ docker build -t nextgenm .
 docker run -d --name nextgenm -p 27450:27450/udp nextgenm
 ```
 
-**Von Hand:**
+**By hand:**
 
 ```sh
 cargo build --release -p ngm-server
@@ -59,55 +74,62 @@ cargo build --release -p ngm-server
 ./target/release/ngm-server --config server.toml
 ```
 
-## Im Spiel (Ziel-Ablauf)
+## In game (target flow)
 
-1. Hauptmenü → **Online Modus**
-2. **+ Server hinzufügen** → IP oder Domain eingeben (`203.0.113.5`, `play.example.com:27450`, `[2001:db8::1]:27450`)
-3. Die Liste zeigt Name, Spieler und Ping jedes Servers → Server wählen → beitreten
-4. Im Pausemenü unter **Online Modus**: Mitspielerzahl, Ping, **Server verlassen**
+1. Main menu → **Online Mode**
+2. **+ Add server** → enter an IP or domain (`203.0.113.5`, `play.example.com:27450`, `[2001:db8::1]:27450`)
+3. The list shows each server's name, players and ping → pick one → join
+4. Pause menu → **Online Mode**: player count, ping, **Leave server**
 
-Die Menülogik dafür ist fertig (`client/core/src/ngm_menu.c`) und lässt sich ohne Konsole ausprobieren:
+The menu logic is done (`client/core/src/ngm_menu.c`) and can be tried without a console:
 
 ```sh
 cmake -S client -B client/build && cmake --build client/build
-./client/build/ngm-sim menu 127.0.0.1 Tester            # Menü-Durchlauf
+./client/build/ngm-sim menu 127.0.0.1 Tester            # walk through the menu
 ./client/build/ngm-sim join 127.0.0.1 Lucia --platform ps5
+./client/build/ngm-sim join 127.0.0.1 Lucia --at -2270 -5709 4.5 --radius 3   # walk in a circle there
 ./client/build/ngm-sim query play.example.com
 ```
 
-## Aufbau
+## Layout
 
 ```
-protocol/            Rust: Protokoll (encode/decode)       ─┐ identisches Format,
-client/core/         C: Protokoll, Client, Serverliste, Menü ─┘ in CI gegeneinander getestet
+protocol/            Rust: protocol (encode/decode)                 ─┐ same format,
+client/core/         C: protocol, client, server list, menu, movement ─┘ tested against each other in CI
 server/              Rust: ngm-server
 client/platforms/
-  ps5/               PS5-Payload (ps5-payload-sdk)
-  desktop-sim/       Testclient / Referenz-Implementierung der Spiel-Schnittstelle
-deploy/              install.sh, systemd-Dienst, Beispielkonfiguration
-docs/                Protokoll, Architektur & Crossplay
+  ps5/               PS5 payload (ps5-payload-sdk)
+  desktop-sim/       test client and reference implementation of the game interface
+deploy/              install.sh, systemd service, example config
+docs/                protocol, architecture, research notes, console automation
+tools/               PC helpers for the PS5 (probe, redeploy, watchdog)
 ```
 
-Details und der Weg zu Xbox/PC-Crossplay: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Details and the way to Xbox/PC crossplay: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+How the game was researched (with evidence for every claim): [docs/research/PPSA38500.md](docs/research/PPSA38500.md).
 
-## Entwicklung
+## Development
 
 ```sh
-cargo test --all                                   # Protokoll + Server
+cargo test --all                                   # protocol + server
 cmake -S client -B client/build && cmake --build client/build && ctest --test-dir client/build
-scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim   # Server + C-Clients
+scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim   # server + C clients
 ```
 
-Alle Änderungen stehen in [CHANGELOG.md](CHANGELOG.md).
+PS5 payloads are built in CI (GitHub Actions). Every change is listed in [CHANGELOG.md](CHANGELOG.md).
 
-## Lizenz
+## License
 
-MIT – siehe [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). Some parts carry extra conditions from their sources (below).
 
-### Danksagung und übernommener Code
+### Credits and third-party work
 
-Das Erzeugen von Figuren auf der PS5 (`client/platforms/ps5/gta6_ped.c`: Weg über die Erzeugungs-Warteschlange, Aufruf-Höhle, Aufruf-Stub und Erzeugungs-Adapter) stammt aus dem
-[GTA VI Web Menu](https://github.com/firmanjml/gta6-web-menu). Es baut auf
-[GTA VI Live Mods](https://github.com/0xOthmanGTA/GTA6-Live-Mods) von **0x6162** und
-[Basic Menu](https://github.com/OnlyMoisties/basic-menu-src) von **XeMo** auf. Danke!
-Für diese Teile gelten zusätzlich deren Bedingungen: Namensnennung, das Projekt bleibt öffentlich und quelloffen, kein Verkauf.
+- **Creating characters on PS5** (`client/platforms/ps5/gta6_ped.c`: the route through the game's creation queue, the call cave, the call stub and the creation adapter) comes from the
+  [GTA VI Web Menu](https://github.com/firmanjml/gta6-web-menu), which builds on
+  [GTA VI Live Mods](https://github.com/0xOthmanGTA/GTA6-Live-Mods) by **0x6162** and
+  [Basic Menu](https://github.com/OnlyMoisties/basic-menu-src) by **XeMo**. Thank you!
+  Their conditions apply to these parts as well: credit, the project stays public and open source, no selling.
+- **Native names and ids**: the GTA VI NativeDB from [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0), as shipped with [ViceHook](https://github.com/0x000NULL/vicehook). The handler addresses for our build were found in our own analysis and are checked at run time.
+- **How other players' characters are walked** (one "go straight" order aimed ahead, pace from speed, snap only when far): learned from the analysis of LeonidaMenu v0.6 in [GotTwoApples](https://github.com/TideOPL/GotTwoApples) (`docs/research/leonida/NOTES.md`) by TideOPL and contributors. Our code is written from scratch; no GotTwoApples code is used.
+- **Native call context and game addresses cross-checked** against [OpenLeonidaLoader](https://github.com/bizkut/OpenLeonidaLoader).
+- Console automation: [PS5 DevLoop](https://github.com/griches/PS5_DevLoop).

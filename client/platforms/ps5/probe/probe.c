@@ -1343,7 +1343,7 @@ int main(void) {
         printf("[ngm-probe] Port %d belegt\n", PROBE_PORT);
         return 1;
     }
-    printf("[ngm-probe] läuft auf Port %d\n", PROBE_PORT);
+    printf("[ngm-probe] running on port %d\n", PROBE_PORT);
     for (;;) {
         pthread_t th;
         pthread_attr_t at;

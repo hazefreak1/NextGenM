@@ -1,50 +1,51 @@
-# NextGenM Netzwerkprotokoll – Version 1
+# NextGenM network protocol – version 1
 
-Transport: **UDP**, Standard-Port **27450**. Ein Datagramm = ein Paket.
-Alle Ganzzahlen sind **little-endian**, Gleitkommazahlen sind IEEE-754 `f32` little-endian.
-Pakete sollten 1200 Byte nicht überschreiten (sicher unter jeder üblichen MTU).
+Transport: **UDP**, default port **27450**. One datagram = one packet.
+All integers are **little-endian**; floats are IEEE-754 `f32` little-endian.
+Packets should stay below 1200 bytes (safe under any common MTU).
 
-Die Referenz-Implementierungen sind:
+Reference implementations:
 
-- Rust: `protocol/src/lib.rs` (vom Server verwendet)
-- C: `client/core/src/ngm_protocol.c` (vom Client verwendet, PS5/Xbox/PC)
+- Rust: `protocol/src/lib.rs` (used by the server)
+- C: `client/core/src/ngm_protocol.c` (used by the clients, PS5/Xbox/PC)
 
-Beide werden in CI gegeneinander getestet. Änderungen am Format **müssen** `PROTOCOL_VERSION` erhöhen.
+CI tests both against each other. Any change to the format **must** raise `PROTOCOL_VERSION`.
 
-## Grundtypen
+## Basic types
 
-| Typ | Größe | Beschreibung |
+| Type | Size | Description |
 |---|---|---|
-| `u8/u16/u32` | 1/2/4 | vorzeichenlos, LE |
-| `f32` | 4 | IEEE-754, LE; muss endlich sein |
-| `str` | 1 + n | `u8` Länge, dann `n` Byte UTF-8 |
+| `u8/u16/u32` | 1/2/4 | unsigned, LE |
+| `f32` | 4 | IEEE-754, LE; must be finite |
+| `str` | 1 + n | `u8` length, then `n` bytes UTF-8 |
 | `PlayerState` | 29 | `f32 x, y, z, heading, vx, vy, vz` + `u8 flags` |
 
-`PlayerState.flags`: Bit 0 = im Fahrzeug, Bit 1 = rennt, Bit 2 = springt, Rest reserviert (0).
-Koordinaten sind Weltkoordinaten des Spiels. Da alle Plattformen dieselbe Spielwelt haben, sind sie plattformübergreifend gleich – das ist die Grundlage für Crossplay.
+`PlayerState.heading`: radians, `atan2(y, x)` of the facing direction (0 = +x, counter-clockwise).
+`PlayerState.flags`: bit 0 = in a vehicle, bit 1 = sprinting, bit 2 = jumping, the rest reserved (0).
+Coordinates are the game's world coordinates. Every platform has the same world, so they are the same across platforms: the basis for crossplay.
 
-## Kopf (4 Byte, jedes Paket)
+## Header (4 bytes, every packet)
 
 ```
 u8 'N'  u8 'G'  u8 version (=1)  u8 type
 ```
 
-Pakete mit falscher Magie werden stillschweigend verworfen.
+Packets with the wrong magic are dropped silently.
 
-## Plattformen
+## Platforms
 
-| Wert | Plattform |
+| Value | Platform |
 |---|---|
-| 0 | unbekannt |
+| 0 | unknown |
 | 1 | PS5 |
 | 2 | Xbox Series |
 | 3 | PC |
 
-`platform_mask` ist ein Bitfeld `1 << platform`.
+`platform_mask` is a bit field `1 << platform`.
 
-## Pakettypen
+## Packet types
 
-| Typ | Richtung | Name | Inhalt |
+| Type | Direction | Name | Content |
 |---|---|---|---|
 | 0x01 | C→S | HELLO | `u8 platform, u32 game_version, u32 client_nonce, str name` |
 | 0x02 | S→C | WELCOME | `u32 client_nonce, u16 player_id, u32 session_token, u16 tick_rate, u16 max_players, str server_name` |
@@ -60,37 +61,37 @@ Pakete mit falscher Magie werden stillschweigend verworfen.
 | 0x40 | C→S | QUERY | `u32 nonce` |
 | 0x41 | S→C | INFO | `u32 nonce, u16 players, u16 max_players, u32 game_version, u8 platform_mask, str name, str description` |
 
-### Ablauf
+### Flow
 
-1. **Serverliste:** Der Client schickt `QUERY` an jeden gespeicherten Server und zeigt `INFO` (Name, Spieler, Ping) an. Dafür ist keine Sitzung nötig.
-2. **Beitreten:** Der Client schickt `HELLO` (wiederholt alle 500 ms, höchstens 10-mal), bis `WELCOME` oder `REJECT` mit derselben `client_nonce` kommt. Ein doppeltes `HELLO` von derselben Adresse mit derselben Nonce bekommt dasselbe `WELCOME` (falls das erste verloren ging).
-3. **Im Spiel:** Der Client schickt `STATE` mit steigender `seq` (empfohlen 20/s). Der Server verwirft `STATE` mit falschem Token, mit `seq` ≤ der letzten `seq` oder mit ungültigen Werten.
-   Der Server schickt jedem Client im Takt `tick_rate` ein `SNAPSHOT` mit allen **anderen** Spielern (bei vielen Spielern auf mehrere Pakete verteilt, max. 32 Einträge pro Paket).
-4. **Spielerliste:** `ROSTER` wird bei jedem Beitritt sowie alle 2 s an alle geschickt (max. 16 Einträge pro Paket, mehrere Pakete möglich). Die Liste ist **additiv**; Spieler verschwinden nur durch `PLAYER_LEFT` oder wenn sie 5 s in keinem `SNAPSHOT` vorkamen. So schadet ein verlorenes Paket nicht dauerhaft.
-5. **Verbindung halten:** Ein Client, von dem 10 s lang kein gültiges Paket kam, wird entfernt (`PLAYER_LEFT` mit Grund 1). `PING`/`PONG` dient zur Latenzmessung und als Lebenszeichen.
-6. **Verlassen:** `BYE`. Der Server entfernt den Spieler und schickt `PLAYER_LEFT` (Grund 0).
+1. **Server list:** the client sends `QUERY` to every saved server and shows `INFO` (name, players, ping). No session is needed.
+2. **Join:** the client sends `HELLO` (every 500 ms, at most 10 times) until a `WELCOME` or `REJECT` with the same `client_nonce` arrives. A repeated `HELLO` from the same address with the same nonce gets the same `WELCOME` (in case the first one was lost).
+3. **In game:** the client sends `STATE` with a rising `seq` (20/s recommended). The server drops `STATE` with a wrong token, a `seq` ≤ the last one, or invalid values.
+   At `tick_rate` the server sends each client a `SNAPSHOT` with all **other** players (split over several packets for many players, at most 32 entries per packet).
+4. **Player list:** `ROSTER` goes to everyone on each join and every 2 s (at most 16 entries per packet, several packets possible). The list is **additive**; players only disappear with `PLAYER_LEFT` or when they were in no `SNAPSHOT` for 5 s. A lost packet does no lasting harm.
+5. **Keep alive:** a client without a valid packet for 10 s is removed (`PLAYER_LEFT`, reason 1). `PING`/`PONG` measure latency and serve as a sign of life.
+6. **Leave:** `BYE`. The server removes the player and sends `PLAYER_LEFT` (reason 0).
 
-### REJECT-Gründe
+### REJECT reasons
 
-| Wert | Bedeutung |
+| Value | Meaning |
 |---|---|
-| 1 | Server voll |
-| 2 | Protokollversion passt nicht (Kopf-`version` enthält die Version des Servers) |
-| 3 | Spielversion passt nicht |
-| 4 | Plattform auf diesem Server nicht erlaubt |
-| 5 | Ungültiger Name |
+| 1 | server full |
+| 2 | protocol version mismatch (the header `version` holds the server's version) |
+| 3 | game version mismatch |
+| 4 | platform not allowed on this server |
+| 5 | invalid name |
 
-### PLAYER_LEFT / KICK-Gründe
+### PLAYER_LEFT / KICK reasons
 
-| Wert | Bedeutung |
+| Value | Meaning |
 |---|---|
-| 0 | Verlassen |
-| 1 | Zeitüberschreitung |
-| 2 | Vom Server entfernt |
-| 3 | Server fährt herunter |
+| 0 | left |
+| 1 | timeout |
+| 2 | removed by the server |
+| 3 | server shutting down |
 
-### Grenzen
+### Limits
 
-- Name: 1–32 Byte UTF-8, keine Steuerzeichen.
-- Koordinaten: |x|, |y|, |z| < 100 000; Geschwindigkeit |v| < 1 000.
-- `game_version = 0` beim Server bedeutet „jede Spielversion erlaubt“.
+- Name: 1–32 bytes UTF-8, no control characters.
+- Coordinates: |x|, |y|, |z| < 100 000; speed |v| < 1 000.
+- `game_version = 0` on the server means "any game version allowed".

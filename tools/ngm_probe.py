@@ -54,7 +54,7 @@ def read_mem(s, f, pid, addr, length):
         n = min(length, 1 << 20)
         data = command(s, f, f"read {pid} {addr:x} {n}")
         if isinstance(data, str):
-            raise SystemExit(f"Lesefehler bei {addr:#x}: {data}")
+            raise SystemExit(f"read error at {addr:#x}: {data}")
         out += data
         addr += n
         length -= n

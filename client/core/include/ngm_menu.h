@@ -1,7 +1,7 @@
-/* "Online Modus" menu logic, independent of how a platform draws it.
+/* "Online Mode" menu logic, independent of how a platform draws it.
  *
  * The platform port:
- *   1. adds an "Online Modus" entry to the game's main menu and calls
+ *   1. adds an "Online Mode" entry to the game's main menu and calls
  *      ngm_menu_open() when it is chosen,
  *   2. forwards button presses with ngm_menu_input(),
  *   3. draws ngm_menu_view() every frame while view.visible is set,

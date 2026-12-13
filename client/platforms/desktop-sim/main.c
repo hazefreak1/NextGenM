@@ -8,7 +8,7 @@
  *   ngm-sim join  <address> <name> [--seconds N] [--expect N] [--platform ps5|xbox|pc]
  *                 [--at X Y Z] [--radius R]   walk around this world point (e.g. next to
  *                                            a console player, to see the figure in game)
- *   ngm-sim menu  <address> <name>      scripted walk through the "Online Modus" menu
+ *   ngm-sim menu  <address> <name>      scripted walk through the "Online Mode" menu
  */
 #include "ngm_menu.h"
 
@@ -62,7 +62,7 @@ static int sim_get_local_state(void *u, ngm_player_state *s) {
 static int sim_remote_spawn(void *u, uint16_t id, const char *name, uint8_t platform, const ngm_player_state *s) {
     sim *g = (sim *)u;
     g->spawned_total++;
-    printf("[spawn]   #%u %s (%s) bei %.1f %.1f %.1f\n", id, name, ngm_platform_name(platform), s->pos[0], s->pos[1], s->pos[2]);
+    printf("[spawn]   #%u %s (%s) at %.1f %.1f %.1f\n", id, name, ngm_platform_name(platform), s->pos[0], s->pos[1], s->pos[2]);
     fflush(stdout);
     return 0;
 }
@@ -80,7 +80,7 @@ static void sim_remote_despawn(void *u, uint16_t id) {
 
 static void sim_notify(void *u, const char *msg) {
     (void)u;
-    printf("[hinweis] %s\n", msg);
+    printf("[notice] %s\n", msg);
     fflush(stdout);
 }
 
@@ -122,7 +122,7 @@ static int cmd_query(const char *address) {
     uint64_t deadline;
     ngm_serverlist_init(&list);
     if (ngm_serverlist_add(&list, address) < 0) {
-        fprintf(stderr, "Ungültige Adresse: %s\n", address);
+        fprintf(stderr, "Invalid address: %s\n", address);
         return 2;
     }
     ngm_serverlist_refresh(&list, now_ms());
@@ -133,11 +133,11 @@ static int cmd_query(const char *address) {
     }
     e = &list.entries[0];
     if (e->status != NGM_SRV_ONLINE) {
-        printf("%s:%u ist nicht erreichbar\n", e->host, (unsigned)e->port);
+        printf("%s:%u is not reachable\n", e->host, (unsigned)e->port);
         ngm_serverlist_close(&list);
         return 1;
     }
-    printf("Name:        %s\nBeschreibung:%s\nSpieler:     %u/%u\nPing:        %d ms\nSpielversion:%u\nPlattformen: %s%s%s\n",
+    printf("Name:        %s\nDescription: %s\nPlayers:     %u/%u\nPing:        %d ms\nGame version:%u\nPlatforms:   %s%s%s\n",
            e->name, e->description, (unsigned)e->players, (unsigned)e->max_players, e->ping_ms, (unsigned)e->game_version,
            (e->platform_mask & (1 << NGM_PLATFORM_PS5)) ? "PS5 " : "", (e->platform_mask & (1 << NGM_PLATFORM_XBOX_SERIES)) ? "Xbox " : "",
            (e->platform_mask & (1 << NGM_PLATFORM_PC)) ? "PC" : "");
@@ -154,16 +154,16 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
     int i, ok;
     memset(&g, 0, sizeof(g));
     if (ngm_parse_address(address, host, sizeof(host), &port) != NGM_OK) {
-        fprintf(stderr, "Ungültige Adresse: %s\n", address);
+        fprintf(stderr, "Invalid address: %s\n", address);
         return 2;
     }
     c = make_client(&g, name, platform);
     if (!c) {
-        fprintf(stderr, "Ungültiger Name: %s\n", name);
+        fprintf(stderr, "Invalid name: %s\n", name);
         return 2;
     }
     if (ngm_client_connect(c, host, port, now_ms()) != NGM_OK) {
-        fprintf(stderr, "Fehler: %s\n", ngm_client_last_error(c));
+        fprintf(stderr, "Error: %s\n", ngm_client_last_error(c));
         ngm_client_destroy(c);
         return 1;
     }
@@ -174,12 +174,12 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
         sleep_ms(10);
     }
     ok = ngm_client_state(c) == NGM_CONN_CONNECTED;
-    printf("Status: %s, Spieler-ID %u, Ping %d ms, sichtbare Mitspieler: %d\n", ok ? "verbunden" : ngm_client_last_error(c),
+    printf("Status: %s, player id %u, ping %d ms, visible players: %d\n", ok ? "connected" : ngm_client_last_error(c),
            ngm_client_player_id(c), ngm_client_ping_ms(c), ngm_client_remote_count(c));
     for (i = 0; i < ngm_client_remote_count(c); i++) {
         ngm_remote_info r;
         if (ngm_client_remote(c, i, &r) == NGM_OK)
-            printf("  #%u %-20s %-4s %s\n", r.id, r.name, ngm_platform_name(r.platform), r.spawned ? "sichtbar" : "wartet");
+            printf("  #%u %-20s %-4s %s\n", r.id, r.name, ngm_platform_name(r.platform), r.spawned ? "visible" : "waiting");
     }
     ok = ok && g.spawned_total >= expect;
     ngm_client_destroy(c);
@@ -192,13 +192,13 @@ static void print_view(ngm_menu *m, const char *step) {
     ngm_menu_view_get(m, &v);
     printf("\n--- %s ---\n", step);
     if (!v.visible) {
-        printf("(Menü geschlossen – Spieler ist in der Welt)\n");
+        printf("(menu closed – player is in the world)\n");
         return;
     }
     printf("%s\n", v.title);
     for (i = 0; i < v.count; i++) printf(" %s %s\n", i == v.selected ? ">" : " ", v.lines[i]);
     if (v.status && *v.status) printf(" [%s]\n", v.status);
-    if (v.wants_text) printf(" (Tastatur: %s)\n", v.text_prompt);
+    if (v.wants_text) printf(" (keyboard: %s)\n", v.text_prompt);
     fflush(stdout);
 }
 
@@ -224,24 +224,24 @@ static int cmd_menu(const char *address, const char *name) {
     if (!m) return 2;
 
     ngm_menu_open(m, now_ms());
-    print_view(m, "Hauptmenü → \"Online Modus\"");
+    print_view(m, "Main menu → \"Online Mode\"");
     ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
-    print_view(m, "\"+ Server hinzufügen\"");
+    print_view(m, "\"+ Add server\"");
     ngm_menu_text(m, address, now_ms());
     pump(m, 800);
-    print_view(m, "Adresse eingegeben");
+    print_view(m, "Address entered");
     ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
-    print_view(m, "Server ausgewählt");
+    print_view(m, "Server selected");
     pump(m, 1500);
-    print_view(m, "Nach dem Verbinden");
+    print_view(m, "After connecting");
     ok = ngm_client_state(c) == NGM_CONN_CONNECTED;
     pump(m, 2500);
     ngm_menu_open(m, now_ms());
-    print_view(m, "Pausemenü → \"Online Modus\"");
+    print_view(m, "Pause menu → \"Online Mode\"");
     ngm_menu_input(m, NGM_IN_DOWN, now_ms());
     ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
     pump(m, 300);
-    print_view(m, "\"Server verlassen\"");
+    print_view(m, "\"Leave server\"");
 
     ngm_menu_destroy(m);
     ngm_client_destroy(c);
@@ -251,18 +251,18 @@ static int cmd_menu(const char *address, const char *name) {
 
 static void usage(void) {
     fprintf(stderr,
-            "NextGenM Desktop-Simulator\n"
-            "  ngm-sim query <adresse>\n"
-            "  ngm-sim join  <adresse> <name> [--seconds N] [--expect N] [--platform ps5|xbox|pc] [--verbose]\n"
+            "NextGenM desktop simulator\n"
+            "  ngm-sim query <address>\n"
+            "  ngm-sim join  <address> <name> [--seconds N] [--expect N] [--platform ps5|xbox|pc] [--verbose]\n"
             "                [--at X Y Z] [--radius R]\n"
-            "  ngm-sim menu  <adresse> <name>\n");
+            "  ngm-sim menu  <address> <name>\n");
 }
 
 int main(int argc, char **argv) {
     int rc, i, seconds = 10, expect = 0;
     uint8_t platform = NGM_PLATFORM_PC;
     if (argc < 3) { usage(); return 2; }
-    if (ngm_net_init() != NGM_OK) { fprintf(stderr, "Netzwerk-Init fehlgeschlagen\n"); return 1; }
+    if (ngm_net_init() != NGM_OK) { fprintf(stderr, "Network init failed\n"); return 1; }
     setvbuf(stdout, NULL, _IOLBF, 0);
 
     if (!strcmp(argv[1], "query")) {

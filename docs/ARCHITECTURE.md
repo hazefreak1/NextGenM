@@ -1,61 +1,62 @@
-# Architektur
+# Architecture
 
 ```
-            ┌──────────────── Spielkonsole / PC ────────────────┐
-            │  Spiel (GTA VI)                                   │
-            │     ▲  Spiel-Hooks (pro Plattform & Spielversion) │
+            ┌──────────────── Console / PC ─────────────────────┐
+            │  Game (GTA VI)                                    │
+            │     ▲  game hooks (per platform and game build)   │
             │     │  ngm_game_api / ngm_menu_view               │
-            │  ┌──┴───────────────────────────────┐             │
-            │  │ client/core (C, plattformneutral) │             │
-            │  │  Menü · Serverliste · Client      │             │
-            │  │  Protokoll · UDP (ngm_net)        │             │
-            │  └──────────────┬───────────────────┘             │
+            │  ┌──┴────────────────────────────────┐            │
+            │  │ client/core (C, platform neutral)  │            │
+            │  │  menu · server list · client       │            │
+            │  │  movement (ngm_loco)               │            │
+            │  │  protocol · UDP (ngm_net)          │            │
+            │  └──────────────┬────────────────────┘            │
             └─────────────────┼─────────────────────────────────┘
-                              │ UDP, Protokoll v1
+                              │ UDP, protocol v1
                     ┌─────────┴─────────┐
-                    │ ngm-server (Rust) │  ← läuft auf jedem Linux-Server
-                    │  Lobby · Sync     │
+                    │ ngm-server (Rust) │  ← runs on any Linux server
+                    │  lobby · sync     │
                     └───────────────────┘
 ```
 
-## Grundsätze
+## Principles
 
-1. **Der Server kennt keine Plattform-Details.** Er verwaltet Spieler und leitet Zustände weiter. Ob ein Spieler auf PS5, Xbox oder PC spielt, ist nur ein Feld (`platform`) – für Anzeige und die Server-Einstellung `allowed_platforms`.
-2. **Ein Client-Kern für alle Plattformen.** `client/core` ist portables C99 ohne Abhängigkeiten außer BSD-Sockets (bzw. Winsock). Es kompiliert mit dem PS5-Payload-SDK, mit MSVC/MinGW (PC, Xbox GDK) und mit gcc/clang (Linux, CI).
-3. **Alles Spielabhängige liegt hinter einer schmalen Schnittstelle** (`client/core/include/ngm_game.h`): lokalen Spieler lesen, Mitspieler erzeugen/bewegen/löschen, Hinweis anzeigen. Das Menü liefert nur ein „View-Model“ (`ngm_menu_view`); zeichnen tut die Plattform.
-4. **Ein Protokoll, versioniert.** Jedes Paket trägt die Protokollversion. Abweichende Clients bekommen eine klare Fehlermeldung statt eines kaputten Spiels.
-5. **Gleiche Welt = gleiche Spielversion.** `game_version` im HELLO und in der Serverkonfiguration verhindert, dass Spieler mit unterschiedlichen Patches zusammenkommen.
+1. **The server knows no platform details.** It manages players and relays their state. Whether a player is on PS5, Xbox or PC is just a field (`platform`), for display and the server setting `allowed_platforms`.
+2. **One client core for all platforms.** `client/core` is portable C99 with no dependencies besides BSD sockets (or Winsock). It builds with the PS5 payload SDK, MSVC/MinGW (PC, Xbox GDK) and gcc/clang (Linux, CI).
+3. **Everything game-specific sits behind a narrow interface** (`client/core/include/ngm_game.h`): read the local player, create/move/delete other players' characters, show a notice. The menu only provides a view model (`ngm_menu_view`); the platform draws it. Game-independent decisions (when to give a walk order, at what pace, when to snap) live in the core (`ngm_loco`) and are unit tested.
+4. **One versioned protocol.** Every packet carries the protocol version. Mismatched clients get a clear error instead of a broken game.
+5. **Same world = same game build.** `game_version` in HELLO and in the server config keeps players with different patches apart.
 
-## Crossplay – was später zu tun ist
+## Crossplay – what is left to do
 
-Für eine neue Plattform (z. B. Xbox Series oder PC):
+For a new platform (e.g. Xbox Series or PC):
 
-1. Ordner `client/platforms/<plattform>/` anlegen.
-2. `ngm_game_api` für diese Plattform implementieren (Vorlage: `desktop-sim/main.c`, Gerüst: `ps5/game_ps5.c`).
-3. Menü-Hooks: Eintrag „Online Modus“, `ngm_menu_view` zeichnen, Tasten an `ngm_menu_input` weitergeben.
-4. `cfg.platform` auf `NGM_PLATFORM_XBOX_SERIES` bzw. `NGM_PLATFORM_PC` setzen.
-5. Fertig – Server und Protokoll bleiben unverändert. Server-Betreiber steuern über `allowed_platforms`, ob gemischt gespielt wird.
+1. Create `client/platforms/<platform>/`.
+2. Implement `ngm_game_api` for it (template: `desktop-sim/main.c`, working example: `ps5/game_ps5.c`).
+3. Menu hooks: an **Online Mode** entry, draw `ngm_menu_view`, forward buttons to `ngm_menu_input`.
+4. Set `cfg.platform` to `NGM_PLATFORM_XBOX_SERIES` or `NGM_PLATFORM_PC`.
+5. Done: server and protocol stay the same. Server owners decide with `allowed_platforms` whether platforms mix.
 
-Wichtig für echtes Crossplay: Alle Plattformen müssen **dieselbe Spielversion** (gleicher Inhalt, gleiche Koordinaten, gleiche Modelle) haben. Die Positionsdaten sind Weltkoordinaten und damit plattformunabhängig.
+For real crossplay all platforms must run **the same game content** (same coordinates, same models). Positions are world coordinates and therefore platform independent.
 
-## Threading auf der Konsole
+## Threads on the console
 
-- **Netzwerk-Thread** (Payload `main.c`): `ngm_menu_update` alle 10 ms – UDP, Serverliste, Menü-Zustand.
-- **Spiel-Thread** (Hooks): liest Tasten, zeichnet das Menü, erzeugt/bewegt Figuren.
-- Übergabe zwischen beiden über eine Warteschlange (`ps5_game_poll`). Spielfunktionen dürfen nie aus dem Netzwerk-Thread aufgerufen werden.
+- The PS5 payload runs one loop (`main.c`): network, menu state and game calls every 10 ms.
+- Game functions never run on the payload's thread: they are handed to the game's script thread through a mailbox (`gta6_ped.c`), and the payload waits for the result.
 
-## Sicherheit
+## Security
 
-- Server prüft jedes Paket: Länge, Magie, Version, Token (Sitzung an IP:Port gebunden), Sequenznummer, endliche Werte im erlaubten Bereich, Namen.
-- Unauthentifizierte Pakete (QUERY/HELLO) sind pro IP begrenzt (10/s), damit der Server nicht als UDP-Verstärker missbraucht werden kann.
-- Der Client verwirft Pakete, die nicht vom verbundenen Server stammen, und alle ungültigen Pakete.
-- Die Session-Tokens schützen vor gefälschten Absendern, ersetzen aber keine Verschlüsselung. Für spätere Funktionen (Chat, Konten, Wirtschaft) ist eine verschlüsselte Sitzung vorgesehen (Protokoll v2).
+- The server checks every packet: length, magic, version, token (session bound to IP:port), sequence number, finite values in the allowed range, names.
+- Unauthenticated packets (QUERY/HELLO) are rate limited per IP (10/s), so the server cannot be abused as a UDP amplifier.
+- The client drops packets that do not come from the connected server, and all invalid packets.
+- Session tokens protect against forged senders but are no encryption. Later features (chat, accounts, economy) are planned with an encrypted session (protocol v2).
 
 ## Roadmap
 
-1. **Jetzt (v0.1):** Beitreten, gegenseitig sehen.
-2. Spiel-Hooks PS5 für eine Spielversion; Interpolation der Mitspieler.
-3. Fahrzeuge synchronisieren, Animationen/Zustände.
-4. Server-Skripte (Lua-Ressourcen wie bei FiveM), Chat, Admin-Befehle (kick/ban).
-5. Xbox- und PC-Port → Crossplay.
-6. Verschlüsselte Sitzungen, Konten, Server-Browser (Master-Server).
+1. ✅ Join, see each other (v0.1).
+2. ✅ PS5 hooks for one game build; other players walk with the game's animation; delete; game restart.
+3. Vehicles (see others drive, ride along), more states (jump, aim, enter/leave cars).
+4. **Online Mode** menu entry in game.
+5. Server scripts (Lua resources as in FiveM), chat, admin commands (kick/ban).
+6. Xbox and PC ports → crossplay.
+7. Encrypted sessions, accounts, server browser (master server).

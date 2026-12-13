@@ -135,14 +135,14 @@ static void test_menu_flow(void) {
     CHECK(!v.visible);
     ngm_menu_open(m, 1000);
     ngm_menu_view_get(m, &v);
-    CHECK(v.visible && v.count == 2 && v.selected == 0); /* "+ hinzufügen", "Zurück" */
+    CHECK(v.visible && v.count == 2 && v.selected == 0); /* "+ Add server", "Back" */
 
     ngm_menu_input(m, NGM_IN_ACCEPT, 1000);
     ngm_menu_view_get(m, &v);
     CHECK(v.wants_text);
     ngm_menu_text(m, "not a host!", 1000);
     ngm_menu_view_get(m, &v);
-    CHECK(!v.wants_text && v.count == 2 && strstr(v.status, "Ungültige") != NULL);
+    CHECK(!v.wants_text && v.count == 2 && strstr(v.status, "Invalid address") != NULL);
 
     ngm_menu_input(m, NGM_IN_ACCEPT, 1000);
     ngm_menu_text(m, "127.0.0.1:1", 1000);
@@ -150,7 +150,7 @@ static void test_menu_flow(void) {
     CHECK(v.count == 3 && v.selected == 1);
     CHECK(ngm_menu_servers(m)->count == 1);
 
-    /* Up from the first entry wraps to "Zurück", which closes the menu. */
+    /* Up from the first entry wraps to "Back", which closes the menu. */
     ngm_menu_input(m, NGM_IN_UP, 1000);
     ngm_menu_input(m, NGM_IN_UP, 1000);
     ngm_menu_input(m, NGM_IN_ACCEPT, 1000);
@@ -265,9 +265,9 @@ int main(void) {
     test_loco();
     ngm_net_shutdown();
     if (failures) {
-        fprintf(stderr, "%d Test(s) fehlgeschlagen\n", failures);
+        fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
     }
-    printf("Alle C-Kern-Tests bestanden\n");
+    printf("All C core tests passed\n");
     return 0;
 }

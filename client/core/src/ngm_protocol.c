@@ -233,19 +233,19 @@ const char *ngm_platform_name(uint8_t p) {
 const char *ngm_strerror(int err) {
     switch (err) {
     case NGM_OK: return "OK";
-    case NGM_ERR_SHORT: return "Paket zu kurz";
-    case NGM_ERR_MAGIC: return "kein NextGenM-Paket";
-    case NGM_ERR_VERSION: return "Protokollversion passt nicht";
-    case NGM_ERR_TYPE: return "unbekannter Pakettyp";
-    case NGM_ERR_STRING: return "ungültiger Text";
-    case NGM_ERR_COUNT: return "zu viele Einträge";
-    case NGM_ERR_TRAILING: return "überzählige Bytes";
-    case NGM_ERR_SPACE: return "Puffer zu klein";
-    case NGM_ERR_ARG: return "ungültiges Argument";
-    case NGM_ERR_NET: return "Netzwerkfehler";
-    case NGM_ERR_RESOLVE: return "Adresse nicht gefunden";
-    case NGM_ERR_STATE: return "falscher Zustand";
-    case NGM_ERR_UNIMPLEMENTED: return "noch nicht implementiert";
-    default: return "unbekannter Fehler";
+    case NGM_ERR_SHORT: return "packet too short";
+    case NGM_ERR_MAGIC: return "not a NextGenM packet";
+    case NGM_ERR_VERSION: return "protocol version mismatch";
+    case NGM_ERR_TYPE: return "unknown packet type";
+    case NGM_ERR_STRING: return "invalid text";
+    case NGM_ERR_COUNT: return "too many entries";
+    case NGM_ERR_TRAILING: return "trailing bytes";
+    case NGM_ERR_SPACE: return "buffer too small";
+    case NGM_ERR_ARG: return "invalid argument";
+    case NGM_ERR_NET: return "network error";
+    case NGM_ERR_RESOLVE: return "address not found";
+    case NGM_ERR_STATE: return "wrong state";
+    case NGM_ERR_UNIMPLEMENTED: return "not implemented yet";
+    default: return "unknown error";
     }
 }

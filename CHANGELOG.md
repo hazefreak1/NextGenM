@@ -1,73 +1,68 @@
 # Changelog
 
-Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionen nach [Semantic Versioning](https://semver.org/lang/de/).
-Änderungen am Netzwerkformat erhöhen zusätzlich die Protokollversion (siehe `docs/PROTOCOL.md`).
+All notable changes to NextGenM. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions: [Semantic Versioning](https://semver.org/).
+Changes to the network format also raise the protocol version (see `docs/PROTOCOL.md`).
 
 ## [Unreleased]
 
-### Hinzugefügt
-- **PS5: Mitspieler im Spiel sichtbar.** Für jeden Mitspieler erzeugt der Payload eine Jason-Figur über die Erzeugungs-Warteschlange von GTA VI (`gta6_ped.c`) und setzt bei jedem Update Position und Blickrichtung vom Server. Auf der Konsole mit Server und zweitem Spieler getestet. Weg und Adapter-Code aus dem GTA VI Web Menu (0x6162, XeMo; siehe README). Noch ohne Laufanimation; verlassene Spieler werden geparkt statt gelöscht.
-- Simulator: `--at X Y Z` und `--radius R`, damit ein Test-Spieler um einen bestimmten Weltpunkt läuft.
-- **PS5: Spielerposition aus GTA VI** (PPSA38500, nur Version 01.002.001): Der Payload liest die Position des lokalen Spielers (nur lesend) und sendet sie an den Server. Adressen stehen in `client/platforms/ps5/gta6_offsets.h`. Vor dem Lesen wird anhand eines bekannten Werts geprüft, ob genau diese Spielversion läuft; sonst wird nichts gelesen.
-- Die an den Server gemeldete Spielversion kommt jetzt aus der erkannten Spielversion (`ps5_game_version()`, 0 solange das Spiel nicht läuft) statt aus einer Konstante beim Bauen.
-- **Forschungs-Payload `ngm-probe`** (`client/platforms/ps5/probe/`, Port 9050): liest Spielspeicher nur lesend; Suche nach Werten, 16-Byte-ausgerichteten Positionsvektoren (Filter auf x/y) und Zeigern.
-- **PC-Werkzeuge**: `tools/ngm_probe.py` (Payloads senden, Speicher lesen und sichern, Suchläufe) und `tools/ngm_ptrchain.py` (Suche nach Zeigerketten).
-- **Analyse-Notizen** `docs/research/PPSA38500.md`.
-- Analyse-Notizen: maßgebliche Spielerposition gefunden. Zeiger in `0x0E0DBCB0`, Position gepackt bei `+0x70` (Sektor × 32 + lokal), mit Schreibtest belegt.
-- Analyse-Notizen: Objekt-Pool mit vtable `0x0A78A448` (Aufbau aus dem Code und live geprüft). Ob es Figuren sind, ist noch offen. Jede Angabe ist jetzt als [bewiesen] oder [Hypothese] markiert.
-- **CI**: PS5-Payloads werden mit dem ps5-payload-sdk gebaut.
-- **`ngm-probe` 2**: kann jetzt auch in den Spielspeicher schreiben (`write`, `writebin`), Speicherrechte ändern (`protect`), Funktionen im Spiel aufrufen (`call`, bis zu 12 Ganzzahl- und 8 Float-Argumente, Zeitlimit 10 s), Systemaufrufe im Spielprozess ausführen (`syscall`) und dort Speicher anlegen (`alloc`). Neu sind außerdem: Symbole auflösen (`dlsym`), Byte-Muster mit Platzhaltern suchen (`find`), Threads und Register anzeigen (`threads`, `regs`), Bildschirm-Meldungen (`notify`) und `help`. `tools/ngm_probe.py` hat dafür `upload` und `help` bekommen.
+### Added
+- **PS5: other players walk and run with the game's own animation.** Each update the client core (`ngm_loco`, unit tested) decides whether the character gets a new "go straight to" order (aimed 0.25 s ahead of the player, renewed only when that point moved, at a pace blended between the measured walk 1.5 m/s, run 4.9 m/s and sprint 6.3 m/s), a turn when standing, or a direct placement (more than 6 m off, or stuck for 2 s). Tested on the console: the character follows a second player walking a 3 m circle (measured radius 2.75–3.07 m, same angular speed), and the game keeps its feet on the ground.
+- **PS5: characters are deleted** when their player leaves (the game's own entity removal; checked in the game's ped pool).
+- **PS5: script natives called directly** on the game's script thread (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_ACHIEVE_HEADING`, `SET_ENTITY_COORDS_NO_OFFSET`, `SET_ENTITY_HEADING`). Every handler is checked at run time against its native id, so a wrong address is refused instead of called.
+- **PS5: game restart while running.** The payload notices that the game is gone (version signature checked every 2 s), finds the new process and makes the characters again; it waits for the player to be in the world before creating any.
+- **PS5: other players visible in game** as a Jason character, made through GTA VI's creation queue (`gta6_ped.c`; route and adapter code from the GTA VI Web Menu by 0x6162 and XeMo, see README credits). Tested on the console with a server and a second player.
+- PS5: the local player's facing is read from its matrix instead of being derived from movement.
+- PS5: the payload logs to `/data/nextgenm/client.log` and writes its pid to `/data/nextgenm/client.pid`; `tools/ps5_redeploy.py` replaces a running payload.
+- Simulator: `--at X Y Z` and `--radius R` make a test player walk around a chosen world point.
+- **PS5: player position from GTA VI** (PPSA38500, only 01.002.001): the payload reads the local player's position and sends it to the server. All addresses are in `client/platforms/ps5/gta6_offsets.h`; a known value is checked first, so nothing is touched on any other game build.
+- The game version reported to the server comes from the detected game (`ps5_game_version()`, 0 while the game is not running).
+- **Research payload `ngm-probe`** (`client/platforms/ps5/probe/`, port 9050): read, search (values, position vectors, pointers), write, change page rights, call functions and system calls inside the game, allocate memory, resolve symbols, pattern search, threads/registers, breakpoints, notifications, start/close titles.
+- **PC tools**: `tools/ngm_probe.py`, `tools/ngm_ptrchain.py`, `tools/ngm_watch.py` (restarts GTA VI after a crash).
+- **Research notes** `docs/research/PPSA38500.md`: every claim marked proven (with evidence) or hypothesis.
+- **CI** builds the PS5 payloads with the ps5-payload-sdk, and the third-party automation tool [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (GPL-3.0, unchanged, pinned commit) as artifact `ps5-devloop`.
 
-- `ngm-probe`: neue Befehle `app`, `kill` und `launch <TITLE_ID>` (Titel beenden/starten über `sceSystemService*`, wie im websrv-Payload).
-- **`tools/ngm_watch.py`**: Wächter, der GTA VI nach einem Absturz automatisch neu startet (Log: `~/nextgenm-logs/watch.log`).
-- **CI** baut zusätzlich das fremde Automatisierungs-Werkzeug [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (GPL-3.0, unverändert, fester Commit) als Artefakt `ps5-devloop`: virtueller DualSense und Screenshots für automatisiertes Testen.
+### Changed
+- **The whole repository is now in English** (README, docs, changelog, payload messages).
+- README: prominent notice that NextGenM is not affiliated with Rockstar Games or Take-Two Interactive and that we do not encourage obtaining the game illegally; credits for all third-party work.
+- PS5 payload messages in English; the default player name is `PS5-Player`.
+- CI: the runner's Microsoft package source is removed before `apt-get update` (it sometimes answered 403 and broke the build).
+- PS5 build with `-std=gnu99` and `-DNGM_PS5=1`; math comes from the SDK's libc (no `-lm`).
+- Shell scripts with LF line endings and the executable bit (`.gitattributes`); URLs point to `skbenni/NextGenM`.
 
-### Geändert
-- Analyse-Notizen: Jason-Figur über die Erzeugungs-Warteschlange des Spiels (Weg aus `gta6-web-menu`) auf der PS5 erzeugt; ihre Position lässt sich setzen und bleibt erhalten.
-- Analyse-Notizen: Erzeugungsweg für Figuren aus dem öffentlichen Projekt `gta6-web-menu` (0x6162, XeMo) gegen unseren Dump und das laufende Spiel geprüft (Signaturen, freie Stellen, Jasons Modell-ID). Ausgeführt ist er noch nicht.
-- Analyse-Notizen: `0x031340C0` legt nur einen Registereintrag an, keine ganze Figur. Dazu Aufbau und Größen der Spieldateien (`RPF9`, Kopf verschlüsselt).
-- `ngm-probe`: neuer Befehl `pwatch` (Daten-Watchpoint über Seitenschutz). Er hat auf der PS5 bisher keinen Treffer geliefert und gilt als **nicht verlässlich**. Ein Versuch mit Hardware-Debug-Registern hat das Spiel beendet und wurde wieder entfernt.
-- Analyse-Notizen: warum fremde Figuren beim Versetzen zurückspringen (Frame-Update `0x0545D960` → `0x0057BA70`). Ein früherer Messfehler ist korrigiert. Neues Ziel ist eine eigene Figur ohne KI.
-- CI: Die Microsoft-Paketquelle des Runners wird vor `apt-get update` entfernt (sie antwortete zeitweise mit 403 und brach den Build ab).
-- `ngm-probe`: neuer Befehl `bp` (Haltepunkt). Er wartet, bis das Spiel eine Code-Adresse ausführt, und meldet dann Register, Aufrufkette und Stack dieses Threads. Danach stellt er den Code wieder her und lässt das Spiel weiterlaufen. Treffen mehrere Threads gleichzeitig auf den Haltepunkt, werden die Nachzügler zurückgesetzt und ihre Signale abgefangen. (Beim ersten Versuch ohne diesen Schutz ist das Spiel beim 5. Treffer beendet worden; die genaue Ursache ist nicht bewiesen.)
-- `ngm-probe` bedient jede Verbindung in einem eigenen Thread mit Sende-Zeitlimit und ignoriert SIGPIPE. Eine abgebrochene oder hängende Verbindung blockiert den Payload nicht mehr.
-- PS5-Build mit `-std=gnu99` und `-DNGM_PS5=1`; libm kommt aus der SDK-libc, eine SDK-Header-Warnung ist abgeschaltet.
-- Shell-Skripte mit LF-Zeilenenden und Ausführungsrecht (`.gitattributes`); URLs zeigen auf `skbenni/NextGenM`.
+### Fixed
+- PS5: a finished game's pid could still be read (foreign data), so a game restart was never noticed.
+- PS5: a failing order is logged once instead of every update.
 
-### Getestet
-- Live: Die PS5 ist dem Testserver beigetreten, der PC-Testclient (`ngm-sim`) sah sie an der richtigen Stelle.
-
-### Bekannte Einschränkungen
-- Im 3-Minuten-Mitschnitt änderte sich die Position nicht; ob die Adresse der Bewegung immer folgt (und nach einem Neustart des Spiels gleich bleibt), ist noch nicht bestätigt.
-- Blickrichtung wird aus der Laufrichtung berechnet; die Figur im Speicher hat noch keine stabile Zeigerkette.
-- Mitspieler-Figuren, Fahrzeuge und der Menüpunkt „Online Modus“ im Spiel fehlen weiterhin; verbunden wird per `autoconnect.txt`.
+### Known limitations
+- Only GTA VI 01.002.001 on PS5.
+- Every other player appears as Jason; vehicles are not synced yet.
+- No **Online Mode** entry in the game menu yet; connect with `autoconnect.txt`.
+- `ngm-probe`'s `pwatch` (data watchpoint) never hit on the PS5 and is not reliable.
 
 ## [0.1.0] – 2026-12-13
 
-Erstes Fundament: Server, Protokoll und Client-Kern.
+First foundation: server, protocol and client core.
 
-### Hinzugefügt
-- **Protokoll v1** (UDP, little-endian, max. 1200 Byte/Paket) mit Plattform-Feld (PS5, Xbox Series, PC) für späteres Crossplay; Spezifikation in `docs/PROTOCOL.md`.
-- **Rust-Crate `ngm-protocol`**: Kodieren/Dekodieren aller Pakete, Grenzen, Namens- und Wertprüfung.
+### Added
+- **Protocol v1** (UDP, little-endian, at most 1200 bytes per packet) with a platform field (PS5, Xbox Series, PC) for later crossplay; spec in `docs/PROTOCOL.md`.
+- **Rust crate `ngm-protocol`**: encode/decode of all packets, limits, name and value checks.
 - **Server `ngm-server`**:
-  - Beitreten mit Session-Token, Wiederholung verlorener WELCOME-Pakete, Ablehnung mit Grund (voll, Version, Plattform, Name).
-  - Positionsabgleich mit einstellbarer Tickrate (Standard 20/s), aufgeteilt auf mehrere Pakete bei vielen Spielern.
-  - Spielerliste (ROSTER) bei Beitritt und alle 2 s, Austritt/Timeout-Meldungen.
-  - Serverlisten-Abfrage (QUERY/INFO): Name, Beschreibung, Spieler, Ping, Plattformen.
-  - Schutz: Token + Adressbindung, Sequenznummern, Wertebereiche, Ratenbegrenzung unauthentifizierter Pakete.
-  - TOML-Konfiguration mit Prüfung, sauberes Beenden (Spieler werden informiert), Logs ohne Farbcodes unter systemd.
-- **Ubuntu-Installation** `deploy/install.sh` (Release-Download mit SHA-256-Prüfung oder Bau aus Quellcode), gehärteter systemd-Dienst, ufw-Regel; `Dockerfile`.
-- **C-Client-Kern** (`client/core`, C99): Protokoll, nicht-blockierendes UDP (POSIX/Winsock, IPv4/IPv6, DNS), Sitzungs-Client mit Mitspieler-Verwaltung, Serverliste (IP oder Domain, speichern/laden, Status-Abfrage), Menü-Logik „Online Modus“.
-- **Spiel-Schnittstelle** `ngm_game.h` – die einzige Stelle, die pro Plattform implementiert werden muss.
-- **PS5-Payload-Gerüst** (`client/platforms/ps5`): Netzwerk-Thread, `/data/nextgenm/`-Konfiguration, Auto-Connect zum Testen; Spiel-Hooks als sichere Platzhalter.
-- **Desktop-Simulator** `ngm-sim` (query/join/menu) als Testclient und Referenz-Implementierung.
-- **Tests**: Rust-Unit- und UDP-Integrationstests, C-Unit-Tests, Interop-Test (Rust-Server + C-Clients mit PS5- und PC-Kennung).
-- **CI** (GitHub Actions, Ubuntu): Format, Clippy, Tests, Interop, PS5-Syntaxprüfung, shellcheck. **Release-Workflow** für Linux x86_64 und ARM64.
+  - join with a session token, repeat of lost WELCOME packets, rejection with a reason (full, version, platform, name);
+  - position relay at a configurable tick rate (default 20/s), split over several packets for many players;
+  - player list (ROSTER) on join and every 2 s, leave/timeout notices;
+  - server list query (QUERY/INFO): name, description, players, ping, platforms;
+  - protection: token + address binding, sequence numbers, value ranges, rate limit for unauthenticated packets;
+  - TOML config with validation, clean shutdown (players are told), logs without colour codes under systemd.
+- **Ubuntu install** `deploy/install.sh` (release download with SHA-256 check, or build from source), hardened systemd service, ufw rule; `Dockerfile`.
+- **C client core** (`client/core`, C99): protocol, non-blocking UDP (POSIX/Winsock, IPv4/IPv6, DNS), session client with remote players, server list (IP or domain, save/load, status query), Online Mode menu logic.
+- **Game interface** `ngm_game.h`: the only part each platform has to implement.
+- **PS5 payload skeleton** (`client/platforms/ps5`): network loop, `/data/nextgenm/` config, autoconnect for tests.
+- **Desktop simulator** `ngm-sim` (query/join/menu) as a test client and reference implementation.
+- **Tests**: Rust unit and UDP integration tests, C unit tests, interop test (Rust server + C clients with PS5 and PC ids).
+- **CI** (GitHub Actions, Ubuntu): format, clippy, tests, interop, PS5 syntax check, shellcheck. **Release workflow** for Linux x86_64 and ARM64.
 
-### Bekannte Einschränkungen
-- Die PS5-Spiel-Hooks (Menüeintrag, Spielerposition, Mitspieler-Figuren) fehlen noch – dafür werden Adressen der konkreten Spielversion benötigt.
-- Der PS5-Payload wurde noch nicht mit dem SDK gebaut und nicht auf einer Konsole ausgeführt.
-- Keine Verschlüsselung (geplant für Protokoll v2).
+### Known limitations
+- No encryption (planned for protocol v2).
 
 [Unreleased]: https://github.com/skbenni/NextGenM/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/skbenni/NextGenM/releases/tag/v0.1.0

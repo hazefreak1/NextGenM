@@ -27,7 +27,7 @@ impl Default for Config {
             bind: "0.0.0.0".into(),
             port: DEFAULT_PORT,
             name: "NextGenM Server".into(),
-            description: "Ein NextGenM-Server".into(),
+            description: "A NextGenM server".into(),
             max_players: 32,
             tick_rate: 20,
             timeout_secs: 10,
@@ -51,7 +51,7 @@ impl std::error::Error for ConfigError {}
 impl Config {
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let text = std::fs::read_to_string(path)
-            .map_err(|e| ConfigError(format!("kann {} nicht lesen: {e}", path.display())))?;
+            .map_err(|e| ConfigError(format!("cannot read {}: {e}", path.display())))?;
         let cfg: Config =
             toml::from_str(&text).map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
         cfg.validate()?;
@@ -61,27 +61,27 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let err = |m: &str| Err(ConfigError(m.to_string()));
         if self.name.is_empty() || self.name.len() > 64 {
-            return err("name muss 1–64 Byte lang sein");
+            return err("name must be 1–64 bytes");
         }
         if self.description.len() > 128 {
-            return err("description darf höchstens 128 Byte lang sein");
+            return err("description must be at most 128 bytes");
         }
         if self.max_players == 0 || self.max_players > 1024 {
-            return err("max_players muss zwischen 1 und 1024 liegen");
+            return err("max_players must be between 1 and 1024");
         }
         if !(1..=60).contains(&self.tick_rate) {
-            return err("tick_rate muss zwischen 1 und 60 liegen");
+            return err("tick_rate must be between 1 and 60");
         }
         if !(2..=300).contains(&self.timeout_secs) {
-            return err("timeout_secs muss zwischen 2 und 300 liegen");
+            return err("timeout_secs must be between 2 and 300");
         }
         if self.allowed_platforms.is_empty() {
-            return err("allowed_platforms darf nicht leer sein");
+            return err("allowed_platforms must not be empty");
         }
         for p in &self.allowed_platforms {
             if Platform::from_name(p).is_none() {
                 return Err(ConfigError(format!(
-                    "unbekannte Plattform '{p}' (erlaubt: ps5, xbox, pc)"
+                    "unknown platform '{p}' (allowed: ps5, xbox, pc)"
                 )));
             }
         }

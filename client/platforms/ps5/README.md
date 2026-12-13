@@ -1,50 +1,62 @@
-# NextGenM – PS5-Client (Payload)
+# NextGenM – PS5 client (payload)
 
-Lädt NextGenM als Payload auf einer gejailbreakten PS5, während GTA VI läuft.
+Loads NextGenM as a payload on a jailbroken PS5 while GTA VI runs.
 
-> **Inoffiziell – nicht mit Rockstar Games oder Take-Two Interactive verbunden.** Du brauchst deine eigene, legal gekaufte Kopie von GTA VI. Wir rufen nicht dazu auf, sich das Spiel illegal zu besorgen, und verbreiten keine Spieldateien.
+> **Unofficial – not affiliated with Rockstar Games or Take-Two Interactive.** You need your own, legally purchased copy of GTA VI. We do not encourage obtaining the game illegally and distribute no game files.
 
-## Stand
+Supported game build: **PPSA38500 01.002.001**. Any other build is detected (version signature) and left alone.
 
-| Teil | Status |
+## Status
+
+| Part | Status |
 |---|---|
-| Netzwerk, Serverliste, Menü-Logik (`client/core`) | fertig, getestet (Desktop + CI) |
-| Payload-Start, Netzwerk-Thread, `autoconnect.txt` | geschrieben, **noch nicht auf Konsole getestet** |
-| Spiel-Hooks (`game_ps5.c`) | **fehlen** – braucht Reverse Engineering der Spielversion |
+| Network, server list, menu logic, movement logic (`client/core`) | done, tested (desktop + CI) |
+| Payload start, autoconnect, log file, pid file | tested on the console |
+| Local player: position, facing, velocity | tested on the console |
+| Other players: Jason character, walks/runs with game animation, deleted on leave | tested on the console |
+| Game restart while running: found again, characters made again | tested on the console |
+| Vehicles | next |
+| **Online Mode** entry in the main menu, on-screen notifications | planned |
 
-Ohne Spiel-Hooks verbindet sich der Payload schon mit einem Server (über
-`autoconnect.txt`), sendet aber keine Position und zeigt niemanden an. Die
-Stubs fassen kein Spiel-Speicher an und sind daher ungefährlich.
+## How it works
 
-## Bauen
+- `game_ps5.c` implements the game interface (`client/core/include/ngm_game.h`).
+- `gta6_ped.c` writes into the game: a small hook in the `PLAYER_PED_ID` native handler runs our calls on the game's script thread through a mailbox. Through it the payload
+  - creates characters with the game's creation queue (method from the GTA VI Web Menu, see the main README's credits),
+  - calls script natives directly (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_ACHIEVE_HEADING`, `SET_ENTITY_COORDS_NO_OFFSET`, ...). Every native handler is checked at run time against its native id before it is used,
+  - deletes characters with the game's own entity removal.
+- `client/core/src/ngm_loco.c` decides each update whether a character gets a new walk order (aimed 0.25 s ahead, pace blended from the player's speed), a turn, or a direct placement (more than 6 m off, or stuck for 2 s).
+- Every game address is in `gta6_offsets.h`, for one game build. Evidence for each one: [docs/research/PPSA38500.md](../../../docs/research/PPSA38500.md).
 
-Benötigt das [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) (Linux).
+## Build
+
+CI builds the payload (artifact `ps5-payloads`). Locally you need the [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) (Linux):
 
 ```sh
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 make
-make test PS5_HOST=<ip-der-ps5>     # an den Payload-Loader (Port 9021) senden
+make test PS5_HOST=<ps5-ip>     # send to the payload loader (port 9021)
 ```
 
-## Dateien auf der Konsole
+Replace a running payload: `python tools/ps5_redeploy.py <ps5-ip> nextgenm.elf` (needs ngm-probe on port 9050 and FTP on 2121).
 
-Unter `/data/nextgenm/`:
+## Files on the console
 
-| Datei | Inhalt |
+In `/data/nextgenm/`:
+
+| File | Content |
 |---|---|
-| `name.txt` | Spielername (1–32 Zeichen), sonst `PS5-Spieler` |
-| `servers.txt` | gespeicherte Server, eine Adresse pro Zeile (wird vom Menü verwaltet) |
-| `autoconnect.txt` | optional: beim Start direkt mit dieser Adresse verbinden (Test ohne Hooks) |
+| `name.txt` | player name (1–32 characters), else `PS5-Player` |
+| `servers.txt` | saved servers, one address per line (managed by the menu) |
+| `autoconnect.txt` | optional: connect to this address at start (until the menu entry exists) |
+| `client.log` | the payload's log, new at each start |
+| `client.pid` | the payload's process id (used by `tools/ps5_redeploy.py`) |
 
-## Was für die fertige Mod noch fehlt
+## Still missing
 
-Alles in `game_ps5.c`, für **eine** bestimmte Spielversion (`NGM_PS5_GAME_VERSION`):
+1. **Menu**: an **Online Mode** entry in the main menu, drawing `ngm_menu_view`, forwarding buttons, the system keyboard for the address.
+2. **Vehicles**: show other players' cars, ride along.
+3. **Notifications**: `ps5_notify` → system toast.
+4. **Skins**: other models than Jason (any ped model hash works with `gta6_ped_spawn`).
 
-1. **Lokalen Spieler lesen**: Position, Blickrichtung, Geschwindigkeit, Flags.
-2. **Mitspieler darstellen**: ✅ `gta6_ped.c` erzeugt eine Jason-Figur über die Erzeugungs-Warteschlange des Spiels und setzt Position und Blickrichtung bei jedem Update; die Figur bleibt, wo wir sie hinstellen (keine KI-Bewegung beobachtet). Offen: Laufanimation, Interpolation, echtes Löschen (zurzeit wird geparkt und wiederverwendet), anderer Skin (Modell-Hash statt `GTA6_MODEL_JASON`).
-3. **Menü**: Eintrag „Online Modus“ im Hauptmenü, `ngm_menu_view` zeichnen, Tasten weiterleiten, Systemtastatur für die Adresse öffnen.
-4. **Threading**: Spielfunktionen nur im Spiel-Thread aufrufen; der Netzwerk-Thread reicht Arbeit über eine Warteschlange weiter (`ps5_game_poll`).
-5. **Benachrichtigungen**: `ps5_notify` → System-Toast (siehe SDK-Beispiel `samples/notify`).
-
-Die Schnittstelle dafür ist `client/core/include/ngm_game.h`. Der Desktop-Simulator
-(`client/platforms/desktop-sim`) zeigt eine vollständige Beispiel-Implementierung.
+The desktop simulator (`client/platforms/desktop-sim`) is a complete reference implementation of the game interface.

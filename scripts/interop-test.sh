@@ -24,7 +24,7 @@ wait "$A" || rc=1
 wait "$B" || rc=1
 wait "$M" || rc=1
 for f in a b menu server; do echo "==== $f"; cat "$LOG/$f.log"; done
-grep -q "Jason (PC)" "$LOG/a.log" || { echo "Lucia hat Jason nicht gesehen"; rc=1; }
-grep -q "Lucia (PS5)" "$LOG/b.log" || { echo "Jason hat Lucia nicht gesehen"; rc=1; }
-[ $rc -eq 0 ] && echo "Interop-Test bestanden"
+grep -q "Jason (PC)" "$LOG/a.log" || { echo "Lucia did not see Jason"; rc=1; }
+grep -q "Lucia (PS5)" "$LOG/b.log" || { echo "Jason did not see Lucia"; rc=1; }
+[ $rc -eq 0 ] && echo "Interop test passed"
 exit $rc

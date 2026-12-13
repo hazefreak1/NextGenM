@@ -89,14 +89,14 @@ impl Lobby {
                         reject(
                             0,
                             RejectReason::ProtocolMismatch,
-                            "Protokollversion passt nicht – bitte Mod aktualisieren",
+                            "Protocol version mismatch – please update the mod",
                         ),
                     ));
                 }
                 return out;
             }
             Err(e) => {
-                tracing::trace!(%from, error = %e, "ungültiges Paket verworfen");
+                tracing::trace!(%from, error = %e, "dropped invalid packet");
                 return out;
             }
         };
@@ -231,7 +231,7 @@ impl Lobby {
                     p.addr,
                     Packet::Kick {
                         reason: LeaveReason::ServerShutdown as u8,
-                        message: "Server fährt herunter".into(),
+                        message: "Server is shutting down".into(),
                     },
                 )
             })
@@ -270,7 +270,7 @@ impl Lobby {
                 reject(
                     nonce,
                     RejectReason::InvalidName,
-                    "Ungültiger Name (1–32 Zeichen)",
+                    "Invalid name (1–32 characters)",
                 ),
             ));
             return;
@@ -281,7 +281,7 @@ impl Lobby {
                 reject(
                     nonce,
                     RejectReason::PlatformNotAllowed,
-                    "Deine Plattform ist auf diesem Server nicht erlaubt",
+                    "Your platform is not allowed on this server",
                 ),
             ));
             return;
@@ -292,7 +292,7 @@ impl Lobby {
                 reject(
                     nonce,
                     RejectReason::GameVersionMismatch,
-                    "Deine Spielversion passt nicht zu diesem Server",
+                    "Your game version does not match this server",
                 ),
             ));
             return;
@@ -300,14 +300,14 @@ impl Lobby {
         if self.players.len() >= usize::from(self.cfg.max_players) {
             out.push((
                 from,
-                reject(nonce, RejectReason::ServerFull, "Server ist voll"),
+                reject(nonce, RejectReason::ServerFull, "Server is full"),
             ));
             return;
         }
         let Some(id) = (1..=u16::MAX).find(|i| !self.used_ids.contains(i)) else {
             out.push((
                 from,
-                reject(nonce, RejectReason::ServerFull, "Server ist voll"),
+                reject(nonce, RejectReason::ServerFull, "Server is full"),
             ));
             return;
         };
@@ -323,7 +323,7 @@ impl Lobby {
             last_seq: None,
             last_seen: now,
         };
-        tracing::info!(id, name = %player.name, %platform, %from, "Spieler beigetreten");
+        tracing::info!(id, name = %player.name, %platform, %from, "player joined");
         out.push((from, self.welcome(&player)));
         self.used_ids.insert(id);
         self.players.insert(from, player);
@@ -348,7 +348,7 @@ impl Lobby {
     fn remove(&mut self, addr: SocketAddr, reason: LeaveReason, out: &mut Outgoing) {
         if let Some(p) = self.players.remove(&addr) {
             self.used_ids.remove(&p.id);
-            tracing::info!(id = p.id, name = %p.name, ?reason, "Spieler hat den Server verlassen");
+            tracing::info!(id = p.id, name = %p.name, ?reason, "player left the server");
             for other in self.players.values() {
                 out.push((
                     other.addr,

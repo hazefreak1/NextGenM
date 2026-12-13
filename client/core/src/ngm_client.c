@@ -109,12 +109,12 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
     c->server_name[0] = 0;
     rc = ngm_net_resolve(host, port ? port : NGM_DEFAULT_PORT, &c->server);
     if (rc != NGM_OK) {
-        set_error(c, "Serveradresse nicht gefunden");
+        set_error(c, "Server address not found");
         return rc;
     }
     rc = ngm_net_open(&c->server, &c->sock);
     if (rc != NGM_OK) {
-        set_error(c, "Netzwerk nicht verfügbar");
+        set_error(c, "Network not available");
         return rc;
     }
     c->rng ^= (uint32_t)now_ms * 2654435761u;
@@ -161,7 +161,7 @@ static void sync_remote(ngm_client *c, remote *r) {
         if (c->game.remote_spawn && c->game.remote_spawn(c->game.user, r->id, r->name, r->platform, &r->state) == 0) {
             char msg[80];
             r->spawned = 1;
-            snprintf(msg, sizeof(msg), "%s ist beigetreten", r->name);
+            snprintf(msg, sizeof(msg), "%s joined", r->name);
             notify(c, msg);
         }
     } else if (c->game.remote_update) {
@@ -183,12 +183,12 @@ static void drop_remote(ngm_client *c, remote *r, const char *why) {
 
 static const char *reject_text(uint8_t reason) {
     switch (reason) {
-    case NGM_REJECT_SERVER_FULL: return "Server ist voll";
-    case NGM_REJECT_PROTOCOL_MISMATCH: return "Protokollversion passt nicht – Mod aktualisieren";
-    case NGM_REJECT_GAME_VERSION_MISMATCH: return "Deine Spielversion passt nicht zum Server";
-    case NGM_REJECT_PLATFORM_NOT_ALLOWED: return "Deine Plattform ist auf diesem Server nicht erlaubt";
-    case NGM_REJECT_INVALID_NAME: return "Ungültiger Spielername";
-    default: return "Server hat die Verbindung abgelehnt";
+    case NGM_REJECT_SERVER_FULL: return "Server is full";
+    case NGM_REJECT_PROTOCOL_MISMATCH: return "Protocol version mismatch – update the mod";
+    case NGM_REJECT_GAME_VERSION_MISMATCH: return "Your game version does not match the server";
+    case NGM_REJECT_PLATFORM_NOT_ALLOWED: return "Your platform is not allowed on this server";
+    case NGM_REJECT_INVALID_NAME: return "Invalid player name";
+    default: return "The server refused the connection";
     }
 }
 
@@ -203,7 +203,7 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
             c->token = p->u.welcome.session_token;
             snprintf(c->server_name, sizeof(c->server_name), "%s", p->u.welcome.server_name);
             c->last_state_ms = c->last_ping_ms = 0;
-            snprintf(msg, sizeof(msg), "Verbunden mit %s", c->server_name);
+            snprintf(msg, sizeof(msg), "Connected to %s", c->server_name);
             notify(c, msg);
         }
         break;
@@ -243,7 +243,7 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
         break;
     case NGM_PKT_PLAYER_LEFT: {
         remote *r = find_remote(c, p->u.player_left.player_id, 0, now_ms);
-        if (r) drop_remote(c, r, p->u.player_left.reason == NGM_LEAVE_TIMEOUT ? "hat die Verbindung verloren" : "hat den Server verlassen");
+        if (r) drop_remote(c, r, p->u.player_left.reason == NGM_LEAVE_TIMEOUT ? "lost the connection" : "left the server");
         break;
     }
     case NGM_PKT_PONG:
@@ -251,7 +251,7 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
             c->ping_ms = (int)(now_ms - c->last_ping_sent_ms);
         break;
     case NGM_PKT_KICK:
-        snprintf(msg, sizeof(msg), "Vom Server getrennt: %s", p->u.kick.message);
+        snprintf(msg, sizeof(msg), "Disconnected by the server: %s", p->u.kick.message);
         close_session(c, msg);
         break;
     default:
@@ -278,7 +278,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
         rc = ngm_decode(buf, (size_t)n, pkt, &peer_version);
         if (rc == NGM_ERR_VERSION && c->state == NGM_CONN_CONNECTING) {
             char msg[96];
-            snprintf(msg, sizeof(msg), "Protokollversion passt nicht (Server v%u, Mod v%u)", peer_version, NGM_PROTOCOL_VERSION);
+            snprintf(msg, sizeof(msg), "Protocol version mismatch (server v%u, mod v%u)", peer_version, NGM_PROTOCOL_VERSION);
             close_session(c, msg);
             break;
         }
@@ -292,7 +292,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
     if (c->state == NGM_CONN_CONNECTING) {
         if (c->last_hello_ms == 0 || now_ms - c->last_hello_ms >= HELLO_INTERVAL_MS) {
             if (c->hello_tries >= HELLO_MAX_TRIES) {
-                close_session(c, "Server antwortet nicht");
+                close_session(c, "Server does not answer");
                 return;
             }
             n = ngm_encode_hello(buf, sizeof(buf), c->cfg.platform, c->cfg.game_version, c->nonce, c->cfg.name);
@@ -305,7 +305,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
 
     /* Connected */
     if (now_ms - c->last_rx_ms >= SERVER_TIMEOUT_MS) {
-        close_session(c, "Verbindung zum Server verloren");
+        close_session(c, "Lost the connection to the server");
         return;
     }
     if (now_ms - c->last_state_ms >= 1000u / c->cfg.send_rate_hz) {
@@ -324,7 +324,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
     }
     for (i = 0; i < NGM_MAX_REMOTE_PLAYERS; i++) {
         remote *r = &c->remotes[i];
-        if (r->used && now_ms - r->last_seen_ms >= REMOTE_TIMEOUT_MS) drop_remote(c, r, "ist nicht mehr sichtbar");
+        if (r->used && now_ms - r->last_seen_ms >= REMOTE_TIMEOUT_MS) drop_remote(c, r, "is no longer visible");
     }
 }
 

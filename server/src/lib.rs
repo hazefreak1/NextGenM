@@ -40,7 +40,7 @@ pub async fn run(
                 send_all(&socket, out).await;
             }
             _ = &mut shutdown => {
-                tracing::info!("Server wird beendet");
+                tracing::info!("server shutting down");
                 let out = lobby.shutdown();
                 send_all(&socket, out).await;
                 return Ok(());
@@ -57,7 +57,7 @@ async fn send_all(socket: &UdpSocket, out: Outgoing) {
                     tracing::debug!(%to, error = %e, "Senden fehlgeschlagen");
                 }
             }
-            Err(e) => tracing::error!(?packet, error = %e, "Paket konnte nicht kodiert werden"),
+            Err(e) => tracing::error!(?packet, error = %e, "could not encode packet"),
         }
     }
 }

@@ -5,13 +5,13 @@ use tokio::net::UdpSocket;
 
 const USAGE: &str = "NextGenM Server
 
-Verwendung:
-  ngm-server [--config <datei.toml>]
-  ngm-server --print-config      Beispielkonfiguration ausgeben
+Usage:
+  ngm-server [--config <file.toml>]
+  ngm-server --print-config      print an example config
   ngm-server --version
 
-Ohne --config wird ./server.toml benutzt, falls vorhanden, sonst die Standardwerte.
-Log-Level über RUST_LOG, z. B. RUST_LOG=debug.";
+Without --config ./server.toml is used if it exists, else the defaults.
+Log level via RUST_LOG, e.g. RUST_LOG=debug.";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--config" | "-c" => match args.next() {
                 Some(p) => config_path = Some(p.into()),
-                None => return fail("--config braucht einen Pfad"),
+                None => return fail("--config needs a path"),
             },
             "--print-config" => {
                 print!("{}", include_str!("../../deploy/server.toml"));
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
             }
             "--version" | "-V" => {
                 println!(
-                    "ngm-server {} (Protokoll {})",
+                    "ngm-server {} (protocol {})",
                     env!("CARGO_PKG_VERSION"),
                     ngm_protocol::PROTOCOL_VERSION
                 );
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            other => return fail(&format!("unbekanntes Argument '{other}'\n\n{USAGE}")),
+            other => return fail(&format!("unknown argument '{other}'\n\n{USAGE}")),
         }
     }
 
@@ -59,7 +59,7 @@ fn main() -> ExitCode {
     };
     let cfg = match cfg {
         Ok(c) => c,
-        Err(e) => return fail(&format!("Konfigurationsfehler: {e}")),
+        Err(e) => return fail(&format!("config error: {e}")),
     };
 
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -73,9 +73,9 @@ fn main() -> ExitCode {
         let addr = format!("{}:{}", cfg.bind, cfg.port);
         let socket = match UdpSocket::bind(&addr).await {
             Ok(s) => s,
-            Err(e) => return fail(&format!("kann {addr} nicht öffnen: {e}")),
+            Err(e) => return fail(&format!("cannot open {addr}: {e}")),
         };
-        tracing::info!(%addr, name = %cfg.name, max_players = cfg.max_players, "NextGenM-Server läuft (UDP)");
+        tracing::info!(%addr, name = %cfg.name, max_players = cfg.max_players, "NextGenM server running (UDP)");
         match ngm_server::run(cfg, socket, shutdown_signal()).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&format!("{e}")),
@@ -84,7 +84,7 @@ fn main() -> ExitCode {
 }
 
 fn fail(msg: &str) -> ExitCode {
-    eprintln!("Fehler: {msg}");
+    eprintln!("Error: {msg}");
     ExitCode::FAILURE
 }
 

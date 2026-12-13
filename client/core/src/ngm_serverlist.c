@@ -140,7 +140,7 @@ int ngm_serverlist_save(const ngm_server_list *l, const char *path) {
     if (!l || !path) return NGM_ERR_ARG;
     f = fopen(path, "w");
     if (!f) return NGM_ERR_NET;
-    fprintf(f, "# NextGenM Serverliste: eine Adresse pro Zeile (host:port)\n");
+    fprintf(f, "# NextGenM server list: one address per line (host:port)\n");
     for (i = 0; i < l->count; i++) {
         const ngm_server_entry *e = &l->entries[i];
         if (strchr(e->host, ':')) fprintf(f, "[%s]:%u\n", e->host, (unsigned)e->port);

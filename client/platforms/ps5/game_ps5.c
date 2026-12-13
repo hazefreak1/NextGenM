@@ -13,7 +13,7 @@
  *   3. remote_update    – DONE: the game walks the ped (TASK_GO_STRAIGHT_TO_COORD,
  *                         pace from speed, see ngm_loco), direct placement only when far.
  *   4. remote_despawn   – DONE: deletes the ped.
- *   5. hooks            – add an "Online Modus" item to the main menu, draw
+ *   5. hooks            – add an "Online Mode" item to the main menu, draw
  *                         ngm_menu_view, forward buttons, open the system
  *                         keyboard for the server address.
  * Game calls must run on the game's main thread. The network thread
@@ -329,7 +329,7 @@ void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
     (void)now_ms;
     /* TODO(game): drain a lock-free queue filled by the game-thread hooks:
      *   button  -> ngm_menu_input(menu, ..., now_ms)
-     *   "Online Modus" chosen -> ngm_menu_open(menu, now_ms)
+     *   "Online Mode" chosen -> ngm_menu_open(menu, now_ms)
      *   keyboard result -> ngm_menu_text(menu, text, now_ms)
      * and publish ngm_menu_view for the draw hook. */
 }

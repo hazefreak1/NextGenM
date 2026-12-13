@@ -71,19 +71,19 @@ def main(argv):
         try:
             pid = running_pid(ip, title)
         except (OSError, SystemExit) as e:
-            log(f"probe nicht erreichbar: {e}")
+            log(f"probe not reachable: {e}")
             if once:
                 return 1
             time.sleep(every)
             continue
         if pid:
             if pid != last_pid:
-                log(f"{title} läuft (PID {pid})")
+                log(f"{title} running (PID {pid})")
                 last_pid = pid
             if once:
                 return 0
         else:
-            log(f"{title} läuft nicht (zuletzt PID {last_pid}) – starte neu")
+            log(f"{title} not running (last PID {last_pid}) – restarting")
             answer = launch(ip, title)
             log(f"launch: {answer}")
             last_pid = None
