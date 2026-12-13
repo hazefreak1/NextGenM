@@ -1,5 +1,6 @@
 /* Unit tests for the C client core (no network needed). */
 #include "ngm_menu.h"
+#include "ngm_loco.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -169,6 +170,72 @@ static void test_menu_flow(void) {
     remove(path);
 }
 
+static void test_loco(void) {
+    ngm_loco l;
+    ngm_loco_cmd c;
+    ngm_player_state s;
+    float ped[3] = {0, 0, 0};
+    memset(&s, 0, sizeof(s));
+
+    CHECK(ngm_loco_blend(0.0f) == 0.0f);
+    CHECK(fabsf(ngm_loco_blend(NGM_LOCO_WALK_SPEED) - 1.0f) < 1e-5f);
+    CHECK(fabsf(ngm_loco_blend(NGM_LOCO_RUN_SPEED) - 2.0f) < 1e-5f);
+    CHECK(ngm_loco_blend(100.0f) == 3.0f);
+    CHECK(ngm_loco_blend(3.2f) > 1.0f && ngm_loco_blend(3.2f) < 2.0f);
+
+    /* standing next to the character, same heading: nothing to do */
+    ngm_loco_reset(&l);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 1000, &c) == NGM_LOCO_NONE);
+
+    /* far away: snap to the player */
+    s.pos[0] = 20.0f;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 1000, &c) == NGM_LOCO_SNAP && c.target[0] == 20.0f);
+
+    /* walking +x at 1.4 m/s: order aimed ahead, blend at least 1 */
+    s.pos[0] = 1.0f;
+    s.vel[0] = 1.4f;
+    ngm_loco_reset(&l);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 1000, &c) == NGM_LOCO_WALK);
+    CHECK(c.target[0] > 1.0f && c.blend >= 1.0f && c.blend < 1.5f);
+    /* same aim point soon after: no new order (no task spam) */
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 1050, &c) == NGM_LOCO_NONE);
+    /* aim moved 2 m, but only 50 ms later: still wait */
+    s.pos[0] = 3.0f;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 1050, &c) == NGM_LOCO_NONE);
+    /* after the minimum interval: renew */
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 1200, &c) == NGM_LOCO_WALK);
+    /* refreshed at least once a second even without change */
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 2300, &c) == NGM_LOCO_WALK);
+
+    /* dead reckoning: a 400 ms old sample is carried forward */
+    ngm_loco_reset(&l);
+    s.pos[0] = 0.0f;
+    s.vel[0] = 2.0f;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 400, 5000, &c) == NGM_LOCO_WALK);
+    CHECK(fabsf(c.target[0] - (0.8f + 0.5f)) < 1e-4f);
+
+    /* stopped 2 m away: walk there once, then wait */
+    s.vel[0] = 0.0f;
+    s.pos[0] = 2.0f;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 6000, &c) == NGM_LOCO_WALK && c.blend == 1.0f);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 6100, &c) == NGM_LOCO_NONE);
+
+    /* standing on the spot, facing elsewhere: turn once */
+    ngm_loco_reset(&l);
+    s.pos[0] = 0.0f;
+    s.heading = 1.5f;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 7000, &c) == NGM_LOCO_TURN && c.heading == 1.5f);
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 7100, &c) == NGM_LOCO_NONE);
+    /* angles wrap: -3.1 and 3.1 are close */
+    s.heading = 3.1f;
+    ngm_loco_reset(&l);
+    CHECK(ngm_loco_step(&l, ped, -3.1f, &s, 0, 8000, &c) == NGM_LOCO_NONE);
+
+    /* broken input is ignored */
+    s.pos[1] = NAN;
+    CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 9000, &c) == NGM_LOCO_NONE);
+}
+
 int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
@@ -177,6 +244,7 @@ int main(void) {
     test_parse_address();
     test_serverlist_persistence();
     test_menu_flow();
+    test_loco();
     ngm_net_shutdown();
     if (failures) {
         fprintf(stderr, "%d Test(s) fehlgeschlagen\n", failures);

@@ -7,12 +7,12 @@
  *
  * To finish the port, for ONE game build (set NGM_PS5_GAME_VERSION):
  *   1. get_local_state  – DONE for 01.002.001 (position from a static global,
- *                         velocity/heading derived). TODO: read the entity directly.
+ *                         heading from the player's matrix, velocity derived).
  *   2. remote_spawn     – DONE: Jason ped via the game's creation queue
- *                         (gta6_ped.c); it keeps the positions we write.
- *   3. remote_update    – DONE: position + heading every update. TODO:
- *                         interpolation, walk animation.
- *   4. remote_despawn   – parks the ped below the map (no delete function yet).
+ *                         (gta6_ped.c).
+ *   3. remote_update    – DONE: the game walks the ped (TASK_GO_STRAIGHT_TO_COORD,
+ *                         pace from speed, see ngm_loco), direct placement only when far.
+ *   4. remote_despawn   – DONE: deletes the ped.
  *   5. hooks            – add an "Online Modus" item to the main menu, draw
  *                         ngm_menu_view, forward buttons, open the system
  *                         keyboard for the server address.
@@ -21,6 +21,7 @@
 #include "game_ps5.h"
 #include "gta6_offsets.h"
 #include "gta6_ped.h"
+#include "ngm_loco.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -136,6 +137,13 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
             g_game.heading = atan2f(out->vel[1], out->vel[0]);
         if (out->vel[0] * out->vel[0] + out->vel[1] * out->vel[1] > 30.0f) out->flags |= NGM_FLAG_SPRINTING;
     }
+    { /* the player's own facing, from its matrix (proven layout, gta6_ped_read) */
+        uint64_t ped = 0;
+        float ppos[3], h;
+        if (game_read(g_game.off->ped.player_ped, &ped, 8) == 0 && ped &&
+            gta6_ped_read(g_game.pid, ped, ppos, &h) == 0 && isfinite(h))
+            g_game.heading = h;
+    }
     out->heading = g_game.heading;
     memcpy(g_game.prev, pos, sizeof(pos));
     g_game.prev_ms = now;
@@ -145,72 +153,100 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
 
 /* ------------------------------------------------------------ remote players
  * Every remote player is a Jason ped created through the game's creation
- * queue (gta6_ped.c). The game leaves its position alone, so only the server
- * moves it. Peds cannot be deleted yet: a despawned ped is parked far below
- * the map and reused for the next player. */
+ * queue (gta6_ped.c). The game walks it: each update ngm_loco decides whether
+ * it gets a new "go straight to" order (aimed a little ahead, at a pace from
+ * the player's speed), a turn, or - when far off - a direct placement. A ped
+ * whose player left is deleted. Without the natives (unknown handlers) the
+ * ped is placed directly instead, as before. */
 
 #define MAX_PEDS 32
 
 typedef struct remote_ped {
     uint64_t ped;   /* address in the game, 0 = slot unused */
     uint16_t id;    /* remote player id */
-    int active;     /* 0 = parked, free for reuse */
+    gta6_ref ref;   /* script reference for natives */
+    int have_ref;
+    ngm_loco loco;
 } remote_ped;
 
 static remote_ped g_peds[MAX_PEDS];
 static int g_peds_pid = -1;
-static const float PARK_POS[3] = {0.0f, 0.0f, -300.0f};
+static int g_natives_ok = 0; /* 1 = natives checked for this process, -1 = unusable */
 
 static void peds_check_process(void) {
     if (g_peds_pid != g_game.pid) { /* game restarted: old addresses are gone */
         memset(g_peds, 0, sizeof(g_peds));
         g_peds_pid = g_game.pid;
+        g_natives_ok = 0;
+    }
+    if (!g_natives_ok && g_game.off) {
+        g_natives_ok = gta6_natives_ready(g_game.pid, g_game.off) == 0 ? 1 : -1;
+        if (g_natives_ok < 0) printf("[NextGenM] natives unavailable, placing peds directly: %s\n", gta6_ped_error());
     }
 }
 
 static remote_ped *ped_of(uint16_t id) {
     int i;
     for (i = 0; i < MAX_PEDS; i++)
-        if (g_peds[i].ped && g_peds[i].active && g_peds[i].id == id) return &g_peds[i];
+        if (g_peds[i].ped && g_peds[i].id == id) return &g_peds[i];
     return NULL;
 }
 
 static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t platform, const ngm_player_state *s) {
-    int i, free_slot = -1;
+    int i;
+    remote_ped *r = NULL;
     (void)user;
     if (!g_game.off) return -1;
     peds_check_process();
     if (ped_of(id)) return 0;
-    for (i = 0; i < MAX_PEDS; i++) { /* a parked ped first, then an empty slot */
-        if (g_peds[i].ped && !g_peds[i].active) {
-            g_peds[i].active = 1;
-            g_peds[i].id = id;
-            gta6_ped_place(g_game.pid, g_peds[i].ped, s->pos, s->heading);
-            printf("[NextGenM] #%u %s (%s): geparkte Figur wiederverwendet\n", id, name, ngm_platform_name(platform));
-            return 0;
-        }
-        if (!g_peds[i].ped && free_slot < 0) free_slot = i;
-    }
-    if (free_slot < 0) return -1;
-    g_peds[free_slot].ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
-    if (!g_peds[free_slot].ped) {
-        printf("[NextGenM] #%u %s: Figur nicht erzeugt: %s\n", id, name, gta6_ped_error());
+    for (i = 0; i < MAX_PEDS && !r; i++)
+        if (!g_peds[i].ped) r = &g_peds[i];
+    if (!r) return -1;
+    memset(r, 0, sizeof(*r));
+    r->ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
+    if (!r->ped) {
+        printf("[NextGenM] #%u %s: ped not created: %s\n", id, name, gta6_ped_error());
         return -1; /* the core tries again on the next update */
     }
-    g_peds[free_slot].id = id;
-    g_peds[free_slot].active = 1;
-    printf("[NextGenM] #%u %s (%s): Figur 0x%llx\n", id, name, ngm_platform_name(platform),
-           (unsigned long long)g_peds[free_slot].ped);
+    r->id = id;
+    ngm_loco_reset(&r->loco);
+    if (g_natives_ok > 0) r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
+    printf("[NextGenM] #%u %s (%s): ped 0x%llx%s\n", id, name, ngm_platform_name(platform),
+           (unsigned long long)r->ped, r->have_ref ? "" : " (no reference: placed directly)");
     return 0;
 }
 
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
     remote_ped *r;
+    float pos[3], heading;
+    ngm_loco_cmd c;
+    int rc = 0;
     (void)user;
     if (!g_game.off) return;
     peds_check_process();
     r = ped_of(id);
-    if (r) gta6_ped_place(g_game.pid, r->ped, s->pos, s->heading);
+    if (!r) return;
+    if (!r->have_ref || gta6_ped_read(g_game.pid, r->ped, pos, &heading) != 0) {
+        gta6_ped_place(g_game.pid, r->ped, s->pos, s->heading);
+        return;
+    }
+    switch (ngm_loco_step(&r->loco, pos, heading, s, 0, (uint32_t)mono_ms(), &c)) {
+    case NGM_LOCO_WALK:
+        rc = gta6_ped_walk(g_game.pid, g_game.off, &r->ref, c.target, c.blend, c.heading);
+        break;
+    case NGM_LOCO_TURN:
+        rc = gta6_ped_turn(g_game.pid, g_game.off, &r->ref, c.heading);
+        break;
+    case NGM_LOCO_SNAP:
+        rc = gta6_ped_snap(g_game.pid, g_game.off, &r->ref, c.target, c.heading);
+        break;
+    default:
+        break;
+    }
+    if (rc != 0) { /* order not taken: try again next update */
+        ngm_loco_reset(&r->loco);
+        printf("[NextGenM] #%u: order failed: %s\n", id, gta6_ped_error());
+    }
 }
 
 static void ps5_remote_despawn(void *user, uint16_t id) {
@@ -220,8 +256,17 @@ static void ps5_remote_despawn(void *user, uint16_t id) {
     r = ped_of(id);
     printf("[NextGenM] despawn #%u\n", id);
     if (!r) return;
-    gta6_ped_place(g_game.pid, r->ped, PARK_POS, 0);
-    r->active = 0;
+    if (g_natives_ok > 0 && gta6_ped_delete(g_game.pid, g_game.off, r->ped) == 0) {
+        memset(r, 0, sizeof(*r));
+        return;
+    }
+    /* could not delete: put it out of sight and forget it */
+    {
+        static const float park[3] = {0.0f, 0.0f, -300.0f};
+        printf("[NextGenM] #%u: delete failed (%s), parked\n", id, gta6_ped_error());
+        gta6_ped_place(g_game.pid, r->ped, park, 0);
+        memset(r, 0, sizeof(*r));
+    }
 }
 
 static void ps5_notify(void *user, const char *msg) {

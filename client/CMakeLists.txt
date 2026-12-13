@@ -15,7 +15,8 @@ add_library(ngm_core STATIC
   core/src/ngm_net.c
   core/src/ngm_client.c
   core/src/ngm_serverlist.c
-  core/src/ngm_menu.c)
+  core/src/ngm_menu.c
+  core/src/ngm_loco.c)
 target_include_directories(ngm_core PUBLIC core/include)
 if(WIN32)
   target_link_libraries(ngm_core PUBLIC ws2_32)

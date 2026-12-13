@@ -31,6 +31,13 @@
 #define MB_ARGS 0x40
 #define MB_RET 0xC0
 #define MB_SCRATCH 0x90 /* model request handle; args stay below it */
+/* Native calls use the rest of the mailbox page: its mapping ends at +0x200
+ * (proven: maps), and +0x100..+0x200 was always zero in the game. */
+#define MB_NCTX 0x100 /* native context, 0x48 bytes */
+#define MB_NARGS 0x150 /* native arguments, 0x60 bytes */
+#define MB_NRET 0x1B0 /* native result, 0x20 bytes */
+#define MB_NOUT 0x1E0 /* 16-byte script reference out */
+#define MB_END 0x200
 #define CODE_PROT 4      /* the game's code mapping is execute-only (maps: "--x") */
 #define JOB_SIZE 0x240
 #define JOB_DESC 0x40
@@ -373,6 +380,176 @@ int gta6_ped_place(int pid, uint64_t ped, const float pos[3], float heading) {
     return wr(pid, ped + 0x40, m, sizeof(m));
 }
 
+/* ------------------------------------------------------------ natives
+ * ABI (proven on 01.002.001): handler(ctx) on the script thread with
+ * ctx = {args*, result*, i32 argc, u32 0, 0x30 zero bytes}. Each handler reads
+ * its arguments at fixed offsets of the args block (read from its code). */
+
+static int g_nat_pid = -1;
+
+/* A handler is genuine if its "argc < 0" error path writes its native id:
+ * cmp dword [rdi+0x10],0 ; js cold ; ... cold: mov r64, imm64(id). */
+static int native_has_id(int pid, uint64_t h, uint64_t id) {
+    uint8_t code[0x60], cold[16];
+    int i, k;
+    if (rd(pid, h, code, sizeof(code)) != 0) return 0;
+    for (i = 0; i + 4 <= (int)sizeof(code); i++) {
+        int64_t tgt = 0;
+        if (code[i] != 0x83 || code[i + 1] != 0x7F || code[i + 2] != 0x10 || code[i + 3] != 0x00) continue;
+        if (i + 6 <= (int)sizeof(code) && code[i + 4] == 0x78) tgt = (int64_t)h + i + 6 + (int8_t)code[i + 5];
+        else if (i + 10 <= (int)sizeof(code) && code[i + 4] == 0x0F && code[i + 5] == 0x88) {
+            int32_t rel;
+            memcpy(&rel, code + i + 6, 4);
+            tgt = (int64_t)h + i + 10 + rel;
+        } else return 0;
+        if (rd(pid, (uint64_t)tgt, cold, sizeof(cold)) != 0) return 0;
+        for (k = 0; k + 10 <= (int)sizeof(cold); k++) {
+            uint64_t v;
+            if ((cold[k] != 0x48 && cold[k] != 0x49) || cold[k + 1] < 0xB8 || cold[k + 1] > 0xBF) continue;
+            memcpy(&v, cold + k + 2, 8);
+            return v == id;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* `call target` (E8 rel32) at site? */
+static int calls_at(int pid, uint64_t site, uint64_t target) {
+    uint8_t c[5];
+    int32_t rel;
+    if (rd(pid, site, c, 5) != 0 || c[0] != 0xE8) return 0;
+    memcpy(&rel, c + 1, 4);
+    return site + 5 + (int64_t)rel == target;
+}
+
+int gta6_natives_ready(int pid, const gta6_offsets *o) {
+    const struct {
+        uint64_t h, id;
+        const char *name;
+    } want[] = {
+        {o->nat.go_straight, GTA6_NAT_TASK_GO_STRAIGHT_TO_COORD, "TASK_GO_STRAIGHT_TO_COORD"},
+        {o->nat.achieve_heading, GTA6_NAT_TASK_ACHIEVE_HEADING, "TASK_ACHIEVE_HEADING"},
+        {o->nat.coords_no_offset, GTA6_NAT_SET_ENTITY_COORDS_NO_OFFSET, "SET_ENTITY_COORDS_NO_OFFSET"},
+        {o->nat.set_heading, GTA6_NAT_SET_ENTITY_HEADING, "SET_ENTITY_HEADING"},
+        {o->nat.does_exist, GTA6_NAT_DOES_ENTITY_EXIST, "DOES_ENTITY_EXIST"},
+        {o->nat.delete_ped, GTA6_NAT_DELETE_PED, "DELETE_PED"},
+        {o->ped.script_site, GTA6_NAT_PLAYER_PED_ID, "PLAYER_PED_ID"},
+    };
+    size_t i;
+    if (g_nat_pid == pid) return 0;
+    if (ensure_hook(pid, o) != 0) return -1;
+    for (i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        if (!native_has_id(pid, want[i].h, want[i].id)) {
+            snprintf(g_err, sizeof(g_err), "Native %s passt nicht zu dieser Spielversion", want[i].name);
+            return -1;
+        }
+    }
+    if (!calls_at(pid, o->ped.script_site + 0x48, o->nat.ref_of))
+        return set_err("Referenz-Funktion nicht gefunden (PLAYER_PED_ID+0x48)"), -1;
+    if (!calls_at(pid, o->nat.delete_ped + 0x103, o->nat.delete_entity))
+        return set_err("Lösch-Funktion nicht gefunden (DELETE_PED+0x103)"), -1;
+    g_nat_pid = pid;
+    return 0;
+}
+
+static int native_call(int pid, const gta6_offsets *o, uint64_t h, const void *args, size_t len, int argc,
+                       void *ret, size_t retlen) {
+    const uint64_t mb = o->ped.mailbox;
+    uint8_t a[MB_NRET - MB_NARGS] = {0}, r[MB_NOUT - MB_NRET] = {0}, ctx[0x48] = {0};
+    uint64_t p;
+    if (len > sizeof(a) || retlen > sizeof(r) || g_nat_pid != pid) return -1;
+    memcpy(a, args, len);
+    p = mb + MB_NARGS;
+    memcpy(ctx, &p, 8);
+    p = mb + MB_NRET;
+    memcpy(ctx + 8, &p, 8);
+    memcpy(ctx + 0x10, &argc, 4);
+    if (wr(pid, mb + MB_NARGS, a, sizeof(a)) != 0 || wr(pid, mb + MB_NRET, r, sizeof(r)) != 0 ||
+        wr(pid, mb + MB_NCTX, ctx, sizeof(ctx)) != 0)
+        return set_err("Native: Schreiben fehlgeschlagen"), -1;
+    p = mb + MB_NCTX;
+    if (call_fn(pid, o, h, &p, 1, NULL) != 0) return -1;
+    return ret && retlen ? rd(pid, mb + MB_NRET, ret, retlen) : 0;
+}
+
+/* Game heading (radians, 0 = facing +y) from our atan2 convention (0 = +x), proven
+ * with GET_ENTITY_HEADING: forward at 114.98 deg read back 0.4359 rad. */
+static float game_heading(float h) { return h - 1.57079633f; }
+
+int gta6_ped_ref(int pid, const gta6_offsets *o, uint64_t ped, gta6_ref *out) {
+    const uint64_t dst = o->ped.mailbox + MB_NOUT;
+    uint64_t a[3] = {ped, dst, 2};
+    static const uint8_t zero[16];
+    if (!ped || g_nat_pid != pid) return -1;
+    if (wr(pid, dst, zero, 16) != 0 || call_fn(pid, o, o->nat.ref_of, a, 3, NULL) != 0 || rd(pid, dst, out->b, 16) != 0)
+        return -1;
+    return memcmp(out->b, zero, 16) ? 0 : (set_err("keine Referenz"), -1);
+}
+
+int gta6_ped_read(int pid, uint64_t ped, float pos[3], float *heading) {
+    uint8_t m[64];
+    float f[2];
+    int16_t sec[2];
+    if (!ped || rd(pid, ped + 0x40, m, sizeof(m)) != 0) return -1;
+    memcpy(f, m + 0x10, 8); /* forward row (cos h, sin h) */
+    *heading = atan2f(f[1], f[0]);
+    memcpy(pos, m + 0x30, 12);
+    memcpy(sec, m + 0x3C, 4);
+    pos[0] += 32.0f * sec[0];
+    pos[1] += 32.0f * sec[1];
+    return 0;
+}
+
+int gta6_ped_walk(int pid, const gta6_offsets *o, const gta6_ref *r, const float target[3], float blend, float heading) {
+    /* TASK_GO_STRAIGHT_TO_COORD args (from its handler): ref +0, target +0x10,
+     * blend +0x20, timeout +0x24, flag +0x28, +0x2C (0.25 as LeonidaMenu), heading +0x30 */
+    uint8_t a[0x60] = {0};
+    float v[4] = {target[0], target[1], target[2], 0}, f;
+    int32_t timeout = -1;
+    memcpy(a, r->b, 16);
+    memcpy(a + 0x10, v, 16);
+    f = blend < 0.0f ? 0.0f : blend > 3.0f ? 3.0f : blend;
+    memcpy(a + 0x20, &f, 4);
+    memcpy(a + 0x24, &timeout, 4);
+    f = 0.25f;
+    memcpy(a + 0x2C, &f, 4);
+    f = isfinite(heading) ? game_heading(heading) : 40000.0f; /* 40000: no final heading */
+    memcpy(a + 0x30, &f, 4);
+    return native_call(pid, o, o->nat.go_straight, a, sizeof(a), 12, NULL, 0);
+}
+
+int gta6_ped_turn(int pid, const gta6_offsets *o, const gta6_ref *r, float heading) {
+    /* TASK_ACHIEVE_HEADING: ref +0, heading +0x10, timeout ms +0x18 */
+    uint8_t a[0x20] = {0};
+    float f = game_heading(heading);
+    int32_t ms = 1500;
+    memcpy(a, r->b, 16);
+    memcpy(a + 0x10, &f, 4);
+    memcpy(a + 0x18, &ms, 4);
+    return native_call(pid, o, o->nat.achieve_heading, a, sizeof(a), 4, NULL, 0);
+}
+
+int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float pos[3], float heading) {
+    /* SET_ENTITY_COORDS_NO_OFFSET: ref +0, pos +0x10, flags +0x20/+0x28/+0x30, +0x38;
+     * SET_ENTITY_HEADING: ref +0, heading +0x10 */
+    uint8_t a[0x40] = {0}, b[0x18] = {0};
+    float v[4] = {pos[0], pos[1], pos[2], 0}, f = game_heading(heading);
+    memcpy(a, r->b, 16);
+    memcpy(a + 0x10, v, 16);
+    memcpy(b, r->b, 16);
+    memcpy(b + 0x10, &f, 4);
+    if (native_call(pid, o, o->nat.coords_no_offset, a, sizeof(a), 8, NULL, 0) != 0) return -1;
+    return native_call(pid, o, o->nat.set_heading, b, sizeof(b), 3, NULL, 0);
+}
+
+int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
+    uint64_t ok = 0;
+    if (!ped || g_nat_pid != pid) return -1;
+    if (call_fn(pid, o, o->nat.delete_entity, &ped, 1, &ok) != 0) return -1;
+    return (ok & 0xFF) ? 0 : (set_err("Spiel hat das Löschen abgelehnt"), -1);
+}
+
 #else /* desktop builds: nothing to touch */
 
 uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, const float pos[3], float heading) {
@@ -383,6 +560,32 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
 
 int gta6_ped_place(int pid, uint64_t ped, const float pos[3], float heading) {
     (void)pid; (void)ped; (void)pos; (void)heading;
+    return -1;
+}
+
+int gta6_natives_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; set_err("nur auf der PS5"); return -1; }
+int gta6_ped_ref(int pid, const gta6_offsets *o, uint64_t ped, gta6_ref *out) {
+    (void)pid; (void)o; (void)ped; (void)out;
+    return -1;
+}
+int gta6_ped_read(int pid, uint64_t ped, float pos[3], float *heading) {
+    (void)pid; (void)ped; (void)pos; (void)heading;
+    return -1;
+}
+int gta6_ped_walk(int pid, const gta6_offsets *o, const gta6_ref *r, const float target[3], float blend, float heading) {
+    (void)pid; (void)o; (void)r; (void)target; (void)blend; (void)heading;
+    return -1;
+}
+int gta6_ped_turn(int pid, const gta6_offsets *o, const gta6_ref *r, float heading) {
+    (void)pid; (void)o; (void)r; (void)heading;
+    return -1;
+}
+int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float pos[3], float heading) {
+    (void)pid; (void)o; (void)r; (void)pos; (void)heading;
+    return -1;
+}
+int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
+    (void)pid; (void)o; (void)ped;
     return -1;
 }
 
