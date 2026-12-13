@@ -7,3 +7,4 @@
 # Game memory dumps must never be committed
 *.dump
 /dumps
+third_party/

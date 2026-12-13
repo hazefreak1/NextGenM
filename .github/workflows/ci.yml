@@ -45,7 +45,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Werkzeuge
-        run: sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
+        # The runner's Microsoft package source sometimes answers 403; we don't need it.
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
       - name: ps5-payload-sdk holen
         env:
           GH_TOKEN: ${{ github.token }}
@@ -57,6 +60,20 @@ jobs:
         run: |
           make -C client/platforms/ps5
           make -C client/platforms/ps5/probe
+      # Third-party automation payload (virtual controller + screenshots), GPL-3.0,
+      # built unchanged at a fixed commit. Not part of NextGenM's code.
+      - name: PS5 DevLoop holen
+        uses: actions/checkout@v4
+        with:
+          repository: griches/PS5_DevLoop
+          ref: 118000a73dc726f134ee5053b9b04d8bc4605556
+          path: third_party/PS5_DevLoop
+      - name: PS5 DevLoop bauen
+        run: make -C third_party/PS5_DevLoop/payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-devloop
+          path: third_party/PS5_DevLoop/build/ps5loop.elf
       - uses: actions/upload-artifact@v4
         with:
           name: ps5-payloads

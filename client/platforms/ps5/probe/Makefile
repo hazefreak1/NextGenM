@@ -14,7 +14,7 @@ CFLAGS := -O2 -Wall
 all: $(ELF)
 
 $(ELF): probe.c
-	$(CC) $(CFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) -o $@ $^ -lSceSystemService -lSceUserService
 
 clean:
 	rm -f $(ELF)

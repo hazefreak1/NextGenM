@@ -29,6 +29,9 @@
  *   bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,
  *                              backtrace and stack bytes of that thread, then continue
  *   notify <text>              on-screen notification
+ *   app                        app id of the running title (0 or negative: none)
+ *   kill                       close the running title
+ *   launch <TITLE_ID>          close the running title and start TITLE_ID (e.g. PPSA38500)
  *   scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1
  *   vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),
  *                              -1000 < z < 5000; w=1: 4th float must be 0 or 1
@@ -94,6 +97,9 @@
     " bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,\n" \
     "                              backtrace and stack bytes of that thread, then continue\n" \
     " notify <text>              on-screen notification\n" \
+    " app                        app id of the running title (0 or negative: none)\n" \
+    " kill                       close the running title\n" \
+    " launch <TITLE_ID>          close the running title and start TITLE_ID (e.g. PPSA38500)\n" \
     " scan <pid> <lo> <hi>       new float scan over RW memory, value in [lo,hi], |v| >= 1\n" \
     " vscan <pid> <lo> <hi> [w]  new vector scan: 16-byte aligned x,y in [lo,hi] (|x|,|y| >= 1),\n" \
     "                            -1000 < z < 5000; w=1: 4th float must be 0 or 1\n" \
@@ -960,6 +966,55 @@ static void cmd_notify(const char *text) {
     out("OK\n");
 }
 
+/* ------------------------------------------------------------ apps */
+
+/* System calls for starting/stopping titles, as used by ps5-payload-dev's
+ * websrv (sys_launch_title). */
+typedef struct app_launch_ctx {
+    uint32_t structsize;
+    uint32_t user_id;
+    uint32_t app_opt;
+    uint64_t crash_report;
+    uint32_t check_flag;
+} app_launch_ctx_t;
+int sceUserServiceInitialize(void *);
+int sceUserServiceGetForegroundUser(uint32_t *user_id);
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+int sceSystemServiceKillApp(int app_id, int how, int reason, int core_dump);
+int sceSystemServiceLaunchApp(const char *title_id, char **argv, app_launch_ctx_t *ctx);
+
+static int g_user_service = -1; /* result of sceUserServiceInitialize */
+
+static void cmd_app(void) {
+    out("OK %x\n", (unsigned)sceSystemServiceGetAppIdOfRunningBigApp());
+}
+
+static void cmd_kill(void) {
+    int app = sceSystemServiceGetAppIdOfRunningBigApp(), err;
+    if (app <= 0) { out("ERR no running title (%x)\n", (unsigned)app); return; }
+    err = sceSystemServiceKillApp(app, -1, 0, 0);
+    if (err) out("ERR kill %x\n", (unsigned)err);
+    else out("OK killed %x\n", (unsigned)app);
+}
+
+/* Stops the running title (if any) and starts <title_id>. */
+static void cmd_launch(const char *title_id) {
+    app_launch_ctx_t ctx;
+    char *argv[1] = {NULL};
+    int app, err;
+    memset(&ctx, 0, sizeof(ctx));
+    if (g_user_service != 0) { out("ERR user service %x\n", (unsigned)g_user_service); return; }
+    if ((err = sceUserServiceGetForegroundUser(&ctx.user_id)) != 0) { out("ERR foreground user %x\n", (unsigned)err); return; }
+    app = sceSystemServiceGetAppIdOfRunningBigApp();
+    if (app > 0) {
+        if ((err = sceSystemServiceKillApp(app, -1, 0, 0)) != 0) { out("ERR kill %x\n", (unsigned)err); return; }
+        sleep(2);
+    }
+    err = sceSystemServiceLaunchApp(title_id, argv, &ctx);
+    if (err < 0) out("ERR launch %x\n", (unsigned)err);
+    else out("OK launched %s (%x)\n", title_id, (unsigned)err);
+}
+
 /* ------------------------------------------------------------ main */
 
 static void cmd_help(void) {
@@ -1035,6 +1090,9 @@ static int handle(int fd, char *line) {
     else if (!strcmp(cmd, "bp") && argc >= 3)
         cmd_bp(pid, parse_hex(argv[2]), argc >= 4 ? parse_num(argv[3]) : 30000, argc >= 5 ? (size_t)parse_num(argv[4]) : 0x100);
     else if (!strcmp(cmd, "notify")) cmd_notify(rest ? rest : "");
+    else if (!strcmp(cmd, "app")) cmd_app();
+    else if (!strcmp(cmd, "kill")) cmd_kill();
+    else if (!strcmp(cmd, "launch") && argc >= 2) cmd_launch(argv[1]);
     else if (!strcmp(cmd, "scan") && argc >= 4) cmd_scan(pid, strtof(argv[2], NULL), strtof(argv[3], NULL));
     else if (!strcmp(cmd, "vscan") && argc >= 4)
         cmd_vscan(pid, strtof(argv[2], NULL), strtof(argv[3], NULL), argc >= 5 && atoi(argv[4]));
@@ -1096,6 +1154,8 @@ int main(void) {
     mkdir("/data/nextgenm", 0777);
     plog("ngm-probe 2 start, pid %d", (int)getpid());
     if (pthread_mutex_init(&g_lock, NULL) != 0) { plog("mutex init failed"); return 1; }
+    g_user_service = sceUserServiceInitialize(NULL);
+    plog("sceUserServiceInitialize: %x", (unsigned)g_user_service);
     g_chunk = malloc(CHUNK);
     if (!g_chunk) return 1;
     srv = socket(AF_INET, SOCK_STREAM, 0);

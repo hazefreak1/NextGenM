@@ -16,7 +16,12 @@ Alle wichtigen Änderungen an NextGenM. Format nach [Keep a Changelog](https://k
 - **CI**: PS5-Payloads werden mit dem ps5-payload-sdk gebaut.
 - **`ngm-probe` 2**: kann jetzt auch in den Spielspeicher schreiben (`write`, `writebin`), Speicherrechte ändern (`protect`), Funktionen im Spiel aufrufen (`call`, bis zu 12 Ganzzahl- und 8 Float-Argumente, Zeitlimit 10 s), Systemaufrufe im Spielprozess ausführen (`syscall`) und dort Speicher anlegen (`alloc`). Neu sind außerdem: Symbole auflösen (`dlsym`), Byte-Muster mit Platzhaltern suchen (`find`), Threads und Register anzeigen (`threads`, `regs`), Bildschirm-Meldungen (`notify`) und `help`. `tools/ngm_probe.py` hat dafür `upload` und `help` bekommen.
 
+- `ngm-probe`: neue Befehle `app`, `kill` und `launch <TITLE_ID>` (Titel beenden/starten über `sceSystemService*`, wie im websrv-Payload).
+- **`tools/ngm_watch.py`**: Wächter, der GTA VI nach einem Absturz automatisch neu startet (Log: `~/nextgenm-logs/watch.log`).
+- **CI** baut zusätzlich das fremde Automatisierungs-Werkzeug [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (GPL-3.0, unverändert, fester Commit) als Artefakt `ps5-devloop`: virtueller DualSense und Screenshots für automatisiertes Testen.
+
 ### Geändert
+- CI: Die Microsoft-Paketquelle des Runners wird vor `apt-get update` entfernt (sie antwortete zeitweise mit 403 und brach den Build ab).
 - `ngm-probe`: neuer Befehl `bp` (Haltepunkt). Er wartet, bis das Spiel eine Code-Adresse ausführt, und meldet dann Register, Aufrufkette und Stack dieses Threads. Danach stellt er den Code wieder her und lässt das Spiel weiterlaufen. Treffen mehrere Threads gleichzeitig auf den Haltepunkt, werden die Nachzügler zurückgesetzt und ihre Signale abgefangen. (Beim ersten Versuch ohne diesen Schutz ist das Spiel beim 5. Treffer beendet worden; die genaue Ursache ist nicht bewiesen.)
 - `ngm-probe` bedient jede Verbindung in einem eigenen Thread mit Sende-Zeitlimit und ignoriert SIGPIPE. Eine abgebrochene oder hängende Verbindung blockiert den Payload nicht mehr.
 - PS5-Build mit `-std=gnu99` und `-DNGM_PS5=1`; libm kommt aus der SDK-libc, eine SDK-Header-Warnung ist abgeschaltet.
