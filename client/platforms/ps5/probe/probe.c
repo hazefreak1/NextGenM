@@ -1059,6 +1059,36 @@ static void cmd_pwatch(pid_t pid, uint64_t addr, uint64_t timeout_ms, uint64_t l
         if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) == SIGSTOP) break;
         sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, (WSTOPSIG(st) == SIGSEGV || WSTOPSIG(st) == SIGBUS) ? 0 : WSTOPSIG(st));
     }
+    /* A thread that faulted may have been parked by the game's exception
+     * handling instead of stopping for us: look for the fault address on the
+     * stacks (signal frame) and print the code addresses around it. */
+    if (hits == 0) {
+        static lwpid_t tids[2048];
+        static uint64_t stk[0x2000];
+        int nt = get_threads(pid, tids, 2048), k, found = 0;
+        for (k = 0; k < nt && found < 4; k++) {
+            struct reg r;
+            struct ptrace_lwpinfo li;
+            int j;
+            if (sys_ptrace(PT_GETREGS, tids[k], (caddr_t)&r, 0) != 0) continue;
+            if (proc_read(pid, (uint64_t)r.r_rsp, stk, sizeof(stk)) != 0) continue;
+            for (j = 0; j < 0x2000; j++) {
+                if (stk[j] >= addr - 0x80 && stk[j] < addr + len + 0x80) {
+                    int q;
+                    memset(&li, 0, sizeof(li));
+                    sys_ptrace(PT_LWPINFO, tids[k], (caddr_t)&li, sizeof(li));
+                    out("parked tid %d name %s rip %llx rsp %llx: value %llx at rsp+%x\n", (int)tids[k], li.pl_tdname,
+                        (unsigned long long)r.r_rip, (unsigned long long)r.r_rsp, (unsigned long long)stk[j], j * 8);
+                    for (q = j - 48; q < j + 48; q++)
+                        if (q >= 0 && q < 0x2000 && stk[q] >= 0x400000 && stk[q] < 0x936C000)
+                            out("  code at rsp+%x: %llx\n", q * 8, (unsigned long long)stk[q]);
+                    found++;
+                    break;
+                }
+            }
+        }
+        out("parked-search threads %d found %d\n", nt, found);
+    }
     kernel_mprotect(pid, (intptr_t)page, 0x4000, prot);
     {
         uint64_t d0 = ms_now();
