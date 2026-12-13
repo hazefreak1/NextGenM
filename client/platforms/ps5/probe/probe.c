@@ -1071,13 +1071,7 @@ static void cmd_pwatch(pid_t pid, uint64_t addr, uint64_t timeout_ms, uint64_t l
             struct ptrace_lwpinfo li;
             int j;
             if (sys_ptrace(PT_GETREGS, tids[k], (caddr_t)&r, 0) != 0) continue;
-            if (((uint64_t)r.r_rip >= 0x400000 && (uint64_t)r.r_rip < 0x936C000) ||
-                ((uint64_t)r.r_rdi & ~(uint64_t)0x3FFF) == page || ((uint64_t)r.r_rsi & ~(uint64_t)0x3FFF) == page ||
-                ((uint64_t)r.r_rax & ~(uint64_t)0x3FFF) == page || ((uint64_t)r.r_rcx & ~(uint64_t)0x3FFF) == page ||
-                ((uint64_t)r.r_rdx & ~(uint64_t)0x3FFF) == page || ((uint64_t)r.r_r8 & ~(uint64_t)0x3FFF) == page ||
-                ((uint64_t)r.r_r9 & ~(uint64_t)0x3FFF) == page || ((uint64_t)r.r_rbx & ~(uint64_t)0x3FFF) == page ||
-                ((uint64_t)r.r_r12 & ~(uint64_t)0x3FFF) == page || ((uint64_t)r.r_r13 & ~(uint64_t)0x3FFF) == page ||
-                ((uint64_t)r.r_r14 & ~(uint64_t)0x3FFF) == page || ((uint64_t)r.r_r15 & ~(uint64_t)0x3FFF) == page)
+            if (1)
                 out("thread %d rip %llx rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx rsp %llx "
                     "r8 %llx r9 %llx r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx\n", (int)tids[k],
                     (unsigned long long)r.r_rip, (unsigned long long)r.r_rax, (unsigned long long)r.r_rbx,
