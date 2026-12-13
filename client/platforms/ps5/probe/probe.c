@@ -967,15 +967,20 @@ static void cmd_bp(pid_t pid, uint64_t addr, uint64_t timeout_ms, size_t stack_b
  * stopped process. Returns the number of threads changed, -1 on no threads. */
 static int set_watch_all(pid_t pid, uint64_t addr, uint64_t dr7) {
     static lwpid_t tids[2048];
-    int nt = get_threads(pid, tids, 2048), k, ok = 0;
+    int nt = get_threads(pid, tids, 2048), k, ok = 0, r;
     for (k = 0; k < nt; k++) {
         struct dbreg d;
-        if (sys_ptrace(PT_GETDBREGS, tids[k], (caddr_t)&d, 0) != 0) continue;
+        memset(&d, 0, sizeof(d));
+        r = sys_ptrace(PT_GETDBREGS, tids[k], (caddr_t)&d, 0);
+        if (r != 0 && dr7) { out("info getdbregs tid %d ret %d errno %d\n", (int)tids[k], r, errno); if (k > 2) break; }
         d.dr[0] = dr7 ? addr : 0;
         d.dr[6] = 0;
         d.dr[7] = (d.dr[7] & ~(uint64_t)0xF0003) | dr7;
-        if (sys_ptrace(PT_SETDBREGS, tids[k], (caddr_t)&d, 0) == 0) ok++;
+        r = sys_ptrace(PT_SETDBREGS, tids[k], (caddr_t)&d, 0);
+        if (r == 0) ok++;
+        else if (dr7 && k < 3) out("info setdbregs tid %d ret %d errno %d\n", (int)tids[k], r, errno);
     }
+    if (dr7) out("info threads %d set %d\n", nt, ok);
     return nt < 0 ? -1 : ok;
 }
 
