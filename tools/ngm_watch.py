@@ -88,7 +88,7 @@ def main(argv):
             log(f"launch: {answer}")
             last_pid = None
             if once:
-                return 2 if answer.startswith("OK") else 1
+                return 2 if str(answer).startswith("OK") else 1
             time.sleep(grace)
             continue
         time.sleep(every)
