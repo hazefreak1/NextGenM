@@ -1,19 +1,18 @@
-/* PS5 implementation of ngm_game_api – THE PART THAT STILL NEEDS GAME RESEARCH.
+/* PS5 implementation of ngm_game_api for GTA VI.
  *
- * Everything here depends on the exact GTA VI build running on the console:
- * function addresses, structure layouts and how to create a character. None of
- * that is public, so every function below is a clearly marked stub. They are
- * safe: they never touch game memory, so the payload can already be loaded
- * and tested for networking (see autoconnect in main.c).
+ * Everything here depends on the exact GTA VI build running on the console
+ * (gta6_offsets.h); an unknown build is detected and left alone. Remote
+ * players are created and moved in the game (gta6_ped.c): this WRITES into
+ * the game process (a hook, a call mailbox and ped positions).
  *
  * To finish the port, for ONE game build (set NGM_PS5_GAME_VERSION):
  *   1. get_local_state  – DONE for 01.002.001 (position from a static global,
  *                         velocity/heading derived). TODO: read the entity directly.
- *   2. remote_spawn     – create a ped with a default model at the given
- *                         position, disable its AI, keep a handle per id.
- *   3. remote_update    – move/rotate that ped (interpolate between updates
- *                         using state->vel; the network sends ~20 Hz).
- *   4. remote_despawn   – delete the ped.
+ *   2. remote_spawn     – DONE: Jason ped via the game's creation queue
+ *                         (gta6_ped.c); it keeps the positions we write.
+ *   3. remote_update    – DONE: position + heading every update. TODO:
+ *                         interpolation, walk animation.
+ *   4. remote_despawn   – parks the ped below the map (no delete function yet).
  *   5. hooks            – add an "Online Modus" item to the main menu, draw
  *                         ngm_menu_view, forward buttons, open the system
  *                         keyboard for the server address.
@@ -21,6 +20,7 @@
  * (main.c) must only queue work; see the TODO in ps5_game_poll. */
 #include "game_ps5.h"
 #include "gta6_offsets.h"
+#include "gta6_ped.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -143,25 +143,85 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
     return 1;
 }
 
+/* ------------------------------------------------------------ remote players
+ * Every remote player is a Jason ped created through the game's creation
+ * queue (gta6_ped.c). The game leaves its position alone, so only the server
+ * moves it. Peds cannot be deleted yet: a despawned ped is parked far below
+ * the map and reused for the next player. */
+
+#define MAX_PEDS 32
+
+typedef struct remote_ped {
+    uint64_t ped;   /* address in the game, 0 = slot unused */
+    uint16_t id;    /* remote player id */
+    int active;     /* 0 = parked, free for reuse */
+} remote_ped;
+
+static remote_ped g_peds[MAX_PEDS];
+static int g_peds_pid = -1;
+static const float PARK_POS[3] = {0.0f, 0.0f, -300.0f};
+
+static void peds_check_process(void) {
+    if (g_peds_pid != g_game.pid) { /* game restarted: old addresses are gone */
+        memset(g_peds, 0, sizeof(g_peds));
+        g_peds_pid = g_game.pid;
+    }
+}
+
+static remote_ped *ped_of(uint16_t id) {
+    int i;
+    for (i = 0; i < MAX_PEDS; i++)
+        if (g_peds[i].ped && g_peds[i].active && g_peds[i].id == id) return &g_peds[i];
+    return NULL;
+}
+
 static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t platform, const ngm_player_state *s) {
+    int i, free_slot = -1;
     (void)user;
-    (void)s;
-    /* TODO(game): create a ped for this player (on the game thread). */
-    printf("[NextGenM] spawn #%u %s (%s) – Spiel-Hook fehlt noch\n", id, name, ngm_platform_name(platform));
-    return 0; /* report success so the core does not retry every tick */
+    if (!g_game.off) return -1;
+    peds_check_process();
+    if (ped_of(id)) return 0;
+    for (i = 0; i < MAX_PEDS; i++) { /* a parked ped first, then an empty slot */
+        if (g_peds[i].ped && !g_peds[i].active) {
+            g_peds[i].active = 1;
+            g_peds[i].id = id;
+            gta6_ped_place(g_game.pid, g_peds[i].ped, s->pos, s->heading);
+            printf("[NextGenM] #%u %s (%s): geparkte Figur wiederverwendet\n", id, name, ngm_platform_name(platform));
+            return 0;
+        }
+        if (!g_peds[i].ped && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) return -1;
+    g_peds[free_slot].ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
+    if (!g_peds[free_slot].ped) {
+        printf("[NextGenM] #%u %s: Figur nicht erzeugt: %s\n", id, name, gta6_ped_error());
+        return -1; /* the core tries again on the next update */
+    }
+    g_peds[free_slot].id = id;
+    g_peds[free_slot].active = 1;
+    printf("[NextGenM] #%u %s (%s): Figur 0x%llx\n", id, name, ngm_platform_name(platform),
+           (unsigned long long)g_peds[free_slot].ped);
+    return 0;
 }
 
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
+    remote_ped *r;
     (void)user;
-    (void)id;
-    (void)s;
-    /* TODO(game): move the ped. */
+    if (!g_game.off) return;
+    peds_check_process();
+    r = ped_of(id);
+    if (r) gta6_ped_place(g_game.pid, r->ped, s->pos, s->heading);
 }
 
 static void ps5_remote_despawn(void *user, uint16_t id) {
+    remote_ped *r;
     (void)user;
+    peds_check_process();
+    r = ped_of(id);
     printf("[NextGenM] despawn #%u\n", id);
-    /* TODO(game): delete the ped. */
+    if (!r) return;
+    gta6_ped_place(g_game.pid, r->ped, PARK_POS, 0);
+    r->active = 0;
 }
 
 static void ps5_notify(void *user, const char *msg) {

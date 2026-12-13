@@ -19,12 +19,12 @@ endif
 
 ELF := nextgenm.elf
 CORE := ../../core
-SRCS := main.c game_ps5.c \
+SRCS := main.c game_ps5.c gta6_ped.c \
         $(CORE)/src/ngm_protocol.c $(CORE)/src/ngm_net.c $(CORE)/src/ngm_client.c \
         $(CORE)/src/ngm_serverlist.c $(CORE)/src/ngm_menu.c
 
 CFLAGS := -std=gnu99 -O2 -Wall -Wno-unreachable-code-generic-assoc -I$(CORE)/include -D_DEFAULT_SOURCE -DNGM_PS5=1
-LDLIBS :=
+LDLIBS := -lm
 
 all: $(ELF)
 
