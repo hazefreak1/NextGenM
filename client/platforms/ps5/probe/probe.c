@@ -28,6 +28,10 @@
  *   alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> "OK addr"
  *   bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,
  *                              backtrace and stack bytes of that thread, then continue
+ *   pwatch <pid> <addr> [ms] [len] [hits]  data watchpoint by page protection: the
+ *                              16 KiB page of addr is made read-only; every write
+ *                              to [addr, addr+len) is reported with code address,
+ *                              registers and backtrace (default len 16, 3000 ms, 16 hits)
  *   notify <text>              on-screen notification
  *   app                        app id of the running title (0 or negative: none)
  *   kill                       close the running title
@@ -96,6 +100,8 @@
     " alloc <pid> <size> [prot]  mmap anonymous memory inside the process -> \"OK addr\"\n" \
     " bp <pid> <addr> [ms] [stack]  wait (default 30 s) until code at addr runs once: registers,\n" \
     "                              backtrace and stack bytes of that thread, then continue\n" \
+    " pwatch <pid> <addr> [ms] [len] [hits]  data watchpoint (page protection): code\n" \
+    "                            addresses writing [addr, addr+len)\n" \
     " notify <text>              on-screen notification\n" \
     " app                        app id of the running title (0 or negative: none)\n" \
     " kill                       close the running title\n" \
@@ -952,6 +958,120 @@ static void cmd_bp(pid_t pid, uint64_t addr, uint64_t timeout_ms, size_t stack_b
     else out("ERR timeout (no hit)\n");
 }
 
+/* Data watchpoint without debug registers: the page holding addr becomes
+ * read-only. A thread that writes to it stops with SIGSEGV/SIGBUS; if the
+ * fault address lies in [addr, addr+len) the site is reported. The thread then
+ * executes the write with the page writable (single step), the page is
+ * protected again and the game goes on. */
+static void cmd_pwatch(pid_t pid, uint64_t addr, uint64_t timeout_ms, uint64_t len, int maxhits) {
+    static uint64_t seen[64];
+    uint64_t page = addr & ~(uint64_t)0x3FFF, t0;
+    int prot = 3, st, nseen = 0, hits = 0, other = 0, steps = 0;
+    size_t n, i;
+    region *m = get_maps(pid, &n);
+    if (!m) { out("ERR vmmap %d\n", errno); return; }
+    for (i = 0; i < n; i++)
+        if (addr >= m[i].start && addr < m[i].end) prot = m[i].prot;
+    free(m);
+    if (!(prot & 2)) { out("ERR page not writable (prot %d)\n", prot); return; }
+    if (pt_attach(pid) != 0) { out("ERR attach %d\n", errno); return; }
+    if (kernel_mprotect(pid, (intptr_t)page, 0x4000, prot & ~2) != 0) { pt_detach(pid); out("ERR protect\n"); return; }
+    sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0);
+    t0 = ms_now();
+    while (hits < maxhits) {
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w < 0 && errno != EINTR) break;
+        if (w == pid && (WIFEXITED(st) || WIFSIGNALED(st))) { out("ERR process died\n"); return; }
+        if (w == pid && WIFSTOPPED(st)) {
+            int sig = WSTOPSIG(st);
+            struct ptrace_lwpinfo li;
+            if ((sig == SIGSEGV || sig == SIGBUS) && sys_ptrace(PT_LWPINFO, pid, (caddr_t)&li, sizeof(li)) == 0 &&
+                (li.pl_flags & PL_FLAG_SI)) {
+                uint64_t fa = (uint64_t)li.pl_siginfo.si_addr;
+                struct reg r;
+                if (fa >= page && fa < page + 0x4000) {
+                    if (fa >= addr && fa < addr + len && sys_ptrace(PT_GETREGS, li.pl_lwpid, (caddr_t)&r, 0) == 0) {
+                        int k, known = 0;
+                        hits++;
+                        for (k = 0; k < nseen; k++) if (seen[k] == (uint64_t)r.r_rip) known = 1;
+                        if (!known && nseen < 64) {
+                            uint64_t rbp = (uint64_t)r.r_rbp;
+                            seen[nseen++] = (uint64_t)r.r_rip;
+                            out("hit tid %d rip %llx addr %llx\n", (int)li.pl_lwpid, (unsigned long long)r.r_rip,
+                                (unsigned long long)fa);
+                            out("rdi %llx rsi %llx rdx %llx rcx %llx r8 %llx r9 %llx rax %llx rbx %llx\n",
+                                (unsigned long long)r.r_rdi, (unsigned long long)r.r_rsi, (unsigned long long)r.r_rdx,
+                                (unsigned long long)r.r_rcx, (unsigned long long)r.r_r8, (unsigned long long)r.r_r9,
+                                (unsigned long long)r.r_rax, (unsigned long long)r.r_rbx);
+                            out("r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx rsp %llx rbp %llx\n",
+                                (unsigned long long)r.r_r10, (unsigned long long)r.r_r11, (unsigned long long)r.r_r12,
+                                (unsigned long long)r.r_r13, (unsigned long long)r.r_r14, (unsigned long long)r.r_r15,
+                                (unsigned long long)r.r_rsp, (unsigned long long)r.r_rbp);
+                            for (k = 0; k < 12 && rbp; k++) {
+                                uint64_t fr[2];
+                                if (proc_read(pid, rbp, fr, 16) != 0) break;
+                                out("bt %llx\n", (unsigned long long)fr[1]);
+                                if (fr[0] <= rbp) break;
+                                rbp = fr[0];
+                            }
+                        }
+                    } else other++;
+                    /* let this one write go through: unprotect, step the thread, protect again */
+                    kernel_mprotect(pid, (intptr_t)page, 0x4000, prot);
+                    if (sys_ptrace(PT_STEP, li.pl_lwpid, (caddr_t)1, 0) == 0) {
+                        for (;;) {
+                            if (waitpid(pid, &st, 0) != pid) break;
+                            if (!WIFSTOPPED(st)) { out("ERR process died\n"); return; }
+                            if (WSTOPSIG(st) == SIGTRAP) break;
+                            /* another signal while stepping: swallow faults, pass the rest */
+                            sys_ptrace(PT_STEP, li.pl_lwpid, (caddr_t)1,
+                                       (WSTOPSIG(st) == SIGSEGV || WSTOPSIG(st) == SIGBUS || WSTOPSIG(st) == SIGSTOP) ? 0 : WSTOPSIG(st));
+                        }
+                        steps++;
+                    }
+                    kernel_mprotect(pid, (intptr_t)page, 0x4000, prot & ~2);
+                    sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0);
+                    if (ms_now() - t0 > timeout_ms) break;
+                    continue;
+                }
+            }
+            sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, sig == SIGSTOP ? 0 : sig);
+            continue;
+        }
+        if (ms_now() - t0 > timeout_ms) break;
+        usleep(200);
+    }
+    /* stop, restore the page, swallow faults that are still pending */
+    kill(pid, SIGSTOP);
+    for (;;) {
+        if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) == SIGSTOP) break;
+        sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, (WSTOPSIG(st) == SIGSEGV || WSTOPSIG(st) == SIGBUS) ? 0 : WSTOPSIG(st));
+    }
+    kernel_mprotect(pid, (intptr_t)page, 0x4000, prot);
+    {
+        uint64_t d0 = ms_now();
+        if (sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) == 0) {
+            while (ms_now() - d0 < 200) {
+                pid_t w = waitpid(pid, &st, WNOHANG);
+                if (w == pid && WIFSTOPPED(st)) {
+                    int sig = WSTOPSIG(st);
+                    sys_ptrace(PT_CONTINUE, pid, (caddr_t)1,
+                               (sig == SIGSEGV || sig == SIGBUS || sig == SIGTRAP || sig == SIGSTOP) ? 0 : sig);
+                } else if (w == pid) { out("ERR process died\n"); return; }
+                usleep(500);
+            }
+            kill(pid, SIGSTOP);
+            for (;;) {
+                if (waitpid(pid, &st, 0) != pid || !WIFSTOPPED(st) || WSTOPSIG(st) == SIGSTOP) break;
+                sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, WSTOPSIG(st) == SIGTRAP ? 0 : WSTOPSIG(st));
+            }
+        }
+    }
+    pt_detach(pid);
+    out("hits %d sites %d other-writes %d steps %d\n", hits, nseen, other, steps);
+    out("END\n");
+}
+
 typedef struct notify_request {
     char useless[45];
     char message[3075];
@@ -1089,6 +1209,9 @@ static int handle(int fd, char *line) {
         cmd_alloc(pid, (size_t)parse_num(argv[2]), argc >= 4 ? (int)parse_num(argv[3]) : PROT_READ | PROT_WRITE);
     else if (!strcmp(cmd, "bp") && argc >= 3)
         cmd_bp(pid, parse_hex(argv[2]), argc >= 4 ? parse_num(argv[3]) : 30000, argc >= 5 ? (size_t)parse_num(argv[4]) : 0x100);
+    else if (!strcmp(cmd, "pwatch") && argc >= 3)
+        cmd_pwatch(pid, parse_hex(argv[2]), argc >= 4 ? parse_num(argv[3]) : 3000, argc >= 5 ? parse_num(argv[4]) : 16,
+                   argc >= 6 ? (int)parse_num(argv[5]) : 16);
     else if (!strcmp(cmd, "notify")) cmd_notify(rest ? rest : "");
     else if (!strcmp(cmd, "app")) cmd_app();
     else if (!strcmp(cmd, "kill")) cmd_kill();
