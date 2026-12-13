@@ -19,6 +19,7 @@
 #define NGM_SERVERS_FILE NGM_DATA_DIR "/servers.txt"
 #define NGM_AUTOCONNECT_FILE NGM_DATA_DIR "/autoconnect.txt"
 #define NGM_NAME_FILE NGM_DATA_DIR "/name.txt"
+#define NGM_LOG_FILE NGM_DATA_DIR "/client.log" /* readable over FTP; new each start */
 
 
 static uint64_t now_ms(void) {
@@ -44,8 +45,9 @@ int main(void) {
     int hooks;
 
     mkdir(NGM_DATA_DIR, 0755);
+    if (freopen(NGM_LOG_FILE, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0); /* no console log on PS5 */
     if (ngm_net_init() != NGM_OK) {
-        printf("[NextGenM] Netzwerk nicht verfügbar\n");
+        printf("[NextGenM] network not available\n");
         return 1;
     }
 
@@ -53,19 +55,19 @@ int main(void) {
     cfg.platform = NGM_PLATFORM_PS5;
     cfg.game_version = ps5_game_version(); /* 0 if the game is not running yet */
     read_line(NGM_NAME_FILE, cfg.name, sizeof(cfg.name));
-    if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Spieler");
+    if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Player");
 
     ps5_game_api(&api);
     client = ngm_client_create(&cfg, &api);
     menu = client ? ngm_menu_create(client, NGM_SERVERS_FILE) : NULL;
     if (!menu) {
-        printf("[NextGenM] Start fehlgeschlagen\n");
+        printf("[NextGenM] start failed\n");
         return 1;
     }
 
     hooks = ps5_game_install_hooks(menu);
-    printf("[NextGenM] geladen als \"%s\" – Spiel-Hooks: %s\n", cfg.name,
-           hooks == NGM_OK ? "aktiv" : "fehlen noch (nur Netzwerk-Test)");
+    printf("[NextGenM] loaded as \"%s\", game menu hooks: %s\n", cfg.name,
+           hooks == NGM_OK ? "active" : "not yet (autoconnect only)");
 
     read_line(NGM_AUTOCONNECT_FILE, autoconnect, sizeof(autoconnect));
     if (autoconnect[0]) {
@@ -73,7 +75,7 @@ int main(void) {
         uint16_t port;
         if (ngm_parse_address(autoconnect, host, sizeof(host), &port) == NGM_OK &&
             ngm_client_connect(client, host, port, now_ms()) == NGM_OK)
-            printf("[NextGenM] verbinde automatisch mit %s:%u\n", host, (unsigned)port);
+            printf("[NextGenM] autoconnect to %s:%u\n", host, (unsigned)port);
         else
             printf("[NextGenM] autoconnect.txt: %s\n", ngm_client_last_error(client));
     }

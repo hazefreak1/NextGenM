@@ -179,22 +179,22 @@ static int ensure_hook(int pid, const gta6_offsets *o) {
     jmp[0] = 0xE9;
     memcpy(jmp + 1, &rel, 4);
     build_cave(cave, o);
-    if (rd(pid, o->ped.script_site, site, 6) != 0) return set_err("Haken: nicht lesbar"), -1;
+    if (rd(pid, o->ped.script_site, site, 6) != 0) return set_err("hook: site not readable"), -1;
     if (memcmp(site, jmp, 5) == 0) {
         if (rd(pid, o->ped.script_cave, cur, 91) != 0 || memcmp(cur, cave, 91) != 0)
-            return set_err("Haken: fremder Code in der Höhle"), -1;
+            return set_err("hook: foreign code in the cave"), -1;
         hooked_pid = pid;
         return 0;
     }
-    if (memcmp(site, SITE_ORIG, 6) != 0) return set_err("Haken: unerwartete Bytes (anderer Patch?)"), -1;
+    if (memcmp(site, SITE_ORIG, 6) != 0) return set_err("hook: unexpected bytes (another patch?)"), -1;
     if (rd(pid, o->ped.script_cave, cur, 91) != 0 || !all_zero_or(cur, cave, 91) ||
         rd(pid, o->ped.thunk, cur, 55) != 0 || !all_zero_or(cur, THUNK_CODE, 55) ||
         rd(pid, o->ped.adapter, cur, 244) != 0 || !all_zero_or(cur, ADAPTER_CODE, 244))
-        return set_err("Haken: Zielbereich nicht leer"), -1;
+        return set_err("hook: target area not empty"), -1;
     if (wr(pid, o->ped.mailbox, &idle, 4) != 0 || wr_code(pid, o->ped.script_cave, cave, 91) != 0 ||
         wr_code(pid, o->ped.thunk, THUNK_CODE, 55) != 0 || wr_code(pid, o->ped.adapter, ADAPTER_CODE, 244) != 0 ||
         wr_code(pid, o->ped.script_site, jmp, 5) != 0) /* last: only now can the game enter the cave */
-        return set_err("Haken: Schreiben fehlgeschlagen"), -1;
+        return set_err("hook: write failed"), -1;
     hooked_pid = pid;
     return 0;
 }
@@ -210,11 +210,11 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
     uint32_t flag = 0, go = MB_FLAG_SCRIPT;
     if (n * 8 > (int)sizeof(argbuf)) return -1;
     if (rd(pid, mb, &flag, 4) != 0 || (flag != MB_FLAG_IDLE && flag != MB_FLAG_DONE))
-        return set_err("Briefkasten belegt"), -1;
+        return set_err("mailbox busy"), -1;
     memcpy(argbuf, args, 8 * (size_t)n);
     if (wr(pid, mb + MB_ARGS, argbuf, sizeof(argbuf)) != 0 || wr(pid, mb + MB_RET, ret, sizeof(ret)) != 0 ||
         wr(pid, mb + 8, &head, sizeof(head)) != 0 || wr(pid, mb, &go, 4) != 0)
-        return set_err("Briefkasten: Schreiben fehlgeschlagen"), -1;
+        return set_err("mailbox: write failed"), -1;
     t0 = ms_now();
     while (ms_now() - t0 < 3000) {
         if (rd(pid, mb, &flag, 4) != 0) return -1;
@@ -224,9 +224,9 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
     if (flag == MB_FLAG_SCRIPT) { /* never taken: withdraw it */
         uint32_t idle = MB_FLAG_IDLE;
         wr(pid, mb, &idle, 4);
-        return set_err("Spiel hat den Aufruf nicht angenommen (Pause/Menü?)"), -1;
+        return set_err("game did not take the call (paused or in a menu?)"), -1;
     }
-    return set_err("Aufruf im Spiel nicht fertig geworden"), -1;
+    return set_err("call did not finish in the game"), -1;
 }
 
 static int call_fn(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *a, int n, uint64_t *out) {
@@ -273,14 +273,14 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
     int loaded = 0;
     g_err[0] = 0;
     if (ensure_hook(pid, o) != 0) return 0;
-    if (model_lookup(pid, o, model_hash, &model) != 0) return set_err("Modell unbekannt"), 0;
+    if (model_lookup(pid, o, model_hash, &model) != 0) return set_err("unknown model"), 0;
 
     /* 1. request the model and wait until it is loaded */
     memset(&s, 0, sizeof(s));
     s.model = model;
     s.hash = model_hash;
     s.magic = 0x4E505356u;
-    if (wr(pid, scr, &s, sizeof(s)) != 0) return set_err("Anforderung nicht schreibbar"), 0;
+    if (wr(pid, scr, &s, sizeof(s)) != 0) return set_err("request not writable"), 0;
     {
         uint64_t a[8] = {scr, scr + 8, o->ped.stream_ctx, 0, 9, 1, 0, scr + 0x10};
         if (call_fn(pid, o, o->ped.stream_request, a, 8, NULL) != 0) return 0;
@@ -298,7 +298,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
         usleep(30 * 1000);
     }
     if (!loaded) {
-        set_err("Modell nicht geladen");
+        set_err("model not loaded");
         goto release;
     }
     rd(pid, scr + 8, &s.model, 8); /* the id as the streamer encoded it */
@@ -307,7 +307,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
     {
         uint64_t a[2] = {JOB_SIZE, 16};
         if (call_fn(pid, o, o->ped.alloc_fn, a, 2, &block) != 0 || !block) {
-            set_err("Speicher im Spiel nicht bekommen");
+            set_err("no memory in the game");
             goto release;
         }
     }
@@ -340,7 +340,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
     put64(job, JOB_CALLBACKS + 24, o->ped.adapter + AD_DROP);
     put64(job, JOB_CALLBACKS + 0x48, o->ped.adapter + AD_READY);
     if (wr(pid, block, job, sizeof(job)) != 0) {
-        set_err("Auftrag nicht schreibbar");
+        set_err("job not writable");
         goto release;
     }
 
@@ -350,7 +350,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
         if (mb_call(pid, o, o->ped.adapter, a, 3, &out) != 0) goto release;
     }
     if ((uint32_t)out == 0xFFFFFFFFu) {
-        set_err("Warteschlange hat das Modell abgelehnt");
+        set_err("queue refused the model");
     } else {
         t0 = ms_now();
         while (ms_now() - t0 < 10000) {
@@ -359,7 +359,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
             usleep(20 * 1000);
         }
         if (status == 1) rd(pid, block + 8, &ped, 8);
-        else set_err(status ? "Spiel meldet Fehler beim Erzeugen" : "keine Rückmeldung in 10 s");
+        else set_err(status ? "game reported a creation error" : "no answer within 10 s");
     }
     {
         uint64_t a[3] = {BASE, 1, block}; /* drop our reference; the job keeps its own */
@@ -388,20 +388,24 @@ int gta6_ped_place(int pid, uint64_t ped, const float pos[3], float heading) {
 static int g_nat_pid = -1;
 
 /* A handler is genuine if its "argc < 0" error path writes its native id:
- * cmp dword [rdi+0x10],0 ; js cold ; ... cold: mov r64, imm64(id). */
+ * cmp dword [rdi+0x10],0 ; (a move) ; js cold ; ... cold: mov r64, imm64(id). */
 static int native_has_id(int pid, uint64_t h, uint64_t id) {
     uint8_t code[0x60], cold[16];
     int i, k;
     if (rd(pid, h, code, sizeof(code)) != 0) return 0;
     for (i = 0; i + 4 <= (int)sizeof(code); i++) {
         int64_t tgt = 0;
+        int j;
         if (code[i] != 0x83 || code[i + 1] != 0x7F || code[i + 2] != 0x10 || code[i + 3] != 0x00) continue;
-        if (i + 6 <= (int)sizeof(code) && code[i + 4] == 0x78) tgt = (int64_t)h + i + 6 + (int8_t)code[i + 5];
-        else if (i + 10 <= (int)sizeof(code) && code[i + 4] == 0x0F && code[i + 5] == 0x88) {
-            int32_t rel;
-            memcpy(&rel, code + i + 6, 4);
-            tgt = (int64_t)h + i + 10 + rel;
-        } else return 0;
+        for (j = i + 4; j < i + 16 && !tgt; j++) { /* the js may follow a register move */
+            if (j + 2 <= (int)sizeof(code) && code[j] == 0x78) tgt = (int64_t)h + j + 2 + (int8_t)code[j + 1];
+            else if (j + 6 <= (int)sizeof(code) && code[j] == 0x0F && code[j + 1] == 0x88) {
+                int32_t rel;
+                memcpy(&rel, code + j + 2, 4);
+                tgt = (int64_t)h + j + 6 + rel;
+            }
+        }
+        if (!tgt) return 0;
         if (rd(pid, (uint64_t)tgt, cold, sizeof(cold)) != 0) return 0;
         for (k = 0; k + 10 <= (int)sizeof(cold); k++) {
             uint64_t v;
@@ -441,14 +445,14 @@ int gta6_natives_ready(int pid, const gta6_offsets *o) {
     if (ensure_hook(pid, o) != 0) return -1;
     for (i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         if (!native_has_id(pid, want[i].h, want[i].id)) {
-            snprintf(g_err, sizeof(g_err), "Native %s passt nicht zu dieser Spielversion", want[i].name);
+            snprintf(g_err, sizeof(g_err), "native %s does not match this game version", want[i].name);
             return -1;
         }
     }
     if (!calls_at(pid, o->ped.script_site + 0x48, o->nat.ref_of))
-        return set_err("Referenz-Funktion nicht gefunden (PLAYER_PED_ID+0x48)"), -1;
+        return set_err("reference function not found (PLAYER_PED_ID+0x48)"), -1;
     if (!calls_at(pid, o->nat.delete_ped + 0x103, o->nat.delete_entity))
-        return set_err("Lösch-Funktion nicht gefunden (DELETE_PED+0x103)"), -1;
+        return set_err("delete function not found (DELETE_PED+0x103)"), -1;
     g_nat_pid = pid;
     return 0;
 }
@@ -467,7 +471,7 @@ static int native_call(int pid, const gta6_offsets *o, uint64_t h, const void *a
     memcpy(ctx + 0x10, &argc, 4);
     if (wr(pid, mb + MB_NARGS, a, sizeof(a)) != 0 || wr(pid, mb + MB_NRET, r, sizeof(r)) != 0 ||
         wr(pid, mb + MB_NCTX, ctx, sizeof(ctx)) != 0)
-        return set_err("Native: Schreiben fehlgeschlagen"), -1;
+        return set_err("native: write failed"), -1;
     p = mb + MB_NCTX;
     if (call_fn(pid, o, h, &p, 1, NULL) != 0) return -1;
     return ret && retlen ? rd(pid, mb + MB_NRET, ret, retlen) : 0;
@@ -484,7 +488,7 @@ int gta6_ped_ref(int pid, const gta6_offsets *o, uint64_t ped, gta6_ref *out) {
     if (!ped || g_nat_pid != pid) return -1;
     if (wr(pid, dst, zero, 16) != 0 || call_fn(pid, o, o->nat.ref_of, a, 3, NULL) != 0 || rd(pid, dst, out->b, 16) != 0)
         return -1;
-    return memcmp(out->b, zero, 16) ? 0 : (set_err("keine Referenz"), -1);
+    return memcmp(out->b, zero, 16) ? 0 : (set_err("no reference"), -1);
 }
 
 int gta6_ped_read(int pid, uint64_t ped, float pos[3], float *heading) {
@@ -547,14 +551,14 @@ int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
     uint64_t ok = 0;
     if (!ped || g_nat_pid != pid) return -1;
     if (call_fn(pid, o, o->nat.delete_entity, &ped, 1, &ok) != 0) return -1;
-    return (ok & 0xFF) ? 0 : (set_err("Spiel hat das Löschen abgelehnt"), -1);
+    return (ok & 0xFF) ? 0 : (set_err("game refused the delete"), -1);
 }
 
 #else /* desktop builds: nothing to touch */
 
 uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, const float pos[3], float heading) {
     (void)pid; (void)o; (void)model_hash; (void)pos; (void)heading;
-    set_err("nur auf der PS5");
+    set_err("PS5 only");
     return 0;
 }
 
@@ -563,7 +567,7 @@ int gta6_ped_place(int pid, uint64_t ped, const float pos[3], float heading) {
     return -1;
 }
 
-int gta6_natives_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; set_err("nur auf der PS5"); return -1; }
+int gta6_natives_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; set_err("PS5 only"); return -1; }
 int gta6_ped_ref(int pid, const gta6_offsets *o, uint64_t ped, gta6_ref *out) {
     (void)pid; (void)o; (void)ped; (void)out;
     return -1;

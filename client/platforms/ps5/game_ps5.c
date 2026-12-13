@@ -83,7 +83,7 @@ static void find_game(void) {
                     g_game.pid = ki->ki_pid;
                     if (game_read(GTA6_OFFSETS[i].sig_addr, &v, 8) == 0 && v == GTA6_OFFSETS[i].sig_value) {
                         g_game.off = &GTA6_OFFSETS[i];
-                        printf("[NextGenM] GTA VI %s gefunden (PID %d)\n", g_game.off->version, g_game.pid);
+                        printf("[NextGenM] GTA VI %s found (pid %d)\n", g_game.off->version, g_game.pid);
                         free(buf);
                         return;
                     }
