@@ -20,6 +20,7 @@
 #define NGM_AUTOCONNECT_FILE NGM_DATA_DIR "/autoconnect.txt"
 #define NGM_NAME_FILE NGM_DATA_DIR "/name.txt"
 #define NGM_LOG_FILE NGM_DATA_DIR "/client.log" /* readable over FTP; new each start */
+#define NGM_PID_FILE NGM_DATA_DIR "/client.pid" /* lets tools stop this payload */
 
 
 static uint64_t now_ms(void) {
@@ -46,6 +47,13 @@ int main(void) {
 
     mkdir(NGM_DATA_DIR, 0755);
     if (freopen(NGM_LOG_FILE, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0); /* no console log on PS5 */
+    {
+        FILE *f = fopen(NGM_PID_FILE, "w");
+        if (f) {
+            fprintf(f, "%d\n", (int)getpid());
+            fclose(f);
+        }
+    }
     if (ngm_net_init() != NGM_OK) {
         printf("[NextGenM] network not available\n");
         return 1;
