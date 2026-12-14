@@ -80,6 +80,20 @@ static const char PRELUDE[] =
     "  coroutine.yield(tonumber(ms) or 0)\n"
     "end\n"
     "function SetTimeout(ms, fn) CreateThread(function() Wait(ms) fn() end) end\n"
+    "local commands = {}\n"
+    "function RegisterCommand(name, fn)\n"
+    "  assert(type(name) == 'string' and name:match('^[%w_%-]+$'), 'RegisterCommand: invalid command name')\n"
+    "  assert(type(fn) == 'function', 'RegisterCommand: handler must be a function')\n"
+    "  commands[name:lower()] = fn\n"
+    "end\n"
+    "function ExecuteCommand(line) native.execute(tostring(line)) end\n"
+    "function __ngm_command(name, args, raw)\n"
+    "  local fn = commands[name]\n"
+    "  if not fn then return false end\n"
+    "  local ok, err = xpcall(fn, native.traceback, 0, args, raw)\n"
+    "  if not ok then report(\"command '/\" .. name .. \"'\", err) end\n"
+    "  return true\n"
+    "end\n"
     "function GetGameTimer() return now_ms end\n"
     "Citizen = { CreateThread = CreateThread, Wait = Wait, SetTimeout = SetTimeout, Trace = print }\n"
     "function vector3(x, y, z) return { x = x, y = y, z = z } end\n"
@@ -553,7 +567,10 @@ static const luaL_Reg GLOBALS[] = {
     {"LoadResourceFile", n_load_file},
     {NULL, NULL}};
 
+static int n_execute(lua_State *L);
+
 static const luaL_Reg NATIVE[] = {
+    {"execute", n_execute},
     {"trigger_server", n_trigger_server},
     {"trigger_local", n_trigger_local},
     {"traceback", n_traceback},
@@ -710,6 +727,59 @@ int ngm_script_server_event(ngm_script *s, const char *name, const uint8_t *args
     handled = dispatch(s, name, args, len, 1);
     run_local(s);
     return handled;
+}
+
+int ngm_script_command(ngm_script *s, const char *line) {
+    char name[64];
+    const char *p, *raw;
+    size_t n;
+    int i, k;
+    if (!s || !line) return 0;
+    while (*line == ' ' || *line == '/') line++;
+    raw = line;
+    for (n = 0; line[n] && line[n] != ' ' && n + 1 < sizeof(name); n++) name[n] = (char)((line[n] >= 'A' && line[n] <= 'Z') ? line[n] + 32 : line[n]);
+    name[n] = 0;
+    if (!n) return 0;
+    for (i = 0; i < s->n; i++) {
+        lua_State *L = s->res[i].L;
+        int handled = 0;
+        lua_settop(L, 0);
+        if (lua_getglobal(L, "__ngm_command") != LUA_TFUNCTION) { lua_settop(L, 0); continue; }
+        lua_pushstring(L, name);
+        lua_newtable(L); /* args: the words after the name */
+        for (p = line + n, k = 1; *p;) {
+            const char *start;
+            while (*p == ' ') p++;
+            if (!*p) break;
+            start = p;
+            while (*p && *p != ' ') p++;
+            lua_pushlstring(L, start, (size_t)(p - start));
+            lua_rawseti(L, -2, k++);
+        }
+        lua_pushstring(L, raw);
+        if (pcall_guarded(s, L, 3, 1, name) == 0) {
+            handled = lua_toboolean(L, -1);
+            lua_pop(L, 1);
+        }
+        if (handled) {
+            run_local(s);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ExecuteCommand(line): a client script's command, else the server's. */
+static int n_execute(lua_State *L) {
+    ngm_script *s = state_of(L)->host;
+    const char *line = luaL_checkstring(L, 1);
+    char text[NGM_MAX_STR + 1];
+    while (*line == ' ' || *line == '/') line++;
+    if (!*line) return 0;
+    if (ngm_script_command(s, line) == 1) return 0;
+    snprintf(text, sizeof(text), "/%s", line);
+    if (s->env.send_chat) s->env.send_chat(s->env.user, text);
+    return 0;
 }
 
 void ngm_script_tick(ngm_script *s, uint64_t now_ms) {

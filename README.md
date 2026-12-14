@@ -30,6 +30,8 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | Server: **Lua resources** like FiveM (fxmanifest, events, commands, threads, convars, files) | ✅ done, tested ([docs/SCRIPTING.md](docs/SCRIPTING.md)) |
 | **Downloads** of resource files: SHA-256 checked, cached, speed limit, works with packet loss | ✅ done, tested (20 % loss in CI) |
 | **Client scripts** (Lua 5.4, sandboxed) run on every client, use downloaded files (`LoadResourceFile`) | ✅ done, tested (desktop + CI), built into the PS5 payload |
+| **Admins, bans, whitelist**: `/login`, `kick`/`ban`/`unban`/`bans`/`whitelist` in chat and console, kept on disk | ✅ done, tested (CI) |
+| Scripting: `exports`, KVP store, hot reload, client commands, `BanPlayer`, `ExecuteCommand` | ✅ done, tested |
 | Install on Ubuntu (systemd) – one script per server kind, Docker | ✅ |
 | Client core (C): connect, player sync, server list with logo, Online Mode menu logic (with chat), movement logic, downloads | ✅ done, tested |
 | Desktop simulator (test client without the game) | ✅ |
@@ -73,6 +75,8 @@ curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/instal
 The scripts install `ngm-server` to `/opt/nextgenm`, create `/etc/nextgenm/server.toml`, set up the systemd service `nextgenm` and open UDP port **27450** in `ufw` (if active). The modded one puts the resources into `/var/lib/nextgenm/resources`. Running the other script later switches the server over (the config is kept). Without a release they build from source.
 
 Name, description and logo: `name`, `description` and `logo = "logo.png"` (a PNG or JPEG next to the config, at most 256 KiB) in `server.toml`.
+
+Admins: `admins = ["name:You"]` or `admin_password` (then `/login <password>` in the chat); bans and the whitelist: see [docs/SCRIPTING.md](docs/SCRIPTING.md#admins-bans-whitelist).
 
 ```sh
 sudo nano /etc/nextgenm/server.toml     # name, description, max players ...

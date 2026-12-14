@@ -4,6 +4,7 @@
 //! packets to send. The UDP loop in `lib.rs` only moves bytes, so all rules
 //! here are unit-testable.
 
+use crate::admin::{self, Ban, BanList, Whitelist};
 use crate::config::{Config, ServerMode};
 use crate::script::{Action, PlayerView, ScriptHost, World};
 use ngm_protocol::reliable::{ReliableIn, ReliableOut};
@@ -56,6 +57,9 @@ pub struct Player {
     fetch_queue: VecDeque<(u32, u32)>,
     chat_times: VecDeque<Instant>,
     overflow: bool,
+    /// Admin: by identifier in the config, `/login` or the console.
+    pub admin: bool,
+    login_fails: u32,
 }
 
 impl std::fmt::Debug for Player {
@@ -109,6 +113,13 @@ pub struct Lobby {
     departed: Vec<(u16, PlayerView)>,
     /// Players with new reliable messages to send.
     dirty: HashSet<SocketAddr>,
+    bans: BanList,
+    whitelist: Whitelist,
+    whitelist_on: bool,
+    admin_ids: Vec<String>,
+    /// ExecuteCommand nesting (a command that runs itself stops here).
+    command_depth: u32,
+    last_reload_check: Instant,
 }
 
 impl Lobby {
@@ -150,6 +161,7 @@ impl Lobby {
                 cfg.path(&cfg.resources_dir),
                 &cfg.resources,
                 cfg.convar_strings(),
+                cfg.data_path("."),
             )),
             ServerMode::Standard => {
                 if !cfg.resources.is_empty() {
@@ -160,6 +172,7 @@ impl Lobby {
                 None
             }
         };
+        let cfg_copy = cfg.clone();
         let mut l = Lobby {
             platform_mask: cfg.platform_mask(),
             cfg,
@@ -177,6 +190,16 @@ impl Lobby {
             events: VecDeque::new(),
             departed: vec![],
             dirty: HashSet::new(),
+            bans: BanList::load(cfg_data(&cfg_copy, "bans.json")),
+            whitelist: Whitelist::load(cfg_data(&cfg_copy, "whitelist.json")),
+            whitelist_on: cfg_copy.whitelist,
+            admin_ids: cfg_copy
+                .admins
+                .iter()
+                .filter_map(|a| admin::normalize(a))
+                .collect(),
+            command_depth: 0,
+            last_reload_check: now,
         };
         l.rebuild_files();
         l
@@ -403,6 +426,20 @@ impl Lobby {
             self.remove(addr, LeaveReason::Timeout, &mut out);
         }
 
+        if self.cfg.hot_reload
+            && now.saturating_duration_since(self.last_reload_check) >= Duration::from_secs(1)
+        {
+            self.last_reload_check = now;
+            let changed = self
+                .scripts
+                .as_mut()
+                .map(|s| s.reload_changed())
+                .unwrap_or_default();
+            if !changed.is_empty() {
+                self.rebuild_files();
+                self.send_manifest_to_all();
+            }
+        }
         if self.scripts.is_some() {
             let world = self.world();
             let scripts = self.scripts.as_mut().unwrap();
@@ -464,7 +501,9 @@ impl Lobby {
         let rest = rest.trim();
         let reply = match cmd.to_ascii_lowercase().as_str() {
             "" => String::new(),
-            "help" => "Commands: players, say <text>, kick <id> [reason], resources, \
+            "help" => "Commands: players, say <text>, kick <id> [reason], \
+                       ban <id|ip:…|name:…> [30m|2h|7d|perm] [reason], unban <identifier|#n>, bans, \
+                       whitelist on|off|add|remove|list, admin <id>, resources, \
                        start|stop|restart <resource>, and every command a resource registered"
                 .into(),
             "players" | "status" => {
@@ -484,15 +523,9 @@ impl Lobby {
                 self.chat_to(-1, 0, "Server", &text);
                 format!("[Server] {text}")
             }
-            "kick" => {
-                let (id, reason) = rest.split_once(' ').unwrap_or((rest, "Kicked by an admin"));
-                match id.parse::<u16>().ok().and_then(|id| self.addr_of(id)) {
-                    Some(addr) => {
-                        self.kick(addr, reason.trim(), &mut out);
-                        format!("kicked #{id}")
-                    }
-                    None => format!("no player #{id}"),
-                }
+            c @ ("kick" | "ban" | "unban" | "bans" | "whitelist" | "admin") => {
+                let a: Vec<&str> = rest.split_whitespace().collect();
+                self.admin_command("console", c, &a, now, &mut out)
             }
             "resources" => match &self.scripts {
                 Some(s) => format!("running: {}", s.resource_names().join(", ")),
@@ -523,7 +556,7 @@ impl Lobby {
                 let found = match self.scripts.as_mut() {
                     Some(s) => {
                         s.set_world(world);
-                        s.command(other, 0, &args, line)
+                        s.command(other, 0, &args, line, true)
                     }
                     None => false,
                 };
@@ -621,6 +654,32 @@ impl Lobby {
             ));
             return;
         }
+        let ids = admin::identifiers(from.ip(), name.trim());
+        if let Some(b) = self.bans.find(&ids, admin::unix_now()) {
+            let msg = format!(
+                "You are banned {}: {}",
+                b.remaining(admin::unix_now()),
+                b.reason
+            );
+            tracing::info!(%from, name = %name.trim(), "banned player refused");
+            out.push((
+                from,
+                reject(nonce, RejectReason::Banned, truncate_utf8(&msg, 255)),
+            ));
+            return;
+        }
+        let is_admin = ids.iter().any(|i| self.admin_ids.contains(i));
+        if self.whitelist_on && !is_admin && !self.whitelist.allows(&ids) {
+            out.push((
+                from,
+                reject(
+                    nonce,
+                    RejectReason::NotWhitelisted,
+                    "This server is whitelisted – ask an admin to add you",
+                ),
+            ));
+            return;
+        }
         // Same machine and player from a new port: the client was restarted
         // (e.g. a replaced console payload). Drop the old session now instead
         // of letting it linger as a ghost until it times out.
@@ -669,6 +728,8 @@ impl Lobby {
             fetch_queue: VecDeque::new(),
             chat_times: VecDeque::new(),
             overflow: false,
+            admin: is_admin,
+            login_fails: 0,
         };
         tracing::info!(id, name = %player.name, %platform, %from, "player joined");
         out.push((from, self.welcome(&player)));
@@ -910,11 +971,34 @@ impl Lobby {
             let mut parts = cmdline.split_whitespace();
             let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
             let args: Vec<String> = parts.map(String::from).collect();
+            if cmd == "login" {
+                self.login(from, args.first().map(String::as_str).unwrap_or(""));
+                return;
+            }
+            if BUILTIN_ADMIN.contains(&cmd.as_str()) {
+                let is_admin = self.players.get(&from).is_some_and(|p| p.admin);
+                let reply = if is_admin {
+                    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+                    self.admin_command(name, &cmd, &a, now, out)
+                } else {
+                    format!("/{cmd} is only for admins")
+                };
+                if self.players.contains_key(&from) && !reply.is_empty() {
+                    self.send_rel(
+                        from,
+                        Message::Notice {
+                            text: truncate_utf8(&reply, 255).to_string(),
+                        },
+                    );
+                }
+                return;
+            }
             let world = self.world();
+            let is_admin = self.players.get(&from).is_some_and(|p| p.admin);
             let found = match self.scripts.as_mut() {
                 Some(s) if !cmd.is_empty() => {
                     s.set_world(world);
-                    s.command(&cmd, id, &args, cmdline)
+                    s.command(&cmd, id, &args, cmdline, is_admin)
                 }
                 _ => false,
             };
@@ -940,6 +1024,220 @@ impl Lobby {
         if !cancelled {
             tracing::info!(target: "chat", "{name}: {text}");
             self.chat_to(-1, id, name, text);
+        }
+    }
+
+    fn login(&mut self, from: SocketAddr, password: &str) {
+        let configured = !self.cfg.admin_password.is_empty();
+        let Some(p) = self.players.get_mut(&from) else {
+            return;
+        };
+        let text = if p.admin {
+            "You are an admin already".to_string()
+        } else if !configured {
+            "/login is off on this server".to_string()
+        } else if p.login_fails >= 5 {
+            "Too many wrong passwords".to_string()
+        } else if constant_time_eq(password.as_bytes(), self.cfg.admin_password.as_bytes()) {
+            p.admin = true;
+            tracing::info!(id = p.id, name = %p.name, "player logged in as admin");
+            "You are an admin now".to_string()
+        } else {
+            p.login_fails += 1;
+            tracing::warn!(id = p.id, name = %p.name, "wrong admin password");
+            "Wrong password".to_string()
+        };
+        self.send_rel(from, Message::Notice { text });
+    }
+
+    /// Admin commands from the chat (of an admin) or the console. Returns the reply.
+    fn admin_command(
+        &mut self,
+        by: &str,
+        cmd: &str,
+        args: &[&str],
+        _now: Instant,
+        out: &mut Outgoing,
+    ) -> String {
+        let now = admin::unix_now();
+        let player = |l: &Lobby, s: &str| {
+            s.trim_start_matches('#')
+                .parse::<u16>()
+                .ok()
+                .and_then(|id| l.addr_of(id))
+        };
+        match cmd {
+            "kick" => {
+                let Some(&target) = args.first() else {
+                    return "Usage: kick <id> [reason]".into();
+                };
+                let reason = if args.len() > 1 {
+                    args[1..].join(" ")
+                } else {
+                    "Kicked by an admin".into()
+                };
+                match player(self, target) {
+                    Some(addr) => {
+                        let name = self.players[&addr].name.clone();
+                        tracing::info!(by, %name, %reason, "kick");
+                        self.kick(addr, &reason, out);
+                        format!("Kicked {name}")
+                    }
+                    None => format!("No player {target}"),
+                }
+            }
+            "ban" => {
+                let Some(&target) = args.first() else {
+                    return "Usage: ban <id|ip:…|name:…> [30m|2h|7d|perm] [reason]".into();
+                };
+                let (secs, rest) = match args.get(1).and_then(|d| admin::parse_duration(d)) {
+                    Some(s) => (s, &args[2.min(args.len())..]),
+                    None => (0, &args[1.min(args.len())..]),
+                };
+                let reason = if rest.is_empty() {
+                    "Banned by an admin".to_string()
+                } else {
+                    rest.join(" ")
+                };
+                let (ids, name, addr) = match player(self, target) {
+                    Some(addr) => {
+                        let p = &self.players[&addr];
+                        (
+                            admin::identifiers(addr.ip(), &p.name),
+                            p.name.clone(),
+                            Some(addr),
+                        )
+                    }
+                    None => match admin::normalize(target) {
+                        // exactly this identifier; the list shows the player's name if online
+                        Some(id) => match self
+                            .players
+                            .values()
+                            .find(|p| admin::identifiers(p.addr.ip(), &p.name).contains(&id))
+                        {
+                            Some(p) => (vec![id], p.name.clone(), None),
+                            None => (vec![id.clone()], id, None),
+                        },
+                        None => return format!("No player {target} (or use ip:… / name:…)"),
+                    },
+                };
+                let ban = Ban {
+                    identifiers: ids,
+                    name: name.clone(),
+                    reason: truncate_utf8(&reason, 200).to_string(),
+                    until: if secs == 0 { 0 } else { now + secs },
+                    by: by.to_string(),
+                    at: now,
+                };
+                let how = ban.remaining(now);
+                tracing::info!(by, %name, %reason, %how, "ban");
+                // The banned player leaves now; for a ban of an identifier, whoever
+                // is online under it. Others who only share the player's address
+                // (same home network) stay until they reconnect.
+                let mut hit: Vec<SocketAddr> = addr.into_iter().collect();
+                let only_ids = addr.is_none();
+                hit.extend(
+                    self.players
+                        .values()
+                        .filter(|p| {
+                            only_ids
+                                && admin::identifiers(p.addr.ip(), &p.name)
+                                    .iter()
+                                    .any(|i| ban.identifiers.contains(i))
+                        })
+                        .map(|p| p.addr),
+                );
+                hit.sort();
+                hit.dedup();
+                self.bans.add(ban);
+                for a in hit {
+                    self.kick(a, &format!("Banned {how}: {reason}"), out);
+                }
+                format!("Banned {name} {how}")
+            }
+            "unban" => match args.first() {
+                Some(what) => match self.bans.remove(what, now) {
+                    Some(b) => {
+                        tracing::info!(by, name = %b.name, "unban");
+                        format!("Unbanned {}", b.name)
+                    }
+                    None => format!("No ban {what} (see bans)"),
+                },
+                None => "Usage: unban <ip:…|name:…|#n>".into(),
+            },
+            "bans" => {
+                let list = self.bans.list(now);
+                if list.is_empty() {
+                    return "No bans".into();
+                }
+                list.iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        format!(
+                            "#{} {} ({}) {}: {}",
+                            i + 1,
+                            b.name,
+                            b.identifiers.join(", "),
+                            b.remaining(now),
+                            b.reason
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            "whitelist" => match (args.first().copied(), args.get(1).copied()) {
+                (Some("on"), _) => {
+                    self.whitelist_on = true;
+                    "Whitelist on (until restart; set whitelist = true in server.toml to keep it)"
+                        .into()
+                }
+                (Some("off"), _) => {
+                    self.whitelist_on = false;
+                    "Whitelist off (until restart)".into()
+                }
+                (Some("add"), Some(who)) => {
+                    let id = match player(self, who) {
+                        Some(addr) => {
+                            admin::normalize(&format!("name:{}", self.players[&addr].name))
+                        }
+                        None => admin::normalize(who),
+                    };
+                    match id.and_then(|i| self.whitelist.add(&i)) {
+                        Some(id) => format!("Added {id}"),
+                        None => "Usage: whitelist add <id|ip:…|name:…>".into(),
+                    }
+                }
+                (Some("remove"), Some(who)) => match self.whitelist.remove(who) {
+                    Some(id) => format!("Removed {id}"),
+                    None => format!("{who} is not on the whitelist"),
+                },
+                (Some("list"), _) => format!(
+                    "Whitelist {} – {}",
+                    if self.whitelist_on { "on" } else { "off" },
+                    if self.whitelist.list().is_empty() {
+                        "empty".into()
+                    } else {
+                        self.whitelist.list().join(", ")
+                    }
+                ),
+                _ => "Usage: whitelist on|off|add|remove|list".into(),
+            },
+            "admin" => match args.first().and_then(|t| player(self, t)) {
+                Some(addr) => {
+                    let p = self.players.get_mut(&addr).unwrap();
+                    p.admin = true;
+                    let name = p.name.clone();
+                    self.send_rel(
+                        addr,
+                        Message::Notice {
+                            text: "You are an admin now".into(),
+                        },
+                    );
+                    format!("{name} is an admin until they leave (add an identifier to admins in server.toml to keep it)")
+                }
+                None => "Usage: admin <id>".into(),
+            },
+            _ => String::new(),
         }
     }
 
@@ -1045,6 +1343,34 @@ impl Lobby {
                 Action::Drop { player, reason } => {
                     if let Some(addr) = self.addr_of(player) {
                         self.kick(addr, &reason, out);
+                    }
+                }
+                Action::Ban {
+                    player,
+                    seconds,
+                    reason,
+                } => {
+                    if self.addr_of(player).is_some() {
+                        let dur = if seconds == 0 {
+                            "perm".to_string()
+                        } else {
+                            format!("{}m", seconds.div_ceil(60))
+                        };
+                        let id = player.to_string();
+                        let mut args = vec![id.as_str(), dur.as_str()];
+                        args.extend(reason.split_whitespace());
+                        self.admin_command("script", "ban", &args, _now, out);
+                    }
+                }
+                Action::Command { line } => {
+                    if self.command_depth < 4 {
+                        self.command_depth += 1;
+                        let (o, reply) = self.console(&line, _now);
+                        self.command_depth -= 1;
+                        out.extend(o);
+                        if !reply.is_empty() {
+                            tracing::info!(target: "console", "{reply}");
+                        }
                     }
                 }
                 Action::SetModel { player, model } => {
@@ -1208,8 +1534,21 @@ impl Lobby {
     }
 }
 
+/// Admin commands built into the server (chat: admins only).
+const BUILTIN_ADMIN: [&str; 5] = ["kick", "ban", "unban", "bans", "whitelist"];
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn cfg_data(cfg: &Config, file: &str) -> std::path::PathBuf {
+    cfg.data_path(file)
+}
+
 fn view_of(p: &Player) -> PlayerView {
     PlayerView {
+        admin: p.admin,
+        identifiers: admin::identifiers(p.addr.ip(), &p.name),
         name: p.name.clone(),
         platform: p.platform.to_string(),
         ip: p.addr.ip().to_string(),

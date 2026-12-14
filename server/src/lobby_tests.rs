@@ -699,3 +699,162 @@ fn standard_server_ignores_resources() {
     }));
     assert!(l.console("restart hello", now).1.contains("standard"));
 }
+
+fn reject_of(out: &Outgoing) -> Option<(u8, String)> {
+    out.iter().find_map(|(_, p)| match p {
+        Packet::Reject {
+            reason, message, ..
+        } => Some((*reason, message.clone())),
+        _ => None,
+    })
+}
+
+fn notices(out: &Outgoing, who: SocketAddr) -> Vec<String> {
+    msgs(out, who)
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::Notice { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bans_from_console_and_chat_persist() {
+    let d = tmp("bans");
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.admin_password = "secret-pass".into();
+    let (mut l, now) = lobby(cfg.clone());
+    let (id_a, ta) = join(&mut l, addr(1), "Admin", now);
+    let (id_b, _) = join(&mut l, addr(2), "Griefer", now);
+    let _ = id_a;
+
+    // not an admin yet
+    let out = l.handle_datagram(addr(1), &chat(ta, 0, &format!("/ban {id_b}")), now);
+    assert_eq!(notices(&out, addr(1)), ["/ban is only for admins"]);
+    let out = l.handle_datagram(addr(1), &chat(ta, 1, "/login wrong"), now);
+    assert_eq!(notices(&out, addr(1)), ["Wrong password"]);
+    let out = l.handle_datagram(addr(1), &chat(ta, 2, "/login secret-pass"), now);
+    assert_eq!(notices(&out, addr(1)), ["You are an admin now"]);
+
+    // ban for 2 hours: kicked, and refused when coming back (also from another address)
+    let out = l.handle_datagram(
+        addr(1),
+        &chat(ta, 3, &format!("/ban {id_b} 2h spawn killing")),
+        now,
+    );
+    assert!(notices(&out, addr(1))[0].starts_with("Banned Griefer for 2 h"));
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(2) && matches!(p, Packet::Kick { reason: 2, .. })));
+    assert_eq!(l.player_count(), 1);
+    let (reason, msg) = reject_of(&l.handle_datagram(addr(3), &hello("Griefer", 9), now)).unwrap();
+    assert_eq!(reason, RejectReason::Banned as u8);
+    assert!(
+        msg.contains("for 2 h") && msg.contains("spawn killing"),
+        "{msg}"
+    );
+    let (reason, _) = reject_of(&l.handle_datagram(addr(2), &hello("NewName", 9), now)).unwrap();
+    assert_eq!(reason, RejectReason::Banned as u8, "same IP, other name");
+    // the admin on another address stays
+    assert!(l.players().any(|p| p.name == "Admin"));
+
+    // survives a server restart
+    let (mut l2, now2) = lobby(cfg.clone());
+    assert!(reject_of(&l2.handle_datagram(addr(3), &hello("griefer", 9), now2)).is_some());
+    let (_, reply) = l2.console("bans", now2);
+    assert!(reply.starts_with("#1 Griefer"), "{reply}");
+    let (_, reply) = l2.console("unban #1", now2);
+    assert_eq!(reply, "Unbanned Griefer");
+    assert!(matches!(
+        l2.handle_datagram(addr(3), &hello("Griefer", 10), now2)[0].1,
+        Packet::Welcome { .. }
+    ));
+    // ban by identifier: an online player with it is kicked at once
+    let out = l2.console("ban name:griefer 1h again", now2).0;
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(3) && matches!(p, Packet::Kick { .. })));
+    // offline ban by identifier
+    let (_, reply) = l2.console("ban ip:10.0.0.9 perm", now2);
+    assert_eq!(reply, "Banned ip:10.0.0.9 permanently");
+    assert!(l2.console("ban nobody", now2).1.contains("No player"));
+}
+
+#[test]
+fn whitelist_and_admins_from_the_config() {
+    let d = tmp("whitelist");
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.whitelist = true;
+    cfg.admins = vec!["name:Boss".into()];
+    let (mut l, now) = lobby(cfg);
+    let (reason, _) = reject_of(&l.handle_datagram(addr(1), &hello("Guest", 1), now)).unwrap();
+    assert_eq!(reason, RejectReason::NotWhitelisted as u8);
+    // an admin always gets in, and is an admin right away
+    let (_, tb) = join(&mut l, addr(2), "Boss", now);
+    assert!(l.players().any(|p| p.name == "Boss" && p.admin));
+    let out = l.handle_datagram(addr(2), &chat(tb, 0, "/whitelist add name:Guest"), now);
+    assert_eq!(notices(&out, addr(2)), ["Added name:guest"]);
+    join(&mut l, addr(1), "Guest", now);
+    assert!(l.console("whitelist list", now).1.contains("name:guest"));
+    assert_eq!(
+        l.console("whitelist remove name:guest", now).1,
+        "Removed name:guest"
+    );
+    l.console("whitelist off", now);
+    join(&mut l, addr(3), "Anyone", now);
+    // console: admin for an online player
+    let id = l.players().find(|p| p.name == "Anyone").unwrap().id;
+    assert!(l
+        .console(&format!("admin {id}"), now)
+        .1
+        .contains("is an admin"));
+    assert!(l.players().any(|p| p.name == "Anyone" && p.admin));
+}
+
+#[test]
+fn scripts_ban_and_run_commands() {
+    let d = tmp("scriptban");
+    let res = d.0.join("resources").join("mod");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(res.join("fxmanifest.lua"), "server_script 's.lua'").unwrap();
+    fs::write(
+        res.join("s.lua"),
+        r#"
+        RegisterCommand('cheat', function(src) BanPlayer(src, 30, 'cheating') end)
+        RegisterCommand('announce', function(_, args) ExecuteCommand('say ' .. table.concat(args, ' ')) end, true)
+        RegisterCommand('loop', function() ExecuteCommand('loop') end)
+        "#,
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.mode = ServerMode::Modded;
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.admins = vec!["name:Mod".into()];
+    let (mut l, now) = lobby(cfg);
+    let (_, tm) = join(&mut l, addr(1), "Mod", now);
+    let (_, tc) = join(&mut l, addr(2), "Cheater", now);
+    // restricted command, allowed for the admin: runs a console command
+    let out = l.handle_datagram(addr(1), &chat(tm, 0, "/announce Hallo alle"), now);
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .any(|m| matches!(m, Message::Chat { text, .. } if text == "Hallo alle")));
+    // a command that runs itself stops
+    l.handle_datagram(addr(1), &chat(tm, 1, "/loop"), now);
+    // a script bans
+    let out = l.handle_datagram(addr(2), &chat(tc, 0, "/cheat"), now);
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(2) && matches!(p, Packet::Kick { .. })));
+    let (reason, msg) = reject_of(&l.handle_datagram(addr(2), &hello("Cheater", 5), now)).unwrap();
+    assert_eq!(reason, RejectReason::Banned as u8);
+    assert!(
+        msg.contains("for 30 min") && msg.contains("cheating"),
+        "{msg}"
+    );
+}

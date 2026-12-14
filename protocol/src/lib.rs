@@ -103,6 +103,9 @@ pub enum RejectReason {
     GameVersionMismatch = 3,
     PlatformNotAllowed = 4,
     InvalidName = 5,
+    /// The message says why and for how long.
+    Banned = 6,
+    NotWhitelisted = 7,
 }
 
 #[repr(u8)]

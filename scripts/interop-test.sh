@@ -44,6 +44,8 @@ head -c 5000 /dev/urandom >> "$LOG/modded/logo.png"
 cat > "$LOG/modded/server.toml" <<TOML
 mode = "modded"
 port = 27498
+admin_password = "ci-admin-pass"
+data_dir = "data"
 name = "CI Modded"
 description = "Scripts and downloads"
 logo = "logo.png"
@@ -68,6 +70,18 @@ grep -q "\[chat\]    Lucia: Hallo" "$LOG/mb.log" || fail "chat did not reach Jas
 grep -q "\[teleport\] 1.0 2.0 3.0" "$LOG/ma.log" || fail "/tp did not teleport"
 grep -q "assets-demo:spawn" "$LOG/ma.log" || fail "client event did not arrive"
 grep -q "Lucia says: from CI" "$LOG/modded.log" || fail "client event did not reach the server script"
+# admins and bans: Lucia logs in and bans Victim, who is thrown out and refused
+"$SIM" join "127.0.0.1:27498" Victim --seconds 8 > "$LOG/victim.log" 2>&1 & V=$!
+sleep 1.5
+"$SIM" join "127.0.0.1:27498" Lucia --seconds 3 --chat "/bans" --chat "/login ci-admin-pass" --chat "/ban name:Victim 1h testing bans" --chat "/bans" > "$LOG/admin.log" 2>&1 || fail "admin session"
+wait "$V" && fail "Victim was not removed"
+grep -q "/bans is only for admins" "$LOG/admin.log" || fail "admin command allowed without login"
+grep -q "You are an admin now" "$LOG/admin.log" || fail "/login"
+grep -q "#1 Victim (name:victim)" "$LOG/admin.log" || fail "/bans list"
+grep -q "Banned for 1 h 0 min: testing bans" "$LOG/victim.log" || fail "Victim did not see why"
+"$SIM" join "127.0.0.1:27498" Victim --seconds 2 > "$LOG/victim2.log" 2>&1 && fail "banned Victim could join again"
+grep -q "You are banned for .*: testing bans" "$LOG/victim2.log" || fail "ban reason not shown on joining"
+[ -s "$LOG/modded/data/bans.json" ] || fail "bans.json not written"
 # the client script ran, used the downloaded file, moved the player and answered
 grep -q "Client scripts running" "$LOG/ma.log" || fail "client scripts did not start"
 grep -q "2 spawn points from the downloaded file" "$LOG/ma.log" || fail "client script did not read the downloaded file"
@@ -82,7 +96,7 @@ sleep 0.5
   --chat "eins" --chat "zwei" --chat "drei" > "$LOG/mc.log" 2>&1 || fail "download through 20 % loss"
 "$SIM" join "127.0.0.1:27498" Witness --seconds 3 > /dev/null 2>&1 || true
 
-for f in query.log a.log b.log menu.log standard.log mquery.log ma.log mb.log mc.log modded.log; do
+for f in query.log a.log b.log menu.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log; do
   echo "==== $f"; grep -v '^\[update' "$LOG/$f" || true
 done
 [ $rc -eq 0 ] && echo "Interop test passed"

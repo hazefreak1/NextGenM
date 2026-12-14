@@ -243,6 +243,9 @@ static int fs_teleport(void *u, const float pos[3], float h) {
     return 0;
 }
 static void fs_notify(void *u, const char *m) { (void)u; snprintf(g_notice, sizeof(g_notice), "%s", m); }
+static int g_chat_sent;
+static char g_chat_text[128];
+static int fs_chat(void *u, const char *t) { (void)u; g_chat_sent++; snprintf(g_chat_text, sizeof(g_chat_text), "%s", t); return 0; }
 
 static void test_client_scripts(void) {
     ngm_game_api game;
@@ -268,7 +271,8 @@ static void test_client_scripts(void) {
         "end)\n"
         "AddEventHandler('demo:notNet', function() ShowNotification('should not run') end)\n"
         "AddEventHandler('onClientResourceStart', function(r) ShowNotification('started ' .. r) end)\n"
-        "CreateThread(function() Wait(100) ShowNotification(json.encode({ a = { 1, 2 } }) .. tostring(io) .. tostring(os)) end)\n";
+        "CreateThread(function() Wait(100) ShowNotification(json.encode({ a = { 1, 2 } }) .. tostring(io) .. tostring(os)) end)\n"
+        "RegisterCommand('where', function(_, args, raw) ShowNotification(raw .. '|' .. #args .. '|' .. args[2]) ExecuteCommand('hello server') end)\n";
     if (f) { fputs("[{\"x\": 1.5, \"y\": 2, \"z\": 3}, {\"x\": -2270, \"y\": -5709, \"z\": 4.5}]", f); fclose(f); }
     memset(&game, 0, sizeof(game));
     game.get_local_state = fs_local;
@@ -278,6 +282,7 @@ static void test_client_scripts(void) {
     env.send_event = fs_send;
     env.file_path = fs_path;
     env.server_id = fs_id;
+    env.send_chat = fs_chat;
     s = ngm_script_create(&game, &env);
     CHECK(s != NULL);
     CHECK(ngm_script_load(s, "demo", "client.lua", code, strlen(code)) == NGM_OK);
@@ -317,6 +322,12 @@ static void test_client_scripts(void) {
         CHECK((clock() - t0) / CLOCKS_PER_SEC < 6);
         CHECK(ngm_script_server_event(s, "demo:go", args, (size_t)n) == 1 && g_teleports == 2);
     }
+    /* client commands run locally; unknown ones belong to the server */
+    g_sent_count = 0;
+    CHECK(ngm_script_command(s, "Where a b") == 1);
+    CHECK(strcmp(g_notice, "Where a b|2|b") == 0);
+    CHECK(g_chat_sent == 1 && strcmp(g_chat_text, "/hello server") == 0);
+    CHECK(ngm_script_command(s, "kick 3") == 0);
     /* binary chunks are refused */
     CHECK(ngm_script_load(s, "bin", "c.lua", "\x1bLua", 4) < 0);
     (void)text;

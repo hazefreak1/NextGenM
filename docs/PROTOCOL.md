@@ -168,6 +168,8 @@ File id 0 is the server logo (PNG or JPEG, at most 256 KiB); ids 1 and up are fi
 | 3 | game version mismatch |
 | 4 | platform not allowed on this server |
 | 5 | invalid name |
+| 6 | banned (the message says why and for how long) |
+| 7 | not on the whitelist |
 
 ### PLAYER_LEFT / KICK reasons
 

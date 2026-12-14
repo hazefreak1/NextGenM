@@ -72,7 +72,9 @@ enum ngm_reject_reason {
     NGM_REJECT_PROTOCOL_MISMATCH = 2,
     NGM_REJECT_GAME_VERSION_MISMATCH = 3,
     NGM_REJECT_PLATFORM_NOT_ALLOWED = 4,
-    NGM_REJECT_INVALID_NAME = 5
+    NGM_REJECT_INVALID_NAME = 5,
+    NGM_REJECT_BANNED = 6,         /* the message says why and for how long */
+    NGM_REJECT_NOT_WHITELISTED = 7
 };
 
 enum ngm_leave_reason {

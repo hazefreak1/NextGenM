@@ -41,6 +41,23 @@ Two example resources come with the server (`deploy/resources/`):
 - **basic** – `/help`, `/players`, `/tp x y z`, `/car <model key>`, `/me`, a welcome message (`motd` convar), join/leave messages, `announce` (console only).
 - **assets-demo** – files for clients (a client script, a JSON file), reading the same file on the server, a client event, a net event from clients.
 
+## Admins, bans, whitelist
+
+Players are recognised by **identifiers**, as on FiveM: `ip:203.0.113.5` and `name:benni` (names in lower case). There are no accounts yet, so names can be taken by anyone and an address can be shared (one home network) – a practical guard, not a proof of identity.
+
+**Admins** are named in `server.toml` (`admins = ["name:Benni", "ip:192.168.1.10"]`), log in with `/login <password>` (`admin_password`, at least 8 characters – the chat is not encrypted, use a password used nowhere else), or are made admin from the console (`admin <id>`, until they leave).
+
+| Command (chat: admins only; console: always) | |
+|---|---|
+| `kick <id> [reason]` | |
+| `ban <id> [30m\|2h\|7d\|perm] [reason]` | bans the player's name **and** address; only that player is thrown out |
+| `ban name:X …` / `ban ip:… …` | bans exactly this identifier (also offline) |
+| `unban <ip:…\|name:…\|#n>` | lifts the whole ban |
+| `bans` | active bans, numbered |
+| `whitelist add\|remove <id\|identifier>`, `whitelist list`, `whitelist on\|off` | `on`/`off` lasts until a restart; `whitelist = true` in `server.toml` keeps it |
+
+A banned player sees the reason and how long the ban lasts when they try to join. Bans and the whitelist are kept in `bans.json` and `whitelist.json` in `data_dir`. Restricted commands of resources (`RegisterCommand(name, fn, true)`) are allowed for admins in the chat.
+
 ## Server console
 
 When the server runs in a terminal (not under systemd), type:
@@ -50,7 +67,7 @@ When the server runs in a terminal (not under systemd), type:
 | `help` | the list |
 | `players` | who is online (id, name, platform, address) |
 | `say <text>` | chat message from "Server" |
-| `kick <id> [reason]` | remove a player |
+| `kick`, `ban`, `unban`, `bans`, `whitelist`, `admin <id>` | see *Admins, bans, whitelist* |
 | `resources` | running resources |
 | `start` / `stop` / `restart <name>` | (re)load a resource; clients get the new files |
 | any other word | a command a resource registered (`source` = 0) |
@@ -92,7 +109,7 @@ end)
 RegisterCommand('heal', function(source, args, raw)
     SendChatMessage(source, 'Server', 'You typed: ' .. raw)
 end)
-RegisterCommand('restartall', function() ... end, true) -- true = server console only
+RegisterCommand('restartall', function() ... end, true) -- true = admins and the console only
 ```
 
 Players type `/heal 50` in the chat. `source` is 0 when typed in the server console.
@@ -124,6 +141,9 @@ SetTimeout(5000, function() print('5 s later') end)
 | `GetPlayerVehicle(id)` | model key (`"0x…"`) of the vehicle, nil on foot |
 | `GetPlayerModel(id)` | the model set with `SetPlayerModel`, nil = default |
 | `DropPlayer(id, reason)` | kicks the player |
+| `BanPlayer(id, duration, reason)` | `duration`: minutes, or `"30m"`, `"2h"`, `"7d"`, `"perm"`; bans name and address |
+| `IsPlayerAdmin(id)` | true for admins |
+| `GetPlayerIdentifiers(id)` | `{"ip:…", "name:…"}` |
 | `SetPlayerModel(id, model)` | how the player looks for everyone else (64-bit ped model key as hex text; nil = default). Unknown models fall back to the default on the console |
 | `SendNotice(target, text)` | on-screen notice (-1 = everyone) |
 | `SendChatMessage(target, author, text)` | chat line (-1 = everyone) |
@@ -140,6 +160,26 @@ SetTimeout(5000, function() print('5 s later') end)
 | `SaveResourceFile(resource, path, data)` → true/false | write one (e.g. a small database as JSON); paths cannot leave the resource |
 | `json.encode(value)`, `json.decode(text)` | |
 | `print(...)` | to the server log, with the resource name (`^1` color codes are removed) |
+| `ExecuteCommand(line)` | runs a server console line (`"say Hello"`, `"restart cars"`) |
+| `SetResourceKvp(key, text)`, `SetResourceKvpInt`, `SetResourceKvpFloat`, `GetResourceKvpString/Int/Float(key)`, `DeleteResourceKvp(key)` | a small store per resource, kept in `data_dir/kvp/<resource>.json` – survives restarts |
+
+### Exports
+
+A resource offers functions to others:
+
+```lua
+-- resource "bank"
+exports('pay', function(playerId, amount) ... return true end)
+
+-- any other resource
+local ok = exports.bank:pay(source, 50)      -- or exports['bank']:pay(...)
+```
+
+Arguments and results travel as plain values (numbers, strings, booleans, tables). A call to a resource that is not running is an error in the caller.
+
+### Hot reload
+
+`hot_reload = true` in `server.toml`: a resource restarts by itself when one of its files changes, and clients get changed files at once. Handy while writing scripts.
 
 ## Files for clients (assets)
 
@@ -193,6 +233,8 @@ end)
 | `SpawnVehicle(model)` | a vehicle at the player, player at the wheel |
 | `GetPlayers()` / `GetActivePlayers()`, `GetPlayerName(id)` | ids of everyone on the server (own id first) |
 | `ShowNotification(text)` | on-screen notice (the console's log until it has one) |
+| `RegisterCommand(name, fn)` | a `/command` that runs **on this client** (the server never sees it) |
+| `ExecuteCommand(line)` | a client command, or else sent to the server as `/line` |
 | `LoadResourceFile(resource, path)` | contents of a downloaded file of that resource |
 | `GetCurrentResourceName()`, `vector3(x, y, z)`, `json.encode/decode`, `print` | `print` goes to the client log |
 

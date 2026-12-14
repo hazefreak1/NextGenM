@@ -30,6 +30,8 @@ typedef struct ngm_script_env {
     int (*players)(void *user, uint16_t *ids, int max);
     /* Name of a player id, NULL if unknown. */
     const char *(*player_name)(void *user, uint16_t id);
+    /* A chat line / "/command" to the server (ExecuteCommand without a local command). */
+    int (*send_chat)(void *user, const char *text);
 } ngm_script_env;
 
 #define NGM_SCRIPT_MAX_RESOURCES 32
@@ -45,6 +47,10 @@ void ngm_script_started(ngm_script *s);
 /* An event from the server (TriggerClientEvent). Only handlers of events a
  * script registered with RegisterNetEvent run. Returns 1 if one did. */
 int ngm_script_server_event(ngm_script *s, const char *name, const uint8_t *args, size_t len);
+/* A command line without the '/' ("tp 1 2 3"): runs a command a client
+ * script registered (RegisterCommand). Returns 1 if one did, 0 if none has
+ * this name (then it is the server's). */
+int ngm_script_command(ngm_script *s, const char *line);
 /* Resumes threads and timers; call every update. */
 void ngm_script_tick(ngm_script *s, uint64_t now_ms);
 /* Number of resources with scripts. */

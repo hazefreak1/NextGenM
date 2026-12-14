@@ -5,6 +5,16 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
+### Added
+- **Admins, bans, whitelist.** Identifiers like on FiveM (`ip:…`, `name:…`); admins from `admins` in the config, `/login <password>` (`admin_password`) or the console (`admin <id>`). `kick`, `ban <id> [30m|2h|7d|perm] [reason]`, `unban <identifier|#n>`, `bans`, `whitelist on|off|add|remove|list` in the chat (admins) and the console. Bans and the whitelist are kept in `bans.json` / `whitelist.json` in the new `data_dir`. Banned players see the reason and the time left (REJECT reasons 6 and 7, no protocol change).
+- Restricted resource commands (`RegisterCommand(…, true)`) work for admins in the chat.
+- **Scripting:** `exports` between resources, a key/value store per resource (`SetResourceKvp…`/`GetResourceKvp…`, kept in `data_dir/kvp/`), `hot_reload` (resources restart when their files change), `BanPlayer`, `IsPlayerAdmin`, `GetPlayerIdentifiers`, `ExecuteCommand`.
+- **Client scripts:** `RegisterCommand` (commands that run on the client), `ExecuteCommand`.
+- CI: the interop test logs in an admin, bans a player and checks that they are thrown out and refused with the reason.
+
+### Changed
+- The release workflow attaches its files to a release that was made by hand, and can be started by hand.
+
 ## [2.0.0] – 2026-12-14
 
 Everything since 0.1.0: vehicles and the game integration on the PS5, and the

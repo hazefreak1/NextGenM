@@ -33,6 +33,22 @@ resources = []
 max_download_mb = 512
 download_rate_kb = 4096
 
+# ---- admins, bans, whitelist (docs/SCRIPTING.md#admins-bans-whitelist)
+# Where bans.json, whitelist.json and the scripts' KVP stores are kept.
+# "" = the working directory (/var/lib/nextgenm under systemd and Docker).
+data_dir = ""
+# Admins by identifier: "ip:203.0.113.5" or "name:Player".
+admins = []
+# "/login <password>" in the chat makes a player admin ("" = off, else at
+# least 8 characters). The chat is not encrypted: use a password used nowhere else.
+admin_password = ""
+# Only whitelisted players (whitelist add …) and admins may join.
+whitelist = false
+
+# Restart a resource by itself when one of its files changes (handy while
+# writing scripts).
+hot_reload = false
+
 # Settings for scripts: GetConvar("motd", "") / GetConvarInt("start_money", 0)
 [convars]
 motd = "Welcome! Type /help for the commands."

@@ -358,6 +358,15 @@ static void rel_receive(ngm_client *c, uint16_t seq, const uint8_t *msg, uint16_
 int ngm_client_send_chat(ngm_client *c, const char *text) {
     uint8_t buf[NGM_MAX_MESSAGE_LEN];
     if (!c || !ngm_chat_is_valid(text)) return NGM_ERR_ARG;
+    /* a /command a client script registered runs here, not on the server */
+    if (text[0] == '/' && c->scripts && ngm_script_command(c->scripts, text + 1) == 1) return NGM_OK;
+    return rel_send(c, buf, ngm_encode_msg_chat(buf, sizeof(buf), text));
+}
+
+static int env_send_chat(void *u, const char *text) {
+    ngm_client *c = (ngm_client *)u;
+    uint8_t buf[NGM_MAX_MESSAGE_LEN];
+    if (!ngm_chat_is_valid(text)) return NGM_ERR_ARG;
     return rel_send(c, buf, ngm_encode_msg_chat(buf, sizeof(buf), text));
 }
 
@@ -623,6 +632,7 @@ static void scripts_start(ngm_client *c) {
     env.server_id = env_server_id;
     env.players = env_players;
     env.player_name = env_player_name;
+    env.send_chat = env_send_chat;
     c->scripts = ngm_script_create(&c->game, &env);
     if (!c->scripts) return;
     loaded = 0;
@@ -740,6 +750,7 @@ static const char *reject_text(uint8_t reason) {
     case NGM_REJECT_GAME_VERSION_MISMATCH: return "Your game version does not match the server";
     case NGM_REJECT_PLATFORM_NOT_ALLOWED: return "Your platform is not allowed on this server";
     case NGM_REJECT_INVALID_NAME: return "Invalid player name";
+    case NGM_REJECT_NOT_WHITELISTED: return "This server is whitelisted";
     default: return "The server refused the connection";
     }
 }
@@ -828,7 +839,11 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
         break;
     case NGM_PKT_REJECT:
         if (c->state == NGM_CONN_CONNECTING && p->u.reject.client_nonce == c->nonce) {
-            snprintf(msg, sizeof(msg), "%s", reject_text(p->u.reject.reason));
+            /* bans and whitelists: the server's text says why and how long */
+            if ((p->u.reject.reason == NGM_REJECT_BANNED || p->u.reject.reason == NGM_REJECT_NOT_WHITELISTED) && p->u.reject.message[0])
+                snprintf(msg, sizeof(msg), "%s", p->u.reject.message);
+            else
+                snprintf(msg, sizeof(msg), "%s", reject_text(p->u.reject.reason));
             close_session(c, msg);
         }
         break;
