@@ -86,14 +86,6 @@ int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta
 int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
                   float heading, const float vel[3]);
 
-/* Whether TASK_VEHICLE_DRIVE_TO_COORD is bound (after gta6_vehicles_ready). */
-int gta6_veh_can_drive(int pid);
-
-/* Lets the game's driver AI steer the driver's vehicle towards target at
- * speed m/s: wheels turn and the car steers like a driven one. */
-int gta6_veh_drive(int pid, const gta6_offsets *o, const gta6_ref *driver, const gta6_ref *veh, const float target[3],
-                   float speed);
-
 /* Last error text (for the payload log). */
 const char *gta6_ped_error(void);
 
