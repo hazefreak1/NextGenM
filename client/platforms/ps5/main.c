@@ -128,7 +128,7 @@ static int g_ipc_listen = -1, g_ipc_conn = -1;
 static char g_ipc_buf[NGM_IPC_LINE_MAX];
 static size_t g_ipc_len;
 static int g_autoconnect_off; /* the launcher took over */
-static int g_launch_pending; /* the launcher is up: start the game once a server is joined */
+static int g_launch_pending; /* the launcher is up: start the game once a server is joined (see launch_poll) */
 static int g_launched;        /* this session started the game */
 
 static void ipc_open(void) {
@@ -174,12 +174,13 @@ static void ipc_line(ngm_client *client, ngm_menu *menu, const char *line, int g
         ipc_answer(out);
         return;
     case NGM_IPC_OPEN:
-        /* the launcher replaces autoconnect: drop its connection so only a
-           server picked in the list starts the game */
-        if (!game_running) ngm_client_disconnect(client);
+        /* The launcher is a big app, so GTA VI is closed (or closing: the
+           game check can lag a few seconds). It replaces autoconnect: drop
+           that connection; only a server picked in the list starts the game. */
+        ngm_client_disconnect(client);
         g_autoconnect_off = 1;
         ngm_menu_open(menu, t);
-        g_launch_pending = !game_running; /* a server chosen here starts the game */
+        g_launch_pending = 1;
         g_launched = 0;
         break;
     case NGM_IPC_KEY:
@@ -199,7 +200,7 @@ static void ipc_line(ngm_client *client, ngm_menu *menu, const char *line, int g
             return;
         }
         printf("[NextGenM] launcher: join %s:%u\n", a.host, (unsigned)a.port);
-        g_launch_pending = !game_running;
+        g_launch_pending = 1;
         g_launched = 0;
         break;
     case NGM_IPC_LEAVE:
@@ -254,7 +255,9 @@ static void launch_poll(ngm_client *client, int game_running) {
     ngm_download_info d;
     /* pending stays while the player picks a server or logs in; it acts on the
        first connection that has all its files */
-    if (g_launch_pending && ngm_client_state(client) == NGM_CONN_CONNECTED) {
+    /* 1 = wait for a new connection, 2 = it is under way: an old one never starts the game */
+    if (g_launch_pending == 1 && ngm_client_state(client) != NGM_CONN_CONNECTED) g_launch_pending = 2;
+    if (g_launch_pending == 2 && ngm_client_state(client) == NGM_CONN_CONNECTED) {
         ngm_client_downloads(client, &d);
         if (d.ready) {
             int err = ps5_game_launch();
