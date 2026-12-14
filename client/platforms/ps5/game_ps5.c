@@ -206,6 +206,8 @@ typedef struct remote_ped {
     uint64_t car, car_model;
     gta6_ref car_ref;
     uint64_t car_try_ms; /* last creation attempt */
+    uint64_t snap_log_ms; /* vehicle copy set in place: counted, logged every 10 s */
+    int snaps;
     int car_fails;
     /* the vehicle we seated the ped in (0 = on foot) */
     uint64_t seated;
@@ -535,6 +537,12 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
         }
         if (gta6_veh_read(pid, r->car, cpos, &h, &pitch, &roll, NULL) == 0) {
             int a = ngm_drive_step(cpos, s, (float)age_ms / 1000.0f, &c);
+            if (a == NGM_DRIVE_SNAP) r->snaps++;
+            if (now - r->snap_log_ms >= 10000) {
+                if (r->snaps) printf("[NextGenM] #%u: vehicle set in place %d times in 10 s\n", r->id, r->snaps);
+                r->snaps = 0;
+                r->snap_log_ms = now;
+            }
             float turn = c.heading - h;
             while (turn > 3.14159265f) turn -= 6.2831853f;
             while (turn < -3.14159265f) turn += 6.2831853f;
