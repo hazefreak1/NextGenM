@@ -7,6 +7,14 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 **Protocol version 5** (encryption, more sync): update server and payload together.
 
+### Security
+- Client scripts: `load` accepted precompiled Lua bytecode, which Lua does not check – a server could reach any memory of a client. `load` now takes text only.
+- Client scripts: the 2 s stop could be caught with `pcall`/`xpcall`/`coroutine.resume`, so a loop around `pcall` froze the client. The stop now passes through them (test included).
+- Server: the per-IP rate counters were never removed, so packets with faked sender addresses grew the server's memory without end. Only the last second is kept now.
+- Server: one player could fill the shared script event queue and so drop everyone else's events; each player may now send 50 script events per second.
+- Server: after 10 wrong passwords an account refuses logins for 30 s, doubling with every further wrong one (before, a guesser could simply reconnect after the kick at 5 tries).
+- Client: a server could make a client store any amount of files; a client now stores at most 512 MiB per server.
+
 ### Added
 - **Encryption.** Everything after joining is encrypted and protected against changes: X25519 key exchange in HELLO/WELCOME, then ChaCha20-Poly1305 for every packet (new `SEALED` packet), per-direction keys, counters and a replay window. This covers account creation and login, chat, admin passwords and positions. The server has a long-term key (`data_dir/server_key`, created on first start, fingerprint in the log); clients remember it per server (`known_servers.txt`, like SSH) and refuse a changed key with a warning – in the menu pressing the server again trusts the new key, the simulator has `ngm-sim trust`. HELLO is padded to 1100 bytes (no amplification). Crypto in C for the console (`ngm_crypto.c`, X25519, ChaCha20-Poly1305, no dependencies), RustCrypto on the server; both tested against the RFC 7748/8439 vectors, against each other with fixed bytes, and with 400 random inputs against Python's `cryptography`.
 - **More sync.** `PlayerState` carries the weapon in hand, health, armour, aim pitch, flags for aiming, shooting, crouching, reloading and dead, and for vehicles engine, lights, high beam, siren, horn, open door, destroyed, body and engine condition (255 = unknown).
