@@ -308,6 +308,10 @@ static void car_forget(remote_ped *r, int remove) {
     if (!r->car) return;
     for (i = 0; i < MAX_PEDS; i++) /* peds seated in it are handled again on their next update */
         if (g_peds[i].seated == r->car) g_peds[i].seated = 0;
+    if (remove && g_local.pid == g_game.pid && g_local.veh == r->car) {
+        remove = 0; /* we sit in it: leave it to us instead of throwing us out */
+        printf("[NextGenM] #%u: vehicle kept, we are in it\n", r->id);
+    }
     if (remove && gta6_veh_delete(g_game.pid, g_game.off, r->car) != 0)
         printf("[NextGenM] #%u: vehicle not deleted: %s\n", r->id, gta6_ped_error());
     r->car = 0;
@@ -393,7 +397,17 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
         if (!r->car) {
             if (r->car_fails && now - r->car_try_ms < 15000) return r->seated != 0;
             r->car_try_ms = now;
-            r->car = gta6_veh_spawn(pid, o, s->vehicle_model, s->pos, s->heading);
+            if (r->car_fails) { /* the last request may have answered late: take that vehicle */
+                uint64_t skip[MAX_PEDS + 1];
+                int n = 0, i;
+                for (i = 0; i < MAX_PEDS; i++)
+                    if (g_peds[i].ped && g_peds[i].car) skip[n++] = g_peds[i].car;
+                if (g_local.pid == pid && g_local.veh) skip[n++] = g_local.veh;
+                r->car = gta6_veh_find(pid, o, s->vehicle_model, s->pos, 15.0f, skip, n);
+                if (r->car) printf("[NextGenM] #%u: took the vehicle a late request left: 0x%llx\n", r->id,
+                                   (unsigned long long)r->car);
+            }
+            if (!r->car) r->car = gta6_veh_spawn(pid, o, s->vehicle_model, s->pos, s->heading);
             if (r->car && gta6_ped_ref(pid, o, r->car, &r->car_ref) != 0) {
                 gta6_veh_delete(pid, o, r->car);
                 r->car = 0;

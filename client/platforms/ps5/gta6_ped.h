@@ -65,6 +65,10 @@ uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const fl
 
 /* Removes a vehicle (the game deletes it at its next chance). */
 int gta6_veh_delete(int pid, const gta6_offsets *o, uint64_t veh);
+/* The nearest vehicle of this model within radius metres of pos that is not
+   in skip[0..nskip): a creation that answered late leaves one behind. 0 if none. */
+uint64_t gta6_veh_find(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float radius,
+                       const uint64_t *skip, int nskip);
 
 /* Reads a vehicle's position, heading (atan2 convention), pitch and roll
  * (radians) and model key from its memory. 0 on success. */

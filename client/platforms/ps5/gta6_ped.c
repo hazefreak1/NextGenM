@@ -646,6 +646,29 @@ static uint64_t veh_model(int pid, uint64_t veh) {
     return info ? rd64(pid, info + 0x60) : 0;
 }
 
+uint64_t gta6_veh_find(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float radius,
+                       const uint64_t *skip, int nskip) {
+    static veh_pool p;
+    uint64_t best = 0;
+    float best_d = radius * radius;
+    uint32_t i;
+    int k;
+    if (g_veh_pid != pid || pool_read(pid, o, &p) != 0) return 0;
+    for (i = 0; i < p.count; i++) {
+        uint64_t v = p.items + (uint64_t)i * p.stride;
+        float vp[3], h, d;
+        if (!(p.used[i >> 3] & (1u << (i & 7))) || veh_model(pid, v) != model) continue;
+        for (k = 0; k < nskip && skip[k] != v; k++) {}
+        if (k < nskip || gta6_veh_read(pid, v, vp, &h, NULL, NULL, NULL) != 0) continue;
+        d = (vp[0] - pos[0]) * (vp[0] - pos[0]) + (vp[1] - pos[1]) * (vp[1] - pos[1]);
+        if (d <= best_d) {
+            best_d = d;
+            best = v;
+        }
+    }
+    return best;
+}
+
 uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float heading) {
     static veh_pool before, after;
     uint8_t req[0xA0] = {0}, zero[0x60] = {0};
@@ -844,6 +867,11 @@ uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const fl
     return 0;
 }
 int gta6_veh_delete(int pid, const gta6_offsets *o, uint64_t veh) { (void)pid; (void)o; (void)veh; return -1; }
+uint64_t gta6_veh_find(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float radius,
+                       const uint64_t *skip, int nskip) {
+    (void)pid; (void)o; (void)model; (void)pos; (void)radius; (void)skip; (void)nskip;
+    return 0;
+}
 int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pitch, float *roll, uint64_t *model) {
     (void)pid; (void)veh; (void)pos; (void)heading; (void)pitch; (void)roll; (void)model;
     return -1;
