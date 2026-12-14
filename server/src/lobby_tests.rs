@@ -947,6 +947,20 @@ fn bans_from_console_and_chat_persist() {
 }
 
 #[test]
+fn kick_by_name() {
+    let (mut l, now) = lobby(Config::default());
+    join(&mut l, addr(1), "Jason", now);
+    join(&mut l, addr(2), "Lucia", now);
+    assert!(l.console("kick nobody", now).1.contains("No player"));
+    let (out, reply) = l.console("kick name:jason test", now);
+    assert_eq!(reply, "Kicked Jason");
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(1) && matches!(p, Packet::Kick { .. })));
+    assert_eq!(l.console("kick Lucia", now).1, "Kicked Lucia");
+}
+
+#[test]
 fn whitelist_and_admins_from_the_config() {
     let d = tmp("whitelist");
     let mut cfg = Config::default();

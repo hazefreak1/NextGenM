@@ -68,7 +68,7 @@ Players are recognised by **identifiers**, as on FiveM: `account:12`, `ip:203.0.
 
 | Command (chat: admins only; console: always) | |
 |---|---|
-| `kick <id> [reason]` | |
+| `kick <id\|name> [reason]` | a name (or `name:…`) must match exactly one player online, case ignored |
 | `ban <id> [30m\|2h\|7d\|perm] [reason]` | bans the player's name **and** address; only that player is thrown out |
 | `ban name:X …` / `ban ip:… …` | bans exactly this identifier (also offline) |
 | `unban <ip:…\|name:…\|#n>` | lifts the whole ban |

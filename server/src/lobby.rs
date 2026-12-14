@@ -1268,23 +1268,38 @@ impl Lobby {
         out: &mut Outgoing,
     ) -> String {
         let now = admin::unix_now();
+        // A player by id ("3", "#3"); for kick also by name ("Jason", "name:Jason",
+        // case ignored) when exactly one player online has it.
         let player = |l: &Lobby, s: &str| {
             s.trim_start_matches('#')
                 .parse::<u16>()
                 .ok()
                 .and_then(|id| l.addr_of(id))
         };
+        let player_or_name = |l: &Lobby, s: &str| {
+            player(l, s).or_else(|| {
+                let name = s.strip_prefix("name:").unwrap_or(s);
+                let mut hits = l
+                    .players
+                    .values()
+                    .filter(|p| p.name.eq_ignore_ascii_case(name));
+                match (hits.next(), hits.next()) {
+                    (Some(p), None) => Some(p.addr),
+                    _ => None,
+                }
+            })
+        };
         match cmd {
             "kick" => {
                 let Some(&target) = args.first() else {
-                    return "Usage: kick <id> [reason]".into();
+                    return "Usage: kick <id|name> [reason]".into();
                 };
                 let reason = if args.len() > 1 {
                     args[1..].join(" ")
                 } else {
                     "Kicked by an admin".into()
                 };
-                match player(self, target) {
+                match player_or_name(self, target) {
                     Some(addr) => {
                         let name = self.players[&addr].name.clone();
                         tracing::info!(by, %name, %reason, "kick");
