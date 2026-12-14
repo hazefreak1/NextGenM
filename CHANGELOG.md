@@ -5,9 +5,22 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
-**Protocol version 4** (accounts): update server and payload together.
+**Protocol version 5** (encryption, more sync): update server and payload together.
 
 ### Added
+- **Encryption.** Everything after joining is encrypted and protected against changes: X25519 key exchange in HELLO/WELCOME, then ChaCha20-Poly1305 for every packet (new `SEALED` packet), per-direction keys, counters and a replay window. This covers account creation and login, chat, admin passwords and positions. The server has a long-term key (`data_dir/server_key`, created on first start, fingerprint in the log); clients remember it per server (`known_servers.txt`, like SSH) and refuse a changed key with a warning – in the menu pressing the server again trusts the new key, the simulator has `ngm-sim trust`. HELLO is padded to 1100 bytes (no amplification). Crypto in C for the console (`ngm_crypto.c`, X25519, ChaCha20-Poly1305, no dependencies), RustCrypto on the server; both tested against the RFC 7748/8439 vectors, against each other with fixed bytes, and with 400 random inputs against Python's `cryptography`.
+- **More sync.** `PlayerState` carries the weapon in hand, health, armour, aim pitch, flags for aiming, shooting, crouching, reloading and dead, and for vehicles engine, lights, high beam, siren, horn, open door, destroyed, body and engine condition (255 = unknown).
+- **View distance** for full servers: players within `near_distance` (300 m) get every update, up to `stream_distance` (1500 m) every `far_every`-th tick (4), farther ones none. `stream_distance = 0` turns it off.
+- **Scripts:** `GetPlayerHealth`, `GetPlayerArmour`, `GetPlayerWeapon`, `IsPlayerAiming/Shooting/Jumping/Crouching/Reloading/Dead/InVehicle`, `GetPlayerVehicleState` on the server and (for players the client sees) in client scripts; events `ngm:playerDied`, `ngm:playerEnteredVehicle`, `ngm:playerLeftVehicle`.
+- PS5: jumping is detected from the movement. Health, weapon, aiming and vehicle lights are sent as "unknown" until their game addresses are found.
+- Simulator: `--known FILE`, `--weapon HEX`, prints the server's fingerprint and what it sees of others.
+- CI: the interop test records the traffic and checks that a password, a chat line and the admin password are not readable on the wire, that the client's fingerprint is the server's, that a changed server key is refused and accepted after `trust`, and that weapon, health and car lights reach other players. Example configs are loaded in the tests.
+
+### Changed
+- Docker keeps `/var/lib/nextgenm` (accounts, bans, server key) in a volume.
+- The account and admin password warnings about unencrypted traffic are gone (the traffic is encrypted now).
+
+### Also in this release (protocol 4: accounts)
 - **Accounts on both kinds of server** (`accounts = true`, default): before joining, every player logs in or creates an account once; until then they are not in the world. Each account gets a fixed id for save games (`GetPlayerAccountId`), bans and admins (`account:<id>`); the player's name is the account name. The password never leaves the client: PBKDF2-HMAC-SHA256 key, login by HMAC over a per-session nonce; the server stores the key in `data_dir/accounts.json`. A second login ends the first session; 5 wrong tries end the session; 180 s to log in.
 - **Account screen** in the Online Mode menu (log in, create account with repeated password, leave), opening by itself; passwords marked as hidden input; logins remembered per server (`accounts_file`, keys only).
 - PS5: `account.txt` (name, password) logs in or creates the account until the in-game menu is drawn; remembered in `accounts.txt`.
@@ -20,7 +33,7 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 - **Client scripts:** `RegisterCommand` (commands that run on the client), `ExecuteCommand`.
 - CI: the interop test logs in an admin, bans a player and checks that they are thrown out and refused with the reason.
 
-### Changed
+### Changed (protocol 4)
 - The release workflow attaches its files to a release that was made by hand, and can be started by hand.
 
 ## [2.0.0] – 2026-12-14

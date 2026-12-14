@@ -1,13 +1,13 @@
-# NextGenM network protocol – version 4
+# NextGenM network protocol – version 5
 
 Transport: **UDP**, default port **27450**. One datagram = one packet.
 All integers are **little-endian**; floats are IEEE-754 `f32` little-endian.
-Packets stay at or below 1200 bytes (safe under any common MTU).
+Packets stay at or below 1200 bytes; inside an encrypted `SEALED` packet that makes at most 1232 bytes on the wire (safe under any common MTU, also IPv6's minimum of 1280).
 
 Reference implementations:
 
-- Rust: `protocol/src/lib.rs`, `value.rs`, `reliable.rs` (used by the server)
-- C: `client/core/src/ngm_protocol.c`, `ngm_value.c`, the reliable channel in `ngm_client.c` (used by the clients, PS5/Xbox/PC)
+- Rust: `protocol/src/lib.rs`, `value.rs`, `reliable.rs`, `secure.rs` (used by the server)
+- C: `client/core/src/ngm_protocol.c`, `ngm_value.c`, `ngm_crypto.c`, the reliable channel and the encryption in `ngm_client.c` (used by the clients, PS5/Xbox/PC)
 
 CI tests both against each other (fixed byte layouts in both test suites, and an end-to-end test through a proxy that loses 20 % of all packets). Any change to the format **must** raise `PROTOCOL_VERSION`.
 
@@ -29,10 +29,16 @@ Files (the server logo, files of resources) are pulled by the client in 1 KiB ch
 | `str` | 1 + n | `u8` length, then `n` bytes UTF-8 (no NUL) |
 | `blob` | 2 + n | `u16` length, then `n` bytes |
 | `sha256` | 32 | SHA-256 digest |
-| `PlayerState` | 48 | `f32 x, y, z, heading, vx, vy, vz`, `u8 flags`, `u64 vehicle_model`, `u16 vehicle_owner`, `i8 seat`, `f32 pitch, roll` |
+| `PlayerState` | 61 | `f32 x, y, z, heading, vx, vy, vz`, `u8 flags`, `u64 vehicle_model`, `u16 vehicle_owner`, `i8 seat`, `f32 pitch, roll`, `u32 weapon`, `u8 health, armour`, `f32 aim_pitch`, `u8 vehicle_flags, vehicle_body, vehicle_engine` |
 
 `PlayerState.heading`: radians, `atan2(y, x)` of the facing direction (0 = +x, counter-clockwise).
-`PlayerState.flags`: bit 0 = in a vehicle, bit 1 = sprinting, bit 2 = jumping, the rest reserved (0).
+`PlayerState.flags`: bit 0 = in a vehicle, 1 = sprinting, 2 = jumping, 3 = aiming, 4 = shooting, 5 = crouching, 6 = reloading, 7 = dead.
+
+Player fields (version 5):
+
+- `weapon`: the game's key of the weapon in hand, 0 = unarmed.
+- `health`, `armour`: 0–100, or **255 = unknown** (a client that cannot read them sends 255; receivers then keep their default). `health` 0 counts as dead, like flag bit 7.
+- `aim_pitch`: where the weapon/camera points up (+) or down (−) while aiming, radians, |aim_pitch| ≤ 4.
 
 Vehicle fields (meaningful only with bit 0):
 
@@ -40,13 +46,15 @@ Vehicle fields (meaningful only with bit 0):
 - `vehicle_owner`: whose vehicle it is. **0 = the sender's own vehicle**: then `x, y, z, heading, v*, pitch, roll` describe the vehicle, and receivers show a copy of it with the sender in `seat`. Any other value is the player id of the vehicle's owner: the sender rides in (its copy of) that player's vehicle, and receivers seat the sender there.
 - `seat`: −1 = driver, 0 and up = passenger seats.
 - `pitch`, `roll`: the vehicle's rotation in radians.
+- `vehicle_flags`: bit 0 = engine on, 1 = lights, 2 = high beam, 3 = siren, 4 = horn, 5 = a door open, 6 = destroyed.
+- `vehicle_body`, `vehicle_engine`: condition 0–100, or 255 = unknown.
 
 Coordinates are the game's world coordinates. Every platform has the same world, so they are the same across platforms: the basis for crossplay.
 
 ## Header (4 bytes, every packet)
 
 ```
-u8 'N'  u8 'G'  u8 version (=3)  u8 type
+u8 'N'  u8 'G'  u8 version (=5)  u8 type
 ```
 
 Packets with the wrong magic are dropped silently.
@@ -66,8 +74,8 @@ Packets with the wrong magic are dropped silently.
 
 | Type | Direction | Name | Content |
 |---|---|---|---|
-| 0x01 | C→S | HELLO | `u8 platform, u32 game_version, u32 client_nonce, str name` |
-| 0x02 | S→C | WELCOME | `u32 client_nonce, u16 player_id, u32 session_token, u16 tick_rate, u16 max_players, str server_name` |
+| 0x01 | C→S | HELLO | `u8 platform, u32 game_version, u32 client_nonce, str name, key key_share`, zeros up to 1100 bytes |
+| 0x02 | S→C | WELCOME | `u32 client_nonce, u16 player_id, u32 session_token, u16 tick_rate, u16 max_players, str server_name, key key_share, key server_key, 16 bytes confirm` |
 | 0x03 | S→C | REJECT | `u32 client_nonce, u8 reason, str message` |
 | 0x10 | C→S | STATE | `u32 session_token, u32 seq, PlayerState` |
 | 0x11 | S→C | SNAPSHOT | `u32 server_tick, u8 count, count × (u16 player_id, PlayerState)` |
@@ -77,15 +85,48 @@ Packets with the wrong magic are dropped silently.
 | 0x30 | C→S | BYE | `u32 session_token` |
 | 0x31 | S→C | KICK | `u8 reason, str message` |
 | 0x40 | C→S | QUERY | `u32 nonce` |
-| 0x41 | S→C | INFO | `u32 nonce, u16 players, u16 max_players, u32 game_version, u8 platform_mask, str name, str description, u32 logo_size, sha256 logo, u16 resource_files, u32 download_size, u8 flags` |
+| 0x41 | S→C | INFO | `u32 nonce, u16 players, u16 max_players, u32 game_version, u8 platform_mask, str name, str description, u32 logo_size, sha256 logo, u16 resource_files, u32 download_size, u8 flags, key server_key` |
 | 0x42 | C→S | FETCH | `u32 session_token, u32 file_id, u32 offset, u8 count, padding…` |
 | 0x43 | S→C | CHUNK | `u32 file_id, u32 offset, u32 total, blob data (≤ 1024)` |
 | 0x50 | both | REL | `u32 session_token, u16 seq, Message` |
 | 0x51 | both | ACK | `u32 session_token, u16 next, u32 mask` |
+| 0x60 | both | SEALED | `u32 session_token, u64 counter`, encrypted packet, 16-byte tag (see Encryption) |
+
+(`key` = 32-byte X25519 public key.)
 
 `ROSTER.model`: the character model a server script chose for the player (`SetPlayerModel`), 0 = the client's default.
 
 `INFO.flags`: bit 0 = **modded server** (scripts, downloads). Without it the server is a **standard server**: everyone in one world, nothing to download. `logo_size` 0 = no logo.
+
+## Encryption
+
+From `WELCOME` on, everything between a client and the server is encrypted and protected against changes: chat, script events, account creation and login, admin passwords, positions. Only `HELLO`, `WELCOME`, `REJECT`, `QUERY`, `INFO` and the logo for the server list go in the clear.
+
+**Keys.** Each server has a long-term X25519 key (`server_key`, kept in `data_dir/server_key`, created on first start; its fingerprint is in the log). `HELLO` carries a one-time key of the client, `WELCOME` a one-time key of the server and the server's long-term key. Both sides compute
+
+```
+dh1 = X25519(one-time secret, the other's one-time key)
+dh2 = X25519(client's one-time secret, server_key)        (server: long-term secret × client key)
+prk = HMAC-SHA256(key "NGM5", dh1 ‖ dh2 ‖ client key_share ‖ server key_share ‖ server_key ‖ session_token u32 LE)
+c2s = HMAC(prk, "c2s")   s2c = HMAC(prk, "s2c")   confirm = HMAC(prk, "confirm")[0..16]
+```
+
+An all-zero `dh1` or `dh2` (a broken or hostile key) ends the handshake. The client checks `confirm` from `WELCOME`; only the holder of the long-term secret can produce it.
+
+**Who is the server?** The client remembers the key of every server it joined (`known_servers.txt`, like SSH). If a server shows up with a different key, the client stops and warns: someone may be in between – or the server was reinstalled without its `server_key`. The player accepts a new key only on purpose (menu: press the server again; `ngm-sim trust`). The fingerprint (first 16 bytes of SHA-256(server_key), as `xxxx:xxxx:…`) can be compared with the one in the server log.
+
+**SEALED packet.**
+
+```
+'N' 'G' 5 0x60 | u32 session_token | u64 counter | ChaCha20-Poly1305(packet) | tag[16]
+```
+
+- Key `c2s` from the client, `s2c` from the server. Nonce = `u32` direction (0 = client→server, 1 = server→client) ‖ `u64` counter, all LE; associated data = the first 16 bytes.
+- Inside is a complete packet of this protocol (with its own header), at most 1200 bytes.
+- Every sender counts from 0 and never repeats a counter. Receivers accept each counter once, also out of order within the last 64 (replays are dropped).
+- The server accepts from a session only `SEALED` packets from the session's address with the right token; plain session packets (`STATE`, `REL`, …) are dropped. Clients accept only `SEALED` packets after `WELCOME`.
+
+**What it does not hide:** that someone plays on a server, the server's name, packet sizes and timing.
 
 ## Reliable messages
 
@@ -136,7 +177,7 @@ A server with accounts (`accounts = true`, the default) sends `AUTH_CHALLENGE` r
 - **Log in** (`mode` 0): `proof = HMAC-SHA256(key, nonce ‖ session_token as u32 LE)`. The nonce is new per session, so a recorded login is useless.
 - **AUTH_RESULT status:** 0 OK (the player is in, named after the account), 1 wrong password, 2 unknown account, 3 name taken, 4 invalid name (3–24 letters, digits, `_`, `-`), 5 too many tries (5, then kicked), 6 banned, 7 not on the whitelist.
 - An account logged in a second time ends the first session.
-- Without encryption the one message that *creates* an account carries the key in the clear: a listener could log in as that account on this server (not learn the password). Use a password used nowhere else.
+- Account messages travel encrypted (see Encryption): a listener learns neither the key nor the password, and cannot log in as anyone.
 
 ## Script values
 
@@ -165,10 +206,11 @@ File id 0 is the server logo (PNG or JPEG, at most 256 KiB); ids 1 and up are fi
 ## Flow
 
 1. **Server list:** the client sends `QUERY` to every saved server and shows `INFO` (name, kind, description, players, ping, downloads); if `logo_size` > 0 and the logo is not in its cache, it loads it with padded `FETCH`es.
-2. **Join:** the client sends `HELLO` (every 500 ms, at most 10 times) until a `WELCOME` or `REJECT` with the same `client_nonce` arrives. A repeated `HELLO` from the same address with the same nonce gets the same `WELCOME` (in case the first one was lost).
+2. **Join:** the client sends `HELLO` (every 500 ms, at most 10 times, always with the same one-time key) until a `WELCOME` or `REJECT` with the same `client_nonce` arrives. A repeated `HELLO` from the same address with the same nonce gets the same `WELCOME` (in case the first one was lost). `HELLO` must be padded to 1100 bytes: the server answers it with `WELCOME` and the first reliable messages, and must not send more than it received to a possibly faked address. From here on everything is `SEALED`.
 3. **After WELCOME** the server sends, reliably: `SERVER_INFO`, then – with accounts – `AUTH_CHALLENGE` and waits for the login; then one `FILE_ENTRY` per file (none on a standard server), `FILES_END`. The client downloads what is not in its cache and answers `FILES_READY` – then scripts see the player as joined (`playerJoining`). When a resource is restarted, a new manifest (new file ids) follows.
 4. **In game:** the client sends `STATE` with a rising `seq` (30/s). The server drops `STATE` with a wrong token, a `seq` ≤ the last one, or invalid values.
-   At `tick_rate` (default 30) the server sends each client a `SNAPSHOT` with the **other** players whose state changed since the last one sent to that client, and every second all of them (at most 22 entries per packet, several packets possible). A client never goes back to an older `server_tick` for a player (UDP may reorder).
+   At `tick_rate` (default 30) the server sends each client a `SNAPSHOT` with the **other** players whose state changed since the last one sent to that client, and every second all of them (at most 18 entries per packet, several packets possible). A client never goes back to an older `server_tick` for a player (UDP may reorder).
+   **View distance:** players within `near_distance` (default 300 m) of the receiver come every tick, those up to `stream_distance` (default 1500 m) every `far_every`-th tick (default 4), farther ones not at all – they disappear for that client after 5 s and come back when they are close again. `stream_distance = 0` turns this off.
 5. **Player list:** `ROSTER` goes to everyone on each join, on a model change and every 2 s (at most 16 entries per packet). The list is **additive**; players disappear with `PLAYER_LEFT` (reliable) or when they were in no `SNAPSHOT` for 5 s.
 6. **Keep alive:** a client without a valid packet for 10 s is removed (`PLAYER_LEFT`, reason 1). `PING`/`PONG` measure latency and serve as a sign of life.
 7. **Leave:** `BYE`. The server removes the player and sends `PLAYER_LEFT` (reason 0). `KICK` (sent twice) ends a session from the server side.
@@ -197,9 +239,15 @@ File id 0 is the server logo (PNG or JPEG, at most 256 KiB); ids 1 and up are fi
 ### Limits
 
 - Name: 1–32 bytes UTF-8, no control characters. Chat: 1–255 bytes, no control characters, at most `chat_per_10s` (default 10) per player.
-- Coordinates: |x|, |y|, |z| < 100 000; speed |v| < 1 000.
+- Coordinates: |x|, |y|, |z| < 100 000; speed |v| < 1 000; health, armour, vehicle condition 0–100 or 255.
 - `game_version = 0` on the server means "any game version allowed".
 - Files: at most 64 MiB each, `max_download_mb` (default 512) in all.
+
+## Changes from version 4
+
+- Encryption: `HELLO` and `WELCOME` carry keys, `HELLO` is padded to 1100 bytes, `SEALED` (0x60) carries every packet of a session, `INFO` carries the server's key.
+- `PlayerState` grew from 48 to 61 bytes (weapon, health, armour, aim, vehicle lights/siren/condition, more flags); `SNAPSHOT` holds at most 18 entries.
+- The server sends far players less often and very far ones not at all.
 
 ## Changes from version 3
 

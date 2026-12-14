@@ -11,6 +11,13 @@ fn st(x: f32) -> PlayerState {
         seat: -1,
         pitch: 0.25,
         roll: -0.5,
+        weapon: 0xA2719263,
+        health: 80,
+        armour: UNKNOWN_U8,
+        aim_pitch: -0.125,
+        vehicle_flags: VEH_ENGINE_ON | VEH_LIGHTS,
+        vehicle_body: 55,
+        vehicle_engine: 100,
     }
 }
 
@@ -76,6 +83,8 @@ fn all_packets() -> Vec<Packet> {
             game_version: 7,
             client_nonce: 42,
             name: "Lucia".into(),
+            key_share: [0x5A; 32],
+            padding: 1000,
         },
         Packet::Welcome {
             client_nonce: 42,
@@ -84,6 +93,9 @@ fn all_packets() -> Vec<Packet> {
             tick_rate: 30,
             max_players: 32,
             server_name: "Test".into(),
+            key_share: [1; 32],
+            server_key: [2; 32],
+            confirm: [3; 16],
         },
         Packet::Reject {
             client_nonce: 1,
@@ -140,6 +152,7 @@ fn all_packets() -> Vec<Packet> {
             resource_files: 2,
             download_size: 12345,
             flags: SERVER_FLAG_MODDED,
+            server_key: [0xC4; 32],
         },
         Packet::Fetch {
             session_token: 0,
@@ -195,7 +208,11 @@ fn truncated_packets_fail_cleanly() {
             continue; // the padding has no length: a shorter FETCH has less padding
         }
         let bytes = p.encode().unwrap();
-        for len in 0..bytes.len() {
+        let end = match &p {
+            Packet::Hello { padding, .. } => bytes.len() - padding, // same for HELLO
+            _ => bytes.len(),
+        };
+        for len in 0..end {
             assert!(Packet::decode(&bytes[..len]).is_err(), "{p:?} len {len}");
         }
     }
@@ -224,7 +241,7 @@ fn rejects_trailing_bad_magic_and_version() {
         Err(DecodeError::VersionMismatch(9))
     );
     assert_eq!(
-        Packet::decode(b"NG\x04\x99"),
+        Packet::decode(b"NG\x05\x99"),
         Err(DecodeError::UnknownType(0x99))
     );
     // a NUL inside a string is refused (the C side could not represent it)
@@ -248,13 +265,20 @@ fn wire_layout_is_stable() {
         game_version: 0x01020304,
         client_nonce: 0xAABBCCDD,
         name: "ab".into(),
+        key_share: [0x5A; 32],
+        padding: 3,
     }
     .encode()
     .unwrap();
     assert_eq!(
-        b,
-        [b'N', b'G', 4, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
+        b[..16],
+        [b'N', b'G', 5, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
     );
+    assert_eq!(b[16..48], [0x5A; 32]);
+    assert_eq!(b[48..], [0, 0, 0]);
+    let mut bad = b.clone();
+    bad[49] = 1; // padding must be zeros
+    assert_eq!(Packet::decode(&bad), Err(DecodeError::TrailingBytes));
     let s = Packet::State {
         session_token: 1,
         seq: 2,
@@ -265,11 +289,17 @@ fn wire_layout_is_stable() {
     assert_eq!(s.len(), HEADER_LEN + 8 + PlayerState::WIRE_LEN);
     // Vehicle block (same bytes in the C test): model, owner, seat, pitch, roll.
     assert_eq!(
-        s[s.len() - 19..],
+        s[s.len() - 32..s.len() - 13],
         [
             0x92, 0x70, 0x9F, 0x7E, 0xC3, 0xDB, 0x57, 0x1A, 7, 0, 0xFF, 0x00, 0x00, 0x80, 0x3E,
             0x00, 0x00, 0x00, 0xBF
         ]
+    );
+    // Protocol 5 tail (same bytes in the C test): weapon, health, armour,
+    // aim pitch, vehicle flags, body, engine.
+    assert_eq!(
+        s[s.len() - 13..],
+        [0x63, 0x92, 0x71, 0xA2, 80, 255, 0x00, 0x00, 0x00, 0xBE, 0x03, 55, 100]
     );
     // A reliable chat message (same bytes in the C test).
     let r = Packet::Rel {
@@ -285,7 +315,7 @@ fn wire_layout_is_stable() {
     .unwrap();
     assert_eq!(
         r,
-        [b'N', b'G', 4, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, b'h', b'i']
+        [b'N', b'G', 5, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, b'h', b'i']
     );
     let a = Packet::Ack {
         session_token: 1,
@@ -294,7 +324,7 @@ fn wire_layout_is_stable() {
     }
     .encode()
     .unwrap();
-    assert_eq!(a, [b'N', b'G', 4, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0]);
+    assert_eq!(a, [b'N', b'G', 5, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0]);
 }
 
 #[test]

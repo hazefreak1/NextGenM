@@ -38,6 +38,8 @@
 - **State is unreliable on purpose**: STATE/SNAPSHOT are sent 30 times a second; a lost one is replaced by the next. Between full rounds (every second) the server sends only players whose state changed. Clients never go back to an older snapshot.
 - **Everything that must arrive is reliable**: chat, script events, players leaving, the file list. Numbered messages, acknowledgements with a 32-bit selective mask, repeats with a timeout from the measured round trip, in-order delivery (`protocol/src/reliable.rs`, the same logic in `ngm_client.c`).
 - **Files** are pulled in 1 KiB chunks, up to 256 in flight; each missing chunk is asked for again on its own once overdue. The server paces each player (`download_rate_kb`) with a queue instead of dropping. CI downloads through a proxy that loses 20 % of all packets.
+- **View distance**: players close to each other get every update, those farther away every 4th, very far ones none (`stream_distance`, `near_distance`, `far_every`), so a full server does not send everyone to everyone 30 times a second.
+- **Encryption layer** (`server/src/secure.rs`): between the socket and the lobby. It finishes the key exchange when the lobby answers a HELLO, decrypts and checks every incoming packet of a session (and drops plain ones), and seals everything going out. The lobby itself only sees plain packets – its tests did not change.
 - **Bigger socket buffers** (server 4 MiB, client 1 MiB) and the server takes every waiting datagram before it answers, so bursts are queued, not dropped.
 
 ## Crossplay – what is left to do
@@ -65,7 +67,8 @@ For real crossplay all platforms must run **the same game content** (same coordi
 - Logo downloads without a session must be padded to 1100 bytes: the answer is never bigger than the request (no amplification).
 - Files are checked with SHA-256 on the client; resource paths cannot leave the resource folder.
 - Chat is rate limited (`chat_per_10s`); clients can only trigger script events registered with `RegisterNetEvent`.
-- Session tokens protect against forged senders but are no encryption. Accounts and an economy are planned with an encrypted session.
+- **Encrypted sessions** (protocol 5): X25519 key exchange in HELLO/WELCOME, then ChaCha20-Poly1305 for every packet, with per-direction keys, counters and a replay window. The server proves its identity with a long-term key that clients pin on first join (like SSH) and warn about if it changes. HELLO must be padded to 1100 bytes, so the handshake cannot be used for amplification. The same crypto is in Rust (`protocol/src/secure.rs`, RustCrypto) and C (`client/core/src/ngm_crypto.c`, small portable code for the console); both are tested against the RFC 7748/8439 vectors and against each other with fixed bytes.
+- Not hidden: who plays on which server, the server's name, packet sizes and timing.
 
 ## Roadmap
 
@@ -73,7 +76,7 @@ For real crossplay all platforms must run **the same game content** (same coordi
 2. ✅ PS5 hooks for one game build; other players walk with the game's animation; delete; game restart.
 3. ✅ Vehicles (see others drive, ride along).
 4. ✅ Server scripts (Lua resources as in FiveM), chat, console commands, downloads, logo, standard/modded servers (v2.0).
-5. **Online Mode** menu entry in game, chat box, on-screen notices; more states (jump, aim).
+5. **Online Mode** menu entry in game, chat box, on-screen notices. More states: ✅ in the protocol, server and scripts; on the PS5 they still need the game's addresses (health, weapon, aiming, vehicle lights).
 6. ✅ Client Lua on every client (v2.0). Next: research into GTA VI's asset streaming for new models/textures.
 7. Xbox and PC ports → crossplay.
-8. Encrypted sessions, accounts, bans, server browser (master server).
+8. ✅ Encrypted sessions, accounts, bans. Next: server browser (master server).

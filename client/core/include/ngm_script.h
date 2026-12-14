@@ -32,6 +32,8 @@ typedef struct ngm_script_env {
     const char *(*player_name)(void *user, uint16_t id);
     /* A chat line / "/command" to the server (ExecuteCommand without a local command). */
     int (*send_chat)(void *user, const char *text);
+    /* Last known state of a player id (also our own); 0 if unknown. */
+    int (*player_state)(void *user, uint16_t id, ngm_player_state *out);
 } ngm_script_env;
 
 #define NGM_SCRIPT_MAX_RESOURCES 32

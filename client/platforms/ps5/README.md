@@ -55,6 +55,7 @@ In `/data/nextgenm/`:
 | `chat.txt` | put lines here (e.g. over FTP): each is sent as chat or `/command`, then the file is removed |
 | `account.txt` | account name (line 1) and password (line 2): logs in, or creates the account the first time (until the menu's account screen is drawn in game) |
 | `accounts.txt` | remembered logins, one per server: a key derived from the password, never the password |
+| `known_servers.txt` | keys of servers joined before (one per server). If a server's key changes you get a warning instead of a connection; delete its line (or press the server again in the menu) only if the server owner confirms the new key |
 | `cache/` | files of modded servers and server logos, named by their SHA-256 (safe to delete) |
 
 ## Still missing

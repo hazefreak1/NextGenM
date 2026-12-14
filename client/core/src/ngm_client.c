@@ -1,3 +1,4 @@
+#include "ngm_crypto.h"
 #include "ngm_client.h"
 #include "ngm_net.h"
 #include "ngm_script.h"
@@ -86,7 +87,6 @@ struct ngm_client {
     uint64_t last_hello_ms, last_state_ms, last_ping_ms, last_ping_sent_ms, last_rx_ms;
     int ping_ms;
     float srtt_ms;
-    uint32_t rng;
 
     /* reliable channel */
     rel_out out[REL_OUT_SLOTS];
@@ -121,15 +121,16 @@ struct ngm_client {
     uint32_t account_id;
     char account_name[NGM_MAX_STR + 1];
 
+    /* encryption (protocol 5) */
+    uint8_t my_secret[32], my_share[32]; /* one-time key of this connection */
+    uint8_t key_c2s[32], key_s2c[32], server_key[32];
+    int secure;                          /* keys set: everything goes sealed */
+    int key_changed;                     /* last join stopped: the server's key changed */
+    uint64_t send_counter, rx_top, rx_seen;
+    int rx_any;
+
     remote remotes[NGM_MAX_REMOTE_PLAYERS];
 };
-
-static uint32_t next_rand(ngm_client *c) {
-    /* xorshift32 – only used for nonces, not for security. */
-    uint32_t x = c->rng ? c->rng : 0x9E3779B9u;
-    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-    return c->rng = x;
-}
 
 /* Copies at most cap-1 bytes (truncating). */
 static void copy_str(char *dst, size_t cap, const char *src) {
@@ -147,8 +148,105 @@ static void set_error(ngm_client *c, const char *msg) {
     snprintf(c->error, sizeof(c->error), "%s", msg);
 }
 
+/* ------------------------------------------------------------ encryption
+ * Protocol 5 (docs/PROTOCOL.md, "Encryption"): after WELCOME every packet
+ * travels inside a SEALED packet, ChaCha20-Poly1305 with per-session keys. */
+
 static void send_raw(ngm_client *c, const uint8_t *buf, int len) {
-    if (len > 0) ngm_net_send(c->sock, &c->server, buf, (size_t)len);
+    uint8_t sealed[NGM_MAX_DATAGRAM];
+    if (len <= 0) return;
+    if (!c->secure) {
+        ngm_net_send(c->sock, &c->server, buf, (size_t)len);
+        return;
+    }
+    if (len > NGM_MAX_PACKET) return;
+    ngm_session_seal(sealed, c->key_c2s, 0, c->token, c->send_counter++, buf, (size_t)len);
+    ngm_net_send(c->sock, &c->server, sealed, (size_t)len + NGM_SEALED_OVERHEAD);
+}
+
+/* Opens a SEALED packet from the server into out. Returns the inner length,
+   or -1 (not ours, changed on the way, or a replay). */
+static int open_sealed(ngm_client *c, const uint8_t *buf, int n, uint8_t *out) {
+    uint64_t counter = 0, back;
+    int len;
+    if (n < NGM_SEALED_OVERHEAD || buf[3] != NGM_PKT_SEALED) return -1;
+    if (buf[4] != (uint8_t)c->token || buf[5] != (uint8_t)(c->token >> 8) || buf[6] != (uint8_t)(c->token >> 16) ||
+        buf[7] != (uint8_t)(c->token >> 24))
+        return -1;
+    len = ngm_session_open(out, c->key_s2c, 1, buf, (size_t)n, &counter);
+    if (len < 0) return -1;
+    /* replay window: the last 64 counters, each accepted once */
+    if (!c->rx_any) {
+        c->rx_any = 1;
+        c->rx_top = counter;
+        c->rx_seen = 1;
+    } else if (counter > c->rx_top) {
+        back = counter - c->rx_top;
+        c->rx_seen = back >= 64 ? 1 : (c->rx_seen << back) | 1;
+        c->rx_top = counter;
+    } else {
+        back = c->rx_top - counter;
+        if (back >= 64 || (c->rx_seen >> back) & 1u) return -1;
+        c->rx_seen |= (uint64_t)1 << back;
+    }
+    return len;
+}
+
+/* Session keys from WELCOME. Returns 0, or -1 if they do not confirm. */
+static int derive_keys(ngm_client *c, const uint8_t share[32], const uint8_t server_key[32], uint32_t token,
+                       const uint8_t confirm[NGM_CONFIRM_LEN]) {
+    if (ngm_session_keys(c->my_secret, share, server_key, token, confirm, c->key_c2s, c->key_s2c) != 0) return -1;
+    memcpy(c->server_key, server_key, 32);
+    return 0;
+}
+
+static void wipe_keys(ngm_client *c) {
+    memset(c->my_secret, 0, sizeof(c->my_secret));
+    memset(c->key_c2s, 0, sizeof(c->key_c2s));
+    memset(c->key_s2c, 0, sizeof(c->key_s2c));
+    c->secure = 0;
+    c->send_counter = c->rx_top = c->rx_seen = 0;
+    c->rx_any = 0;
+}
+
+/* Known server keys: "<host>:<port> <key hex>" per line.
+   Returns 1 = known and the same, 0 = new (now stored), -1 = changed. */
+static int pin_check(const ngm_client_config *cfg, const char *host, uint16_t port, const uint8_t key[32], int replace) {
+    char where[300], line[400], w[300], hexkey[80], tmp[220];
+    uint8_t known[32];
+    int result = 0, i;
+    FILE *f, *out;
+    if (!cfg->known_servers_file[0]) return 1;
+    snprintf(where, sizeof(where), "%s:%u", host, (unsigned)port);
+    if (!replace && (f = fopen(cfg->known_servers_file, "r")) != NULL) {
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "%299s %79s", w, hexkey) != 2 || strcmp(w, where) || strlen(hexkey) != 64) continue;
+            for (i = 0; i < 32; i++) {
+                unsigned v;
+                if (sscanf(hexkey + 2 * i, "%2x", &v) != 1) break;
+                known[i] = (uint8_t)v;
+            }
+            if (i == 32) result = memcmp(known, key, 32) ? -1 : 1;
+        }
+        fclose(f);
+        if (result) return result;
+    }
+    /* add (or replace) the entry */
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->known_servers_file);
+    if (!(out = fopen(tmp, "w"))) return 0;
+    if ((f = fopen(cfg->known_servers_file, "r")) != NULL) {
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "%299s", w) == 1 && strcmp(w, where)) fputs(line, out);
+        fclose(f);
+    }
+    fputs(where, out);
+    fputc(' ', out);
+    for (i = 0; i < 32; i++) fprintf(out, "%02x", key[i]);
+    fputc('\n', out);
+    fclose(out);
+    remove(cfg->known_servers_file);
+    rename(tmp, cfg->known_servers_file);
+    return 0;
 }
 
 static void despawn_all(ngm_client *c) {
@@ -182,6 +280,7 @@ static void close_session(ngm_client *c, const char *reason) {
     ngm_net_close(c->sock);
     c->sock = NGM_SOCK_INVALID;
     c->state = NGM_CONN_DISCONNECTED;
+    wipe_keys(c);
     c->ping_ms = -1;
     c->auth = NGM_AUTH_NONE;
     memset(c->pending_key, 0, sizeof(c->pending_key));
@@ -204,7 +303,6 @@ ngm_client *ngm_client_create(const ngm_client_config *cfg, const ngm_game_api *
     c->sock = NGM_SOCK_INVALID;
     c->ping_ms = -1;
     c->cur = -1;
-    c->rng = (uint32_t)(uintptr_t)c ^ 0xA5A5F00Du;
     return c;
 }
 
@@ -232,8 +330,16 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
         set_error(c, "Network not available");
         return rc;
     }
-    c->rng ^= (uint32_t)now_ms * 2654435761u;
-    c->nonce = next_rand(c);
+    wipe_keys(c);
+    c->key_changed = 0;
+    if (ngm_random(c->my_secret, sizeof(c->my_secret)) != 0 || ngm_random(&c->nonce, sizeof(c->nonce)) != 0) {
+        ngm_net_close(c->sock);
+        c->sock = NGM_SOCK_INVALID;
+        set_error(c, "No secure random numbers available");
+        return NGM_ERR_IO;
+    }
+    ngm_x25519_base(c->my_share, c->my_secret);
+    memset(c->server_key, 0, sizeof(c->server_key));
     c->token = 0;
     c->seq = 0;
     c->hello_tries = 0;
@@ -784,6 +890,21 @@ static const char *env_player_name(void *u, uint16_t id) {
     return NULL;
 }
 
+static int env_player_state(void *u, uint16_t id, ngm_player_state *out) {
+    ngm_client *c = (ngm_client *)u;
+    int i;
+    if (id == c->player_id) {
+        ngm_state_init(out);
+        return c->game.get_local_state && c->game.get_local_state(c->game.user, out);
+    }
+    for (i = 0; i < NGM_MAX_REMOTE_PLAYERS; i++)
+        if (c->remotes[i].used && c->remotes[i].has_state && c->remotes[i].id == id) {
+            *out = c->remotes[i].state;
+            return 1;
+        }
+    return 0;
+}
+
 /* All files are there: run the resources' client scripts, in manifest order. */
 static void scripts_start(ngm_client *c) {
     ngm_script_env env;
@@ -798,6 +919,7 @@ static void scripts_start(ngm_client *c) {
     env.server_id = env_server_id;
     env.players = env_players;
     env.player_name = env_player_name;
+    env.player_state = env_player_state;
     env.send_chat = env_send_chat;
     c->scripts = ngm_script_create(&c->game, &env);
     if (!c->scripts) return;
@@ -1000,6 +1122,20 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
     switch (p->type) {
     case NGM_PKT_WELCOME:
         if (c->state == NGM_CONN_CONNECTING && p->u.welcome.client_nonce == c->nonce) {
+            int pin;
+            if (derive_keys(c, p->u.welcome.key_share, p->u.welcome.server_key, p->u.welcome.session_token,
+                            p->u.welcome.confirm) != 0)
+                break; /* not from the real server (or broken): wait for the right one */
+            pin = pin_check(&c->cfg, c->host, c->port, p->u.welcome.server_key, 0);
+            if (pin < 0) {
+                char fp[40];
+                c->key_changed = 1;
+                ngm_key_fingerprint(p->u.welcome.server_key, fp);
+                snprintf(msg, sizeof(msg), "WARNING: the server's key changed (now %.19s...). Someone may be in between. Ask the server owner.", fp);
+                close_session(c, msg);
+                break;
+            }
+            c->secure = 1;
             c->state = NGM_CONN_CONNECTED;
             c->player_id = p->u.welcome.player_id;
             c->token = p->u.welcome.session_token;
@@ -1082,7 +1218,7 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
 /* ------------------------------------------------------------ update */
 
 void ngm_client_update(ngm_client *c, uint64_t now_ms) {
-    uint8_t buf[NGM_MAX_PACKET + 1];
+    uint8_t buf[NGM_MAX_DATAGRAM + 1], inner[NGM_MAX_PACKET];
     ngm_addr from;
     ngm_packet *pkt;
     int n, i;
@@ -1094,8 +1230,20 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
     while (c->state != NGM_CONN_DISCONNECTED && (n = ngm_net_recv(c->sock, buf, sizeof(buf), &from)) > 0) {
         uint8_t peer_version = 0;
         int rc;
-        if (!ngm_addr_equal(&from, &c->server) || n > NGM_MAX_PACKET) continue;
-        rc = ngm_decode(buf, (size_t)n, pkt, &peer_version);
+        if (!ngm_addr_equal(&from, &c->server) || n > NGM_MAX_DATAGRAM) continue;
+        if (c->secure) {
+            /* after WELCOME only sealed packets of this session count */
+            if (n < NGM_HEADER_LEN || buf[2] != NGM_PROTOCOL_VERSION) continue;
+            n = open_sealed(c, buf, n, inner);
+            if (n < 0) continue;
+            rc = ngm_decode(inner, (size_t)n, pkt, &peer_version);
+            if (rc == NGM_OK && (pkt->type == NGM_PKT_WELCOME || pkt->type == NGM_PKT_SEALED)) continue;
+        } else {
+            if (n > NGM_MAX_PACKET) continue;
+            rc = ngm_decode(buf, (size_t)n, pkt, &peer_version);
+            /* before WELCOME: only the handshake answers */
+            if (rc == NGM_OK && pkt->type != NGM_PKT_WELCOME && pkt->type != NGM_PKT_REJECT) continue;
+        }
         if (rc == NGM_ERR_VERSION && c->state == NGM_CONN_CONNECTING) {
             char msg[96];
             snprintf(msg, sizeof(msg), "Protocol version mismatch (server v%u, mod v%u)", peer_version, NGM_PROTOCOL_VERSION);
@@ -1115,7 +1263,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
                 close_session(c, "Server does not answer");
                 return;
             }
-            n = ngm_encode_hello(buf, sizeof(buf), c->cfg.platform, c->cfg.game_version, c->nonce, c->cfg.name);
+            n = ngm_encode_hello(buf, sizeof(buf), c->cfg.platform, c->cfg.game_version, c->nonce, c->cfg.name, c->my_share);
             send_raw(c, buf, n);
             c->hello_tries++;
             c->last_hello_ms = now_ms;
@@ -1134,7 +1282,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
     }
     if (now_ms - c->last_state_ms >= 1000u / c->cfg.send_rate_hz) {
         ngm_player_state s;
-        memset(&s, 0, sizeof(s));
+        ngm_state_init(&s);
         if (c->game.get_local_state && c->game.get_local_state(c->game.user, &s) && ngm_state_is_valid(&s)) {
             n = ngm_encode_state(buf, sizeof(buf), c->token, ++c->seq, &s);
             send_raw(c, buf, n);
@@ -1166,6 +1314,42 @@ void ngm_client_keepalive(ngm_client *c, uint64_t now_ms) {
 }
 
 /* ------------------------------------------------------------ getters */
+
+void ngm_client_server_fingerprint(const ngm_client *c, char *out, size_t cap) {
+    char fp[40];
+    if (!out || !cap) return;
+    out[0] = 0;
+    if (!c || !c->secure) return;
+    ngm_key_fingerprint(c->server_key, fp);
+    snprintf(out, cap, "%s", fp);
+}
+
+int ngm_client_trust_new_key(const ngm_client_config *cfg, const char *host, uint16_t port) {
+    /* Forget the stored key; the next join stores the new one. */
+    char where[300], line[400], w[300], tmp[220];
+    FILE *in, *out;
+    if (!cfg || !host || !cfg->known_servers_file[0]) return NGM_ERR_ARG;
+    snprintf(where, sizeof(where), "%s:%u", host, (unsigned)(port ? port : NGM_DEFAULT_PORT));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->known_servers_file);
+    if (!(in = fopen(cfg->known_servers_file, "r"))) return NGM_OK;
+    if (!(out = fopen(tmp, "w"))) {
+        fclose(in);
+        return NGM_ERR_IO;
+    }
+    while (fgets(line, sizeof(line), in))
+        if (sscanf(line, "%299s", w) == 1 && strcmp(w, where)) fputs(line, out);
+    fclose(in);
+    fclose(out);
+    remove(cfg->known_servers_file);
+    rename(tmp, cfg->known_servers_file);
+    return NGM_OK;
+}
+
+void ngm_client_config_of(const ngm_client *c, ngm_client_config *out) {
+    if (c && out) *out = c->cfg;
+}
+
+int ngm_client_key_changed(const ngm_client *c) { return c ? c->key_changed : 0; }
 
 ngm_conn_state ngm_client_state(const ngm_client *c) { return c ? c->state : NGM_CONN_DISCONNECTED; }
 const char *ngm_client_last_error(const ngm_client *c) { return c ? c->error : ""; }

@@ -34,5 +34,7 @@ RUN if [ "$NGM_MODE" = "modded" ]; then \
  && chown -R nextgenm /var/lib/nextgenm
 USER nextgenm
 WORKDIR /var/lib/nextgenm
+# accounts, bans and the server key (keep them: -v nextgenm-data:/var/lib/nextgenm)
+VOLUME /var/lib/nextgenm
 EXPOSE 27450/udp
 ENTRYPOINT ["ngm-server", "--config", "/etc/nextgenm/server.toml"]

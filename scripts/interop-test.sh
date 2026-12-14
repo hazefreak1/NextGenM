@@ -101,7 +101,54 @@ sleep 0.5
   --chat "eins" --chat "zwei" --chat "drei" > "$LOG/mc.log" 2>&1 || fail "download through 20 % loss"
 "$SIM" join "127.0.0.1:27498" Witness --seconds 3 > /dev/null 2>&1 || true
 
-for f in query.log a.log b.log menu.log wrongpw.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log; do
+# ------------------------------------------------------------ 4. encryption and sync
+# Everything after joining is encrypted: a password, a chat line and an
+# admin password must not appear in what goes over the wire.
+printf 'port = 27496\nname = "CI Secure"\nadmin_password = "geheim-admin-77"\ndata_dir = "%s"\n' "$LOG/secure-data" > "$LOG/secure.toml"
+"$SERVER" --config "$LOG/secure.toml" > "$LOG/secure.log" 2>&1 &
+SECURE=$!; PIDS+=("$SECURE")
+python3 "$ROOT/scripts/lossy_proxy.py" 27495 27496 0 14 "$LOG/wire.bin" > "$LOG/proxy2.log" &
+PIDS+=($!)
+sleep 1
+"$SIM" join "127.0.0.1:27495" Lucia --seconds 9 --expect 1 --known "$LOG/known.txt" --password "sehr-geheim-99" \
+  --chat "streng vertraulich 4711" --chat "/login geheim-admin-77" > "$LOG/s1.log" 2>&1 & S1=$!
+"$SIM" join "127.0.0.1:27495" Jason --seconds 9 --expect 1 --known "$LOG/known.txt" --weapon A2719263 --car 1A57DBC37E9F7092 \
+  > "$LOG/s2.log" 2>&1 & S2=$!
+wait "$S1" || fail "Lucia (encrypted)"
+wait "$S2" || fail "Jason (encrypted)"
+sleep 0.5
+grep -q "You are an admin now" "$LOG/s1.log" || fail "admin login over the encrypted connection"
+grep -q "streng vertraulich 4711" "$LOG/s2.log" || fail "chat did not arrive encrypted"
+[ -s "$LOG/wire.bin" ] || fail "nothing recorded on the wire"
+for secret in "sehr-geheim-99" "streng vertraulich" "geheim-admin-77" "CI Secure"; do
+  if grep -aq "$secret" "$LOG/wire.bin"; then
+    # the server name is public (server list, WELCOME); the rest must not be
+    [ "$secret" = "CI Secure" ] || fail "'$secret' readable on the wire"
+  elif [ "$secret" = "CI Secure" ]; then fail "test broken: the public server name should be visible"; fi
+done
+# the key the clients pinned is the server's
+FP=$(grep -o 'fingerprint=[0-9a-f:]*' "$LOG/secure.log" | head -1 | cut -d= -f2)
+[ -n "$FP" ] || fail "server did not log its key fingerprint"
+grep -q "Encrypted: server key $FP" "$LOG/s1.log" || fail "client fingerprint differs from the server's"
+[ "$(wc -l < "$LOG/known.txt")" = 1 ] || fail "known_servers file should have one line"
+# more sync: Lucia sees Jason's weapon, health and car lights
+grep -q "Jason health 100 armour 0 weapon A2719263.* lights" "$LOG/s1.log" || fail "weapon/health/vehicle state not synced"
+# a new server key (reinstall or someone in between) is refused until trusted
+"$SIM" join "127.0.0.1:27496" Lucia --seconds 2 --known "$LOG/known.txt" --password "sehr-geheim-99" > /dev/null 2>&1 \
+  || fail "direct join"
+kill "$SECURE"; wait "$SECURE" 2>/dev/null || true
+rm "$LOG/secure-data/server_key"
+"$SERVER" --config "$LOG/secure.toml" > "$LOG/secure2.log" 2>&1 &
+PIDS+=($!)
+sleep 1
+"$SIM" join "127.0.0.1:27496" Lucia --seconds 3 --known "$LOG/known.txt" --password "sehr-geheim-99" > "$LOG/s3.log" 2>&1 \
+  && fail "a changed server key was accepted"
+grep -q "server's key changed" "$LOG/s3.log" || fail "no warning about the changed key"
+"$SIM" trust "127.0.0.1:27496" --known "$LOG/known.txt" > /dev/null || fail "trust"
+"$SIM" join "127.0.0.1:27496" Lucia --seconds 3 --known "$LOG/known.txt" --password "sehr-geheim-99" > "$LOG/s4.log" 2>&1 \
+  || fail "join after trusting the new key"
+
+for f in query.log a.log b.log menu.log wrongpw.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log s1.log s2.log s3.log secure.log; do
   echo "==== $f"; grep -v '^\[update' "$LOG/$f" || true
 done
 [ $rc -eq 0 ] && echo "Interop test passed"

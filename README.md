@@ -24,13 +24,15 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 
 | Part | Status |
 |---|---|
-| Network protocol v3 (UDP, platform neutral, reliable messages, file transfer) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
+| Network protocol v5 (UDP, platform neutral, reliable messages, file transfer, **encrypted**) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
 | Server `ngm-server` (Rust): lobby, position relay, server list, timeouts, chat, console | ✅ done, tested |
 | Server: **standard** and **modded** mode, name, description, **logo** | ✅ done, tested |
 | Server: **Lua resources** like FiveM (fxmanifest, events, commands, threads, convars, files) | ✅ done, tested ([docs/SCRIPTING.md](docs/SCRIPTING.md)) |
 | **Downloads** of resource files: SHA-256 checked, cached, speed limit, works with packet loss | ✅ done, tested (20 % loss in CI) |
 | **Client scripts** (Lua 5.4, sandboxed) run on every client, use downloaded files (`LoadResourceFile`) | ✅ done, tested (desktop + CI), built into the PS5 payload |
 | **Accounts** on both server kinds: log in / create once before joining, fixed account ids for save games, password never sent | ✅ done, tested (CI); account screen in the menu logic, PS5: `account.txt` until the menu is drawn in game |
+| **Encryption**: everything after joining (X25519 + ChaCha20-Poly1305), server key remembered like SSH, warning if it changes | ✅ done, tested (CI checks that passwords and chat are unreadable on the wire) |
+| **More sync**: weapon, health, armour, aiming/shooting/crouching/dead, vehicle lights/siren/condition, view distance for many players, script functions and events for all of it | ✅ server, protocol, client core and scripts done, tested; PS5: jumping (from movement) only – the game addresses of the rest are still unknown |
 | **Admins, bans, whitelist**: `/login`, `kick`/`ban`/`unban`/`bans`/`whitelist` in chat and console, kept on disk | ✅ done, tested (CI) |
 | Scripting: `exports`, KVP store, hot reload, client commands, `BanPlayer`, `ExecuteCommand` | ✅ done, tested |
 | Install on Ubuntu (systemd) – one script per server kind, Docker | ✅ |
@@ -88,12 +90,14 @@ journalctl -u nextgenm -f               # logs
 
 Server at home behind a router: forward **UDP 27450**.
 
+Encryption needs nothing to set up. On the first start the server creates its key (`/var/lib/nextgenm/server_key`) and logs its fingerprint. Players remember it on their first join. Keep that file when you move or reinstall the server: with a new key, every player gets a warning that the key changed (which is also what a man in the middle would cause).
+
 **Docker:**
 
 ```sh
 docker build -t nextgenm .                                          # standard
 docker build -t nextgenm-modded --build-arg NGM_MODE=modded .       # modded
-docker run -d --name nextgenm -p 27450:27450/udp nextgenm
+docker run -d --name nextgenm -p 27450:27450/udp -v nextgenm-data:/var/lib/nextgenm nextgenm
 ```
 
 **By hand:**

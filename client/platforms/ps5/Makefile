@@ -22,7 +22,7 @@ CORE := ../../core
 SRCS := main.c game_ps5.c gta6_ped.c \
         $(CORE)/src/ngm_protocol.c $(CORE)/src/ngm_net.c $(CORE)/src/ngm_client.c \
         $(CORE)/src/ngm_serverlist.c $(CORE)/src/ngm_menu.c $(CORE)/src/ngm_loco.c \
-        $(CORE)/src/ngm_drive.c $(CORE)/src/ngm_sha256.c $(CORE)/src/ngm_value.c $(CORE)/src/ngm_script.c
+        $(CORE)/src/ngm_drive.c $(CORE)/src/ngm_sha256.c $(CORE)/src/ngm_value.c $(CORE)/src/ngm_script.c $(CORE)/src/ngm_crypto.c
 LUA := $(wildcard ../../vendor/lua/*.c)
 LUA_OBJS := $(patsubst ../../vendor/lua/%.c,lua/%.o,$(LUA))
 

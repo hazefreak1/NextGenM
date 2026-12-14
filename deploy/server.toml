@@ -39,14 +39,23 @@ chat_per_10s = 10
 # bans ("account:12") and admins. Kept in data_dir/accounts.json.
 accounts = true
 
+# View distance (metres): players closer than near_distance get every update,
+# up to stream_distance every far_every-th tick, farther ones none (saves
+# bandwidth with many players). stream_distance = 0: everyone sees everyone.
+stream_distance = 1500.0
+near_distance = 300.0
+far_every = 4
+
 # ---- admins, bans, whitelist (docs/SCRIPTING.md#admins-bans-whitelist)
-# Where bans.json, whitelist.json and the scripts' KVP stores are kept.
+# Where bans.json, whitelist.json, the scripts' KVP stores and server_key
+# (the server's identity for encryption – keep it when moving the server,
+# else every player gets a "key changed" warning) are kept.
 # "" = the working directory (/var/lib/nextgenm under systemd and Docker).
 data_dir = ""
 # Admins by identifier: "account:1", "ip:203.0.113.5" or "name:Player".
 admins = []
 # "/login <password>" in the chat makes a player admin ("" = off, else at
-# least 8 characters). The chat is not encrypted: use a password used nowhere else.
+# least 8 characters). Everything after joining is encrypted, the chat too.
 admin_password = ""
 # Only whitelisted players (whitelist add …) and admins may join.
 whitelist = false

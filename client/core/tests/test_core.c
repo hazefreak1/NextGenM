@@ -1,4 +1,5 @@
 /* Unit tests for the C client core (no network needed). */
+#include "ngm_crypto.h"
 #include "ngm_menu.h"
 #include "ngm_loco.h"
 #include "ngm_drive.h"
@@ -21,15 +22,35 @@ static void test_wire_layout(void) {
     /* Vehicle block, same bytes as the Rust test: model, owner 7, seat -1, pitch 0.25, roll -0.5 */
     const uint8_t veh[] = {0x92, 0x70, 0x9F, 0x7E, 0xC3, 0xDB, 0x57, 0x1A, 7, 0, 0xFF,
                            0x00, 0x00, 0x80, 0x3E, 0x00, 0x00, 0x00, 0xBF};
-    uint8_t buf[64], snap[128];
-    ngm_player_state s = {{1, 2, 3}, 1.5f, {0.1f, 0.2f, 0.3f}, 3, 0x1A57DBC37E9F7092ull, 7, -1, 0.25f, -0.5f};
+    /* Protocol 5 tail: weapon, health 80, armour unknown, aim pitch -0.125, lights+engine, body 55, engine 100 */
+    const uint8_t tail[] = {0x63, 0x92, 0x71, 0xA2, 80, 255, 0x00, 0x00, 0x00, 0xBE, 0x03, 55, 100};
+    uint8_t buf[NGM_HELLO_MIN_LEN + 8], snap[128], share[32];
+    ngm_player_state s;
     ngm_packet *p = (ngm_packet *)malloc(sizeof(*p));
-    int n = ngm_encode_hello(buf, sizeof(buf), NGM_PLATFORM_PS5, 0x01020304, 0xAABBCCDD, "ab");
-    CHECK(n == (int)sizeof(expect));
-    CHECK(memcmp(buf, expect, sizeof(expect)) == 0);
+    int n, i, zeros = 1;
+    memset(share, 0x5A, sizeof(share));
+    n = ngm_encode_hello(buf, sizeof(buf), NGM_PLATFORM_PS5, 0x01020304, 0xAABBCCDD, "ab", share);
+    CHECK(n == NGM_HELLO_MIN_LEN);
+    CHECK(memcmp(buf, expect, sizeof(expect)) == 0 && memcmp(buf + 16, share, 32) == 0);
+    for (i = 48; i < n; i++) zeros &= buf[i] == 0;
+    CHECK(zeros);
+    ngm_state_init(&s);
+    CHECK(s.health == NGM_UNKNOWN_U8 && s.vehicle_engine == NGM_UNKNOWN_U8 && ngm_state_is_valid(&s));
+    s.pos[0] = 1; s.pos[1] = 2; s.pos[2] = 3; s.heading = 1.5f;
+    s.vel[0] = 0.1f; s.vel[1] = 0.2f; s.vel[2] = 0.3f; s.flags = 3;
+    s.vehicle_model = 0x1A57DBC37E9F7092ull; s.vehicle_owner = 7; s.seat = -1; s.pitch = 0.25f; s.roll = -0.5f;
+    s.weapon = 0xA2719263u; s.health = 80; s.aim_pitch = -0.125f;
+    s.vehicle_flags = NGM_VEH_ENGINE_ON | NGM_VEH_LIGHTS; s.vehicle_body = 55; s.vehicle_engine = 100;
     n = ngm_encode_state(buf, sizeof(buf), 1, 2, &s);
     CHECK(n == NGM_HEADER_LEN + 8 + NGM_PLAYER_STATE_WIRE_LEN);
-    CHECK(n == (int)sizeof(buf) - 4 && memcmp(buf + n - sizeof(veh), veh, sizeof(veh)) == 0);
+    CHECK(memcmp(buf + n - sizeof(tail) - sizeof(veh), veh, sizeof(veh)) == 0);
+    CHECK(memcmp(buf + n - sizeof(tail), tail, sizeof(tail)) == 0);
+    s.health = 101;
+    CHECK(!ngm_state_is_valid(&s));
+    s.health = 80;
+    s.aim_pitch = 5.0f;
+    CHECK(!ngm_state_is_valid(&s));
+    s.aim_pitch = -0.125f;
     /* The same state inside a SNAPSHOT decodes back to every field. */
     {
         const uint8_t head[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x11, 9, 0, 0, 0, 1, 5, 0};
@@ -40,18 +61,26 @@ static void test_wire_layout(void) {
         CHECK(p->u.snapshot.entries[0].state.vehicle_model == 0x1A57DBC37E9F7092ull);
         CHECK(p->u.snapshot.entries[0].state.vehicle_owner == 7 && p->u.snapshot.entries[0].state.seat == -1);
         CHECK(p->u.snapshot.entries[0].state.pitch == 0.25f && p->u.snapshot.entries[0].state.roll == -0.5f);
+        CHECK(p->u.snapshot.entries[0].state.weapon == 0xA2719263u && p->u.snapshot.entries[0].state.health == 80);
+        CHECK(p->u.snapshot.entries[0].state.armour == 255 && p->u.snapshot.entries[0].state.aim_pitch == -0.125f);
+        CHECK(p->u.snapshot.entries[0].state.vehicle_flags == 3 && p->u.snapshot.entries[0].state.vehicle_body == 55);
     }
-    CHECK(ngm_encode_hello(buf, 5, NGM_PLATFORM_PS5, 0, 0, "ab") == NGM_ERR_SPACE);
+    CHECK(ngm_encode_hello(buf, 5, NGM_PLATFORM_PS5, 0, 0, "ab", share) == NGM_ERR_SPACE);
+    CHECK(ngm_encode_hello(buf, 100, NGM_PLATFORM_PS5, 0, 0, "ab", share) == NGM_ERR_SPACE);
     free(p);
 }
 
 static void test_decode(void) {
-    /* WELCOME nonce=42 id=3 token=0xDEADBEEF tick=20 max=32 name="Test" */
-    const uint8_t welcome[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x02, 42, 0, 0, 0, 3, 0, 0xEF, 0xBE, 0xAD, 0xDE, 20, 0, 32, 0, 4, 'T', 'e', 's', 't'};
+    /* WELCOME nonce=42 id=3 token=0xDEADBEEF tick=20 max=32 name="Test", key share 1s, server key 2s, confirm 3s */
+    uint8_t welcome[23 + 32 + 32 + 16] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x02, 42, 0, 0, 0, 3, 0, 0xEF, 0xBE, 0xAD, 0xDE, 20, 0, 32, 0, 4, 'T', 'e', 's', 't'};
     ngm_packet *p = (ngm_packet *)malloc(sizeof(*p));
     uint8_t v = 0;
     size_t i;
+    memset(welcome + 23, 1, 32);
+    memset(welcome + 55, 2, 32);
+    memset(welcome + 87, 3, 16);
     CHECK(ngm_decode(welcome, sizeof(welcome), p, NULL) == NGM_OK);
+    CHECK(p->u.welcome.key_share[31] == 1 && p->u.welcome.server_key[0] == 2 && p->u.welcome.confirm[15] == 3);
     CHECK(p->type == NGM_PKT_WELCOME && p->u.welcome.client_nonce == 42 && p->u.welcome.player_id == 3);
     CHECK(p->u.welcome.session_token == 0xDEADBEEFu && p->u.welcome.tick_rate == 20);
     CHECK(strcmp(p->u.welcome.server_name, "Test") == 0);
@@ -272,6 +301,18 @@ static int g_chat_sent;
 static char g_chat_text[128];
 static int fs_chat(void *u, const char *t) { (void)u; g_chat_sent++; snprintf(g_chat_text, sizeof(g_chat_text), "%s", t); return 0; }
 
+static int fs_state(void *u, uint16_t id, ngm_player_state *out) {
+    (void)u;
+    if (id != 4) return 0;
+    ngm_state_init(out);
+    out->health = 0;
+    out->weapon = 0xA2719263u;
+    out->flags = NGM_FLAG_AIMING | NGM_FLAG_IN_VEHICLE;
+    out->vehicle_flags = NGM_VEH_SIREN;
+    out->vehicle_body = 40;
+    return 1;
+}
+
 static void test_client_scripts(void) {
     ngm_game_api game;
     ngm_script_env env;
@@ -308,6 +349,7 @@ static void test_client_scripts(void) {
     env.file_path = fs_path;
     env.server_id = fs_id;
     env.send_chat = fs_chat;
+    env.player_state = fs_state;
     s = ngm_script_create(&game, &env);
     CHECK(s != NULL);
     CHECK(ngm_script_load(s, "demo", "client.lua", code, strlen(code)) == NGM_OK);
@@ -353,6 +395,20 @@ static void test_client_scripts(void) {
     CHECK(strcmp(g_notice, "Where a b|2|b") == 0);
     CHECK(g_chat_sent == 1 && strcmp(g_chat_text, "/hello server") == 0);
     CHECK(ngm_script_command(s, "kick 3") == 0);
+    /* sync values of other players (protocol 5) */
+    {
+        const char *sync =
+            "RegisterCommand('who', function()\n"
+            "  local v = GetPlayerVehicleState(4)\n"
+            "  ShowNotification(table.concat({ tostring(GetPlayerHealth(4)), tostring(GetPlayerArmour(4)),\n"
+            "    GetPlayerWeapon(4), tostring(IsPlayerAiming(4)), tostring(IsPlayerDead(4)), tostring(IsPlayerJumping(4)),\n"
+            "    tostring(v.siren), tostring(v.lights), tostring(v.bodyHealth), tostring(v.engineHealth),\n"
+            "    tostring(GetPlayerHealth(5)), tostring(GetPlayerVehicleState(5)) }, ' '))\n"
+            "end)";
+        CHECK(ngm_script_load(s, "sync", "c.lua", sync, strlen(sync)) == NGM_OK);
+        CHECK(ngm_script_command(s, "who") == 1);
+        CHECK(strcmp(g_notice, "0 nil 0xA2719263 true true false true false 40 nil nil nil") == 0);
+    }
     /* binary chunks are refused */
     CHECK(ngm_script_load(s, "bin", "c.lua", "\x1bLua", 4) < 0);
     (void)text;
@@ -606,6 +662,83 @@ static void test_loco(void) {
     CHECK(ngm_loco_step(&l, ped, 0.0f, &s, 0, 9000, &c) == NGM_LOCO_NONE);
 }
 
+static void hex(uint8_t *out, const char *h) {
+    size_t i;
+    for (i = 0; h[2 * i]; i++) {
+        unsigned v;
+        sscanf(h + 2 * i, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+}
+
+static void test_crypto(void) {
+    /* RFC 7748 section 6.1 */
+    uint8_t a[32], apub[32], b[32], bpub[32], s1[32], s2[32], want[32];
+    hex(a, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    hex(b, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    ngm_x25519_base(apub, a);
+    ngm_x25519_base(bpub, b);
+    hex(want, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    CHECK(memcmp(apub, want, 32) == 0);
+    hex(want, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    CHECK(memcmp(bpub, want, 32) == 0);
+    ngm_x25519(s1, a, bpub);
+    ngm_x25519(s2, b, apub);
+    hex(want, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+    CHECK(memcmp(s1, want, 32) == 0 && memcmp(s2, want, 32) == 0);
+
+    /* RFC 8439 section 2.8.2 */
+    {
+        static const char pt[] = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        uint8_t key[32], nonce[12], aad[12], out[sizeof(pt) - 1 + 16], back[sizeof(pt)], exp[sizeof(pt) - 1 + 16];
+        size_t n = sizeof(pt) - 1, i;
+        for (i = 0; i < 32; i++) key[i] = (uint8_t)(0x80 + i);
+        hex(nonce, "070000004041424344454647");
+        hex(aad, "50515253c0c1c2c3c4c5c6c7");
+        hex(exp, "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691");
+        ngm_aead_seal(out, key, nonce, aad, sizeof(aad), (const uint8_t *)pt, n);
+        CHECK(memcmp(out, exp, sizeof(exp)) == 0);
+        CHECK(ngm_aead_open(back, key, nonce, aad, sizeof(aad), out, sizeof(out)) == 0);
+        CHECK(memcmp(back, pt, n) == 0);
+        out[5] ^= 1; /* any flipped bit fails */
+        CHECK(ngm_aead_open(back, key, nonce, aad, sizeof(aad), out, sizeof(out)) == -1);
+        out[5] ^= 1;
+        aad[0] ^= 1;
+        CHECK(ngm_aead_open(back, key, nonce, aad, sizeof(aad), out, sizeof(out)) == -1);
+        CHECK(ngm_aead_open(back, key, nonce, aad, sizeof(aad), out, 15) == -1);
+    }
+    /* Session: same keys and bytes as protocol/src/secure.rs (shared_session) */
+    {
+        uint8_t lt[32], ot[32], cs[32], share[32], skey[32], confirm[16], c2s[32], s2c[32], sealed[64], back[16];
+        uint8_t want_c2s[32], want_sealed[41];
+        uint64_t ctr = 0;
+        static const uint8_t inner[] = {'N', 'G', 5, 0x20, 'h', 'e', 'l', 'l', 'o'};
+        memset(lt, 0x11, 32); memset(ot, 0x22, 32); memset(cs, 0x33, 32);
+        ngm_x25519_base(share, ot);
+        ngm_x25519_base(skey, lt);
+        hex(confirm, "f7d860e75eb74af6790b9df92adf4f26");
+        hex(want_c2s, "6172fb7d28f29cb952d8aad48d1f01e8c2ce4bd5f262213a5b4469d30612ca96");
+        hex(want_sealed, "4e470560040302010700000000000000d5ff62e4060bff53432b85412d8871606ee9afc19424d068b7");
+        CHECK(ngm_session_keys(cs, share, skey, 0x01020304, confirm, c2s, s2c) == 0);
+        CHECK(memcmp(c2s, want_c2s, 32) == 0);
+        ngm_session_seal(sealed, c2s, 0, 0x01020304, 7, inner, sizeof(inner));
+        CHECK(memcmp(sealed, want_sealed, sizeof(want_sealed)) == 0);
+        CHECK(ngm_session_open(back, c2s, 0, sealed, sizeof(want_sealed), &ctr) == (int)sizeof(inner) && ctr == 7);
+        CHECK(memcmp(back, inner, sizeof(inner)) == 0);
+        CHECK(ngm_session_open(back, c2s, 1, sealed, sizeof(want_sealed), &ctr) == -1); /* wrong direction */
+        confirm[0] ^= 1;
+        CHECK(ngm_session_keys(cs, share, skey, 0x01020304, confirm, c2s, s2c) == -1);
+        memset(share, 0, 32);
+        CHECK(ngm_session_keys(cs, share, skey, 0x01020304, confirm, c2s, s2c) == -1);
+        {
+            char fp[40];
+            ngm_key_fingerprint(skey, fp);
+            CHECK(strlen(fp) == 39 && fp[4] == ':' && fp[34] == ':');
+        }
+    }
+    CHECK(ngm_random(s1, 32) == 0 && ngm_random(s2, 32) == 0 && memcmp(s1, s2, 32) != 0);
+}
+
 int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
@@ -613,6 +746,7 @@ int main(void) {
     test_v3_packets();
     test_values();
     test_sha256();
+    test_crypto();
     test_client_scripts();
     test_validation();
     test_parse_address();

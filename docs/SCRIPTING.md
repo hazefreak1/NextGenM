@@ -64,7 +64,7 @@ The player's name in game is the account name. Accounts are kept in `data_dir/ac
 
 Players are recognised by **identifiers**, as on FiveM: `account:12`, `ip:203.0.113.5` and `name:benni` (names in lower case). With accounts, `account:` and `name:` are protected by the password; `ip:` can be shared (one home network).
 
-**Admins** are named in `server.toml` (`admins = ["name:Benni", "ip:192.168.1.10"]`), log in with `/login <password>` (`admin_password`, at least 8 characters – the chat is not encrypted, use a password used nowhere else), or are made admin from the console (`admin <id>`, until they leave).
+**Admins** are named in `server.toml` (`admins = ["name:Benni", "ip:192.168.1.10"]`), log in with `/login <password>` (`admin_password`, at least 8 characters; the chat is encrypted), or are made admin from the console (`admin <id>`, until they leave).
 
 | Command (chat: admins only; console: always) | |
 |---|---|
@@ -112,6 +112,9 @@ end)
 | `playerDropped` | reason | the player left (`GetPlayerName(source)` still works here) |
 | `chatMessage` | author, text | someone wrote in the chat – `CancelEvent()` hides it |
 | `onResourceStart` / `onResourceStop` | resource name | a resource (re)started / stops |
+| `ngm:playerDied` | – | the player's health went to 0 (or it reports dead) |
+| `ngm:playerEnteredVehicle` | model (`"0x…"`), seat (−1 = driver), owner id (0 = own vehicle) | the player got into a vehicle |
+| `ngm:playerLeftVehicle` | – | the player got out |
 
 | Function | |
 |---|---|
@@ -159,6 +162,10 @@ SetTimeout(5000, function() print('5 s later') end)
 | `GetPlayerHeading(id)` (radians), `GetPlayerSpeed(id)` (m/s) | |
 | `GetPlayerVehicle(id)` | model key (`"0x…"`) of the vehicle, nil on foot |
 | `GetPlayerModel(id)` | the model set with `SetPlayerModel`, nil = default |
+| `GetPlayerHealth(id)`, `GetPlayerArmour(id)` | 0–100, **nil = unknown** (the client could not read it) |
+| `GetPlayerWeapon(id)` | weapon key (`"0x…"`) in hand, nil = unarmed |
+| `IsPlayerAiming(id)`, `IsPlayerShooting(id)`, `IsPlayerJumping(id)`, `IsPlayerCrouching(id)`, `IsPlayerReloading(id)`, `IsPlayerDead(id)`, `IsPlayerInVehicle(id)` | true / false |
+| `GetPlayerVehicleState(id)` | nil on foot, else `{model, owner, seat, engineOn, lights, highBeam, siren, horn, doorOpen, destroyed, bodyHealth, engineHealth}` (healths 0–100 or nil) |
 | `DropPlayer(id, reason)` | kicks the player |
 | `BanPlayer(id, duration, reason)` | `duration`: minutes, or `"30m"`, `"2h"`, `"7d"`, `"perm"`; bans name and address |
 | `IsPlayerAdmin(id)` | true for admins |
@@ -252,6 +259,7 @@ end)
 | `SetEntityCoords(ped, x, y, z [, heading])` | teleport (the vehicle too, when driving) |
 | `SpawnVehicle(model)` | a vehicle at the player, player at the wheel |
 | `GetPlayers()` / `GetActivePlayers()`, `GetPlayerName(id)` | ids of everyone on the server (own id first) |
+| `GetPlayerHealth(id)`, `GetPlayerArmour(id)`, `GetPlayerWeapon(id)`, `IsPlayerAiming(id)`, `IsPlayerShooting(id)`, `IsPlayerJumping(id)`, `IsPlayerCrouching(id)`, `IsPlayerDead(id)`, `GetPlayerVehicleState(id)` | as on the server, for any player this client sees (nearby, see the view distance) and itself |
 | `ShowNotification(text)` | on-screen notice (the console's log until it has one) |
 | `RegisterCommand(name, fn)` | a `/command` that runs **on this client** (the server never sees it) |
 | `ExecuteCommand(line)` | a client command, or else sent to the server as `/line` |

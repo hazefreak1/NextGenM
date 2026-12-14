@@ -10,12 +10,12 @@
 extern "C" {
 #endif
 
-#define NGM_PROTOCOL_VERSION 4
+#define NGM_PROTOCOL_VERSION 5
 #define NGM_DEFAULT_PORT 27450
 #define NGM_HEADER_LEN 4
 #define NGM_MAX_PACKET 1200
 #define NGM_MAX_NAME_LEN 32
-#define NGM_MAX_SNAPSHOT_ENTRIES 22
+#define NGM_MAX_SNAPSHOT_ENTRIES 18
 #define NGM_MAX_ROSTER_ENTRIES 16
 #define NGM_MAX_STR 255
 #define NGM_CHUNK_SIZE 1024
@@ -25,6 +25,12 @@ extern "C" {
 #define NGM_MAX_MESSAGE_LEN 1180
 #define NGM_MAX_EVENT_ARGS 900
 #define NGM_SHA256_LEN 32
+#define NGM_KEY_LEN 32        /* X25519 public key */
+#define NGM_CONFIRM_LEN 16    /* key confirmation in WELCOME */
+#define NGM_HELLO_MIN_LEN 1100 /* HELLO is zero-padded to this (anti-amplification) */
+#define NGM_SEALED_HEADER_LEN 16 /* header + token u32 + counter u64 */
+#define NGM_SEALED_OVERHEAD (NGM_SEALED_HEADER_LEN + 16)
+#define NGM_MAX_DATAGRAM (NGM_MAX_PACKET + NGM_SEALED_OVERHEAD)
 #define NGM_SERVER_FLAG_MODDED 0x01
 #define NGM_FILE_KIND_DATA 0
 #define NGM_FILE_KIND_CLIENT_SCRIPT 1 /* a shared/client script: clients run it, in manifest order */
@@ -52,7 +58,8 @@ enum ngm_packet_type {
     NGM_PKT_FETCH = 0x42,
     NGM_PKT_CHUNK = 0x43,
     NGM_PKT_REL = 0x50,
-    NGM_PKT_ACK = 0x51
+    NGM_PKT_ACK = 0x51,
+    NGM_PKT_SEALED = 0x60 /* encrypted packet, see ngm_client.c and docs/PROTOCOL.md */
 };
 
 /* Reliable message kinds (inside NGM_PKT_REL). */
@@ -126,6 +133,22 @@ enum ngm_err {
 #define NGM_FLAG_IN_VEHICLE 0x01
 #define NGM_FLAG_SPRINTING 0x02
 #define NGM_FLAG_JUMPING 0x04
+#define NGM_FLAG_AIMING 0x08
+#define NGM_FLAG_SHOOTING 0x10
+#define NGM_FLAG_CROUCHING 0x20
+#define NGM_FLAG_RELOADING 0x40
+#define NGM_FLAG_DEAD 0x80
+
+/* ngm_player_state.vehicle_flags */
+#define NGM_VEH_ENGINE_ON 0x01
+#define NGM_VEH_LIGHTS 0x02
+#define NGM_VEH_HIGH_BEAM 0x04
+#define NGM_VEH_SIREN 0x08
+#define NGM_VEH_HORN 0x10
+#define NGM_VEH_DOOR_OPEN 0x20
+#define NGM_VEH_DESTROYED 0x40
+
+#define NGM_UNKNOWN_U8 255 /* health/armour/damage the client does not know */
 
 typedef struct ngm_player_state {
     float pos[3];
@@ -138,9 +161,18 @@ typedef struct ngm_player_state {
                                 vehicle (then pos/heading/vel/pitch/roll describe it) */
     int8_t seat;             /* -1 = driver, 0.. = passenger seats */
     float pitch, roll;       /* vehicle rotation in radians */
+    /* Protocol 5 */
+    uint32_t weapon;         /* weapon in hand (model key), 0 = unarmed */
+    uint8_t health, armour;  /* 0..100 or NGM_UNKNOWN_U8 */
+    float aim_pitch;         /* camera/weapon up-down while aiming, radians */
+    uint8_t vehicle_flags;   /* NGM_VEH_* */
+    uint8_t vehicle_body, vehicle_engine; /* 0..100 or NGM_UNKNOWN_U8 */
 } ngm_player_state;
 
-#define NGM_PLAYER_STATE_WIRE_LEN 48
+/* Sets every protocol-5 value to "unknown" (call before filling a state). */
+void ngm_state_init(ngm_player_state *s);
+
+#define NGM_PLAYER_STATE_WIRE_LEN 61
 #define NGM_SEAT_DRIVER (-1)
 
 typedef struct ngm_snapshot_entry {
@@ -176,7 +208,10 @@ typedef struct ngm_message {
 typedef struct ngm_packet {
     uint8_t type;
     union {
-        struct { uint32_t client_nonce; uint16_t player_id; uint32_t session_token; uint16_t tick_rate; uint16_t max_players; char server_name[NGM_MAX_STR + 1]; } welcome;
+        struct {
+            uint32_t client_nonce; uint16_t player_id; uint32_t session_token; uint16_t tick_rate; uint16_t max_players; char server_name[NGM_MAX_STR + 1];
+            uint8_t key_share[NGM_KEY_LEN], server_key[NGM_KEY_LEN], confirm[NGM_CONFIRM_LEN];
+        } welcome;
         struct { uint32_t client_nonce; uint8_t reason; char message[NGM_MAX_STR + 1]; } reject;
         struct { uint32_t server_tick; uint8_t count; ngm_snapshot_entry entries[NGM_MAX_SNAPSHOT_ENTRIES]; } snapshot;
         struct { uint8_t count; ngm_roster_entry entries[NGM_MAX_ROSTER_ENTRIES]; } roster;
@@ -187,6 +222,7 @@ typedef struct ngm_packet {
             char name[NGM_MAX_STR + 1]; char description[NGM_MAX_STR + 1];
             uint32_t logo_size; uint8_t logo_sha256[NGM_SHA256_LEN];
             uint16_t resource_files; uint32_t download_size; uint8_t flags;
+            uint8_t server_key[NGM_KEY_LEN];
         } info;
         struct { uint32_t file_id, offset, total; uint16_t len; uint8_t data[NGM_CHUNK_SIZE]; } chunk;
         /* REL: the message stays encoded (msg/msg_len), decode it with
@@ -197,7 +233,10 @@ typedef struct ngm_packet {
 } ngm_packet;
 
 /* Encoders for client-to-server packets. Return length written, or < 0. */
-int ngm_encode_hello(uint8_t *buf, size_t cap, uint8_t platform, uint32_t game_version, uint32_t client_nonce, const char *name);
+/* HELLO: key_share is the client's one-time X25519 public key; the packet
+   is padded to NGM_HELLO_MIN_LEN. */
+int ngm_encode_hello(uint8_t *buf, size_t cap, uint8_t platform, uint32_t game_version, uint32_t client_nonce, const char *name,
+                     const uint8_t key_share[NGM_KEY_LEN]);
 int ngm_encode_state(uint8_t *buf, size_t cap, uint32_t session_token, uint32_t seq, const ngm_player_state *state);
 int ngm_encode_ping(uint8_t *buf, size_t cap, uint32_t session_token, uint32_t ping_id);
 int ngm_encode_bye(uint8_t *buf, size_t cap, uint32_t session_token);
