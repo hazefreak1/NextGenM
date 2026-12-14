@@ -17,6 +17,12 @@
  *                         copy) is sent; other players' vehicles are copied
  *                         (right model), driven by velocity + pull (ngm_drive),
  *                         and peds are seated in them, also in our own car.
+ *   server features     – teleport (ngm:teleport), a vehicle for the local
+ *                         player (ngm:spawnVehicle), a character model chosen
+ *                         by a script (SetPlayerModel), chat and server events
+ *                         in the log, resource files in /data/nextgenm/cache.
+ *                         Written against the same proven functions as above;
+ *                         not yet tested on the console.
  *   5. hooks            – add an "Online Mode" item to the main menu, draw
  *                         ngm_menu_view, forward buttons, open the system
  *                         keyboard for the server address.
@@ -224,6 +230,7 @@ void ps5_game_set_player_id(uint16_t id) { g_my_id = id; }
 
 static remote_ped g_peds[MAX_PEDS];
 static int g_peds_pid = -1;
+static uint64_t g_models[MAX_PEDS]; /* model chosen by the server, by id (for re-creating after a restart) */
 
 /* What we created, on disk: when this payload is replaced while the game keeps
    running, the next one removes our leftovers instead of leaving them standing. */
@@ -317,10 +324,12 @@ static remote_ped *ped_of(uint16_t id) {
     return NULL;
 }
 
-static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t platform, const ngm_player_state *s) {
+static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t platform, uint64_t model,
+                            const ngm_player_state *s) {
     int i;
     remote_ped *r = NULL;
     (void)user;
+    if (!model) model = GTA6_MODEL_JASON; /* a server script may choose another character */
     if (!g_game.off) return -1;
     peds_check_process();
     if (ped_of(id)) return 0;
@@ -335,7 +344,12 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
             if (!g_peds[i].ped) r = &g_peds[i];
         if (!r) return -1;
         memset(r, 0, sizeof(*r));
-        r->ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
+        r->ped = gta6_ped_spawn(g_game.pid, g_game.off, model, s->pos, s->heading);
+        if (!r->ped && model != GTA6_MODEL_JASON) { /* unknown to this game: the default instead */
+            printf("[NextGenM] #%u %s: model %016llx not available (%s), using Jason\n", id, name,
+                   (unsigned long long)model, gta6_ped_error());
+            r->ped = gta6_ped_spawn(g_game.pid, g_game.off, GTA6_MODEL_JASON, s->pos, s->heading);
+        }
         if (!r->ped) {
             fail_ms[id % MAX_PEDS] = mono_ms();
             printf("[NextGenM] #%u %s: ped not created: %s\n", id, name, gta6_ped_error());
@@ -344,6 +358,7 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
         }
     }
     r->id = id;
+    g_models[id % MAX_PEDS] = model;
     g_entities_dirty = 1;
     ngm_loco_reset(&r->loco);
     if (g_natives_ok > 0) r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
@@ -538,7 +553,7 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
         uint64_t now = mono_ms();
         if (now - last_try[id % MAX_PEDS] < 3000) return;
         last_try[id % MAX_PEDS] = now;
-        ps5_remote_spawn(user, id, "(again)", NGM_PLATFORM_UNKNOWN, s);
+        ps5_remote_spawn(user, id, "(again)", NGM_PLATFORM_UNKNOWN, g_models[id % MAX_PEDS], s);
         return;
     }
     r->last = *s;
@@ -612,6 +627,92 @@ static void ps5_notify(void *user, const char *msg) {
     printf("[NextGenM] %s\n", msg);
 }
 
+static void ps5_chat(void *user, uint16_t from, const char *author, const char *text) {
+    (void)user;
+    /* TODO(game): draw a chat box. For now: payload log (client.log). */
+    printf("[chat] %s%s: %s\n", author, from ? "" : " (server)", text);
+}
+
+/* The local player's script reference (for natives), fetched when needed. */
+static int local_ref(void) {
+    uint64_t ped = 0;
+    if (!g_game.off || g_natives_ok <= 0) return -1;
+    if (game_read(g_game.off->ped.player_ped, &ped, 8) != 0 || !ped) return -1;
+    if (g_local.pid == g_game.pid && g_local.ped == ped) return 0;
+    if (gta6_ped_ref(g_game.pid, g_game.off, ped, &g_local.ref) != 0) return -1;
+    g_local.pid = g_game.pid;
+    g_local.ped = ped;
+    g_local.veh = 0; /* polled again by local_vehicle */
+    return 0;
+}
+
+/* ngm:teleport from a server script: the player, or the vehicle it drives. */
+static int ps5_teleport(void *user, const float pos[3], float heading) {
+    (void)user;
+    peds_check_process();
+    if (local_ref() != 0) {
+        printf("[NextGenM] teleport: player not available\n");
+        return -1;
+    }
+    if (!isfinite(heading)) heading = g_game.heading;
+    if (g_vehicles_ok > 0 && g_local.veh && g_local.seat == NGM_SEAT_DRIVER) {
+        static const float still[3] = {0, 0, 0};
+        if (gta6_veh_move(g_game.pid, g_game.off, &g_local.veh_ref, pos, 0, 0, heading, still) == 0) return 0;
+    }
+    if (gta6_ped_snap(g_game.pid, g_game.off, &g_local.ref, pos, heading) != 0) {
+        printf("[NextGenM] teleport failed: %s\n", gta6_ped_error());
+        return -1;
+    }
+    g_game.have_prev = 0; /* no huge velocity from the jump */
+    printf("[NextGenM] teleported to %.1f %.1f %.1f\n", pos[0], pos[1], pos[2]);
+    return 0;
+}
+
+/* ngm:spawnVehicle: a vehicle next to the player, the player at the wheel.
+ * The previous one we made this way is removed (no pile of cars). */
+static uint64_t g_own_car;
+static int g_own_car_pid = -1;
+
+static int ps5_spawn_vehicle(void *user, uint64_t model) {
+    float pos[3], at[3];
+    gta6_ref vref;
+    uint64_t veh;
+    (void)user;
+    peds_check_process();
+    if (g_vehicles_ok <= 0 || local_ref() != 0 || game_read(g_game.off->player_pos, pos, sizeof(pos)) != 0) {
+        printf("[NextGenM] spawnVehicle: vehicles not available\n");
+        return -1;
+    }
+    at[0] = pos[0] + 3.0f * cosf(g_game.heading);
+    at[1] = pos[1] + 3.0f * sinf(g_game.heading);
+    at[2] = pos[2] + 0.5f;
+    veh = gta6_veh_spawn(g_game.pid, g_game.off, model, at, g_game.heading);
+    if (!veh || gta6_ped_ref(g_game.pid, g_game.off, veh, &vref) != 0) {
+        printf("[NextGenM] spawnVehicle %016llx failed: %s\n", (unsigned long long)model, gta6_ped_error());
+        if (veh) gta6_veh_delete(g_game.pid, g_game.off, veh);
+        return -1;
+    }
+    if (g_own_car && g_own_car_pid == g_game.pid && g_own_car != g_local.veh) gta6_veh_delete(g_game.pid, g_game.off, g_own_car);
+    g_own_car = veh;
+    g_own_car_pid = g_game.pid;
+    if (gta6_ped_into(g_game.pid, g_game.off, &g_local.ref, &vref, NGM_SEAT_DRIVER) != 0)
+        printf("[NextGenM] spawnVehicle: could not seat the player: %s\n", gta6_ped_error());
+    printf("[NextGenM] vehicle %016llx -> 0x%llx\n", (unsigned long long)model, (unsigned long long)veh);
+    return 0;
+}
+
+static void ps5_server_event(void *user, const char *name, const uint8_t *args, size_t len) {
+    (void)user;
+    (void)args;
+    /* No client Lua on the console yet: other events are only logged. */
+    printf("[NextGenM] server event %s (%u bytes of arguments)\n", name, (unsigned)len);
+}
+
+static void ps5_file_ready(void *user, const char *resource, const char *path, const char *local) {
+    (void)user;
+    printf("[NextGenM] file %s/%s ready: %s\n", resource, path, local);
+}
+
 void ps5_game_api(ngm_game_api *api) {
     memset(api, 0, sizeof(*api));
     api->get_local_state = ps5_get_local_state;
@@ -619,6 +720,11 @@ void ps5_game_api(ngm_game_api *api) {
     api->remote_update = ps5_remote_update;
     api->remote_despawn = ps5_remote_despawn;
     api->notify = ps5_notify;
+    api->chat = ps5_chat;
+    api->teleport = ps5_teleport;
+    api->spawn_vehicle = ps5_spawn_vehicle;
+    api->server_event = ps5_server_event;
+    api->file_ready = ps5_file_ready;
 }
 
 int ps5_game_install_hooks(ngm_menu *menu) {

@@ -586,27 +586,25 @@ fn modded_server_scripts_and_downloads() {
         }
     );
 
-    // download: limited by the per-player budget, refilled every tick
+    // download: limited by the per-player budget (64 KiB/s at 30 Hz = ~2 KiB
+    // per tick); requests over the limit wait in a queue, nothing is lost
     let out = l.handle_datagram(addr(1), &fetch(t, *file_id, 0, 16, 0), now);
-    let first = chunks(&out);
-    assert_eq!(first.len(), 16, "a first burst of 16 KiB");
-    let mut got = first.iter().map(|c| c.3).sum::<usize>();
-    let out = l.handle_datagram(addr(1), &fetch(t, *file_id, got as u32, 16, 0), now);
+    let mut got = chunks(&out).iter().map(|c| c.3).sum::<usize>();
     assert!(
-        chunks(&out).is_empty(),
-        "budget used up until the next tick"
+        got > 0 && got <= 3 * 1024,
+        "only one tick's budget at once: {got}"
     );
+    l.handle_datagram(addr(1), &fetch(t, *file_id, 16 * 1024, 16, 0), now);
+    l.handle_datagram(addr(1), &fetch(t, *file_id, 32 * 1024, 16, 0), now);
     let mut tnow = now;
-    for _ in 0..400 {
-        if got >= 40_000 {
-            break;
-        }
+    let mut ticks = 0;
+    while got < 40_000 && ticks < 400 {
         tnow += Duration::from_millis(33);
-        l.tick(tnow);
-        let out = l.handle_datagram(addr(1), &fetch(t, *file_id, got as u32, 16, 0), tnow);
-        got += chunks(&out).iter().map(|c| c.3).sum::<usize>();
+        ticks += 1;
+        got += chunks(&l.tick(tnow)).iter().map(|c| c.3).sum::<usize>();
     }
     assert_eq!(got, 40_000);
+    assert!(ticks >= 15, "the speed limit holds: {ticks} ticks");
 
     // ready: playerJoining runs
     let out = l.handle_datagram(

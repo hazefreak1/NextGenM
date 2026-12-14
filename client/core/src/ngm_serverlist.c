@@ -1,12 +1,20 @@
 #include "ngm_serverlist.h"
+#include "ngm_sha256.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #define QUERY_RETRY_MS 700
 #define QUERY_TRIES 3
+#define LOGO_MAX (256u * 1024u)
+#define LOGO_WINDOW 8        /* chunks asked for at a time */
+#define LOGO_RETRY_MS 300
+#define LOGO_TIMEOUT_MS 8000
 
 /* Copies src into dst, truncating at a UTF-8 character boundary. */
 static void copy_utf8(char *dst, size_t cap, const char *src) {
@@ -109,9 +117,18 @@ int ngm_serverlist_add(ngm_server_list *l, const char *address) {
     return l->count++;
 }
 
+static void logo_free(ngm_server_entry *e) {
+    free(e->logo);
+    free(e->logo_have);
+    e->logo = e->logo_have = NULL;
+    e->logo_len = e->logo_chunks = e->logo_got = 0;
+    e->logo_state = NGM_LOGO_NONE;
+}
+
 int ngm_serverlist_remove(ngm_server_list *l, int index) {
     if (!l || index < 0 || index >= l->count) return NGM_ERR_ARG;
     ngm_net_close(l->entries[index].sock);
+    logo_free(&l->entries[index]);
     memmove(&l->entries[index], &l->entries[index + 1], (size_t)(l->count - index - 1) * sizeof(ngm_server_entry));
     l->count--;
     l->entries[l->count].sock = NGM_SOCK_INVALID;
@@ -181,6 +198,126 @@ void ngm_serverlist_refresh(ngm_server_list *l, uint64_t now_ms) {
     }
 }
 
+static void logo_cache_path(const ngm_server_list *l, const ngm_server_entry *e, char *out, size_t cap) {
+    char hex[65];
+    ngm_sha256_hex(e->logo_sha256, hex);
+    snprintf(out, cap, "%s/logo-%s.img", l->cache_dir, hex);
+}
+
+static int logo_is_image(const uint8_t *d, uint32_t n) {
+    static const uint8_t png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    return (n >= 8 && !memcmp(d, png, 8)) || (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF);
+}
+
+/* After INFO: take the logo from the cache, or start loading it. */
+static void logo_begin(ngm_server_list *l, ngm_server_entry *e, uint64_t now_ms) {
+    char path[300];
+    FILE *f;
+    if (e->logo_size == 0 || e->logo_size > LOGO_MAX) {
+        if (e->logo_state != NGM_LOGO_READY) logo_free(e);
+        return;
+    }
+    if (e->logo_state == NGM_LOGO_READY && e->logo_len == e->logo_size) {
+        uint8_t sha[32];
+        ngm_sha256_digest(e->logo, e->logo_len, sha);
+        if (!memcmp(sha, e->logo_sha256, 32)) return; /* unchanged */
+    }
+    logo_free(e);
+    e->logo = (uint8_t *)malloc(e->logo_size);
+    if (!e->logo) { e->logo_state = NGM_LOGO_FAILED; return; }
+    if (l->cache_dir[0]) {
+        logo_cache_path(l, e, path, sizeof(path));
+        f = fopen(path, "rb");
+        if (f) {
+            size_t n = fread(e->logo, 1, e->logo_size, f);
+            uint8_t sha[32];
+            fclose(f);
+            ngm_sha256_digest(e->logo, n, sha);
+            if (n == e->logo_size && !memcmp(sha, e->logo_sha256, 32)) {
+                e->logo_len = e->logo_size;
+                e->logo_state = NGM_LOGO_READY;
+                return;
+            }
+        }
+    }
+    e->logo_chunks = (e->logo_size + NGM_CHUNK_SIZE - 1) / NGM_CHUNK_SIZE;
+    e->logo_have = (uint8_t *)calloc(e->logo_chunks, 1);
+    if (!e->logo_have) { logo_free(e); e->logo_state = NGM_LOGO_FAILED; return; }
+    e->logo_state = NGM_LOGO_LOADING;
+    e->logo_start_ms = now_ms;
+    e->logo_req_ms = 0;
+}
+
+/* Asks for missing chunks; without a session every request is padded, so it
+   is never smaller than the answer. */
+static void logo_request(ngm_server_entry *e, uint64_t now_ms) {
+    uint8_t buf[NGM_MAX_PACKET];
+    uint32_t i, asked = 0;
+    int n;
+    if (e->logo_req_ms && now_ms - e->logo_req_ms < LOGO_RETRY_MS) return;
+    for (i = 0; i < e->logo_chunks && asked < LOGO_WINDOW; i++) {
+        if (e->logo_have[i]) continue;
+        n = ngm_encode_fetch(buf, sizeof(buf), 0, NGM_LOGO_FILE_ID, i * NGM_CHUNK_SIZE, 1, NGM_UNAUTH_FETCH_MIN_LEN);
+        if (n > 0) ngm_net_send(e->sock, &e->addr, buf, (size_t)n);
+        asked++;
+    }
+    e->logo_req_ms = now_ms;
+}
+
+static void logo_chunk(ngm_server_list *l, ngm_server_entry *e, const ngm_packet *p, uint64_t now_ms) {
+    uint32_t idx, want;
+    if (e->logo_state != NGM_LOGO_LOADING || p->u.chunk.file_id != NGM_LOGO_FILE_ID || p->u.chunk.total != e->logo_size ||
+        p->u.chunk.offset % NGM_CHUNK_SIZE)
+        return;
+    idx = p->u.chunk.offset / NGM_CHUNK_SIZE;
+    if (idx >= e->logo_chunks || e->logo_have[idx]) return;
+    want = e->logo_size - p->u.chunk.offset < NGM_CHUNK_SIZE ? e->logo_size - p->u.chunk.offset : NGM_CHUNK_SIZE;
+    if (p->u.chunk.len != want) return;
+    memcpy(e->logo + p->u.chunk.offset, p->u.chunk.data, want);
+    e->logo_have[idx] = 1;
+    e->logo_got++;
+    e->logo_req_ms = 0; /* progress: ask for the next ones right away */
+    if (e->logo_got == e->logo_chunks) {
+        uint8_t sha[32];
+        free(e->logo_have);
+        e->logo_have = NULL;
+        ngm_sha256_digest(e->logo, e->logo_size, sha);
+        if (memcmp(sha, e->logo_sha256, 32) || !logo_is_image(e->logo, e->logo_size)) {
+            logo_free(e);
+            e->logo_state = NGM_LOGO_FAILED;
+            return;
+        }
+        e->logo_len = e->logo_size;
+        e->logo_state = NGM_LOGO_READY;
+        if (l->cache_dir[0]) {
+            char path[300];
+            FILE *f;
+            logo_cache_path(l, e, path, sizeof(path));
+            f = fopen(path, "wb");
+            if (f) {
+                fwrite(e->logo, 1, e->logo_len, f);
+                fclose(f);
+            }
+        }
+    } else {
+        logo_request(e, now_ms);
+    }
+}
+
+void ngm_serverlist_set_cache(ngm_server_list *l, const char *dir) {
+    if (!l) return;
+    snprintf(l->cache_dir, sizeof(l->cache_dir), "%s", dir ? dir : "");
+#ifdef _WIN32
+    (void)0;
+#else
+    if (l->cache_dir[0]) mkdir(l->cache_dir, 0755);
+#endif
+}
+
+const char *ngm_server_kind(const ngm_server_entry *e) {
+    return e && (e->flags & NGM_SERVER_FLAG_MODDED) ? "Modded" : "Standard";
+}
+
 void ngm_serverlist_update(ngm_server_list *l, uint64_t now_ms) {
     uint8_t buf[NGM_MAX_PACKET + 1];
     ngm_addr from;
@@ -191,25 +328,44 @@ void ngm_serverlist_update(ngm_server_list *l, uint64_t now_ms) {
     if (!pkt) return;
     for (i = 0; i < l->count; i++) {
         ngm_server_entry *e = &l->entries[i];
-        if (e->status != NGM_SRV_QUERYING) continue;
+        if (e->status != NGM_SRV_QUERYING && e->logo_state != NGM_LOGO_LOADING) continue;
+        if (e->sock == NGM_SOCK_INVALID) continue;
         while ((n = ngm_net_recv(e->sock, buf, sizeof(buf), &from)) > 0) {
             if (n > NGM_MAX_PACKET || !ngm_addr_equal(&from, &e->addr)) continue;
-            if (ngm_decode(buf, (size_t)n, pkt, NULL) != NGM_OK || pkt->type != NGM_PKT_INFO || pkt->u.info.nonce != e->nonce) continue;
+            if (ngm_decode(buf, (size_t)n, pkt, NULL) != NGM_OK) continue;
+            if (pkt->type == NGM_PKT_CHUNK) {
+                logo_chunk(l, e, pkt, now_ms);
+                continue;
+            }
+            if (e->status != NGM_SRV_QUERYING || pkt->type != NGM_PKT_INFO || pkt->u.info.nonce != e->nonce) continue;
             copy_utf8(e->name, sizeof(e->name), pkt->u.info.name);
             copy_utf8(e->description, sizeof(e->description), pkt->u.info.description);
             e->players = pkt->u.info.players;
             e->max_players = pkt->u.info.max_players;
             e->game_version = pkt->u.info.game_version;
             e->platform_mask = pkt->u.info.platform_mask;
+            e->flags = pkt->u.info.flags;
+            e->resource_files = pkt->u.info.resource_files;
+            e->download_size = pkt->u.info.download_size;
+            e->logo_size = pkt->u.info.logo_size;
+            memcpy(e->logo_sha256, pkt->u.info.logo_sha256, NGM_SHA256_LEN);
             e->ping_ms = (int)(now_ms - e->sent_ms);
             e->status = NGM_SRV_ONLINE;
-            break;
+            logo_begin(l, e, now_ms);
         }
         if (e->status == NGM_SRV_QUERYING && now_ms - e->sent_ms >= QUERY_RETRY_MS) {
             if (e->tries >= QUERY_TRIES) e->status = NGM_SRV_OFFLINE;
             else send_query(l, e, now_ms);
         }
-        if (e->status != NGM_SRV_QUERYING) {
+        if (e->logo_state == NGM_LOGO_LOADING) {
+            if (now_ms - e->logo_start_ms >= LOGO_TIMEOUT_MS) {
+                logo_free(e);
+                e->logo_state = NGM_LOGO_FAILED;
+            } else {
+                logo_request(e, now_ms);
+            }
+        }
+        if (e->status != NGM_SRV_QUERYING && e->logo_state != NGM_LOGO_LOADING) {
             ngm_net_close(e->sock);
             e->sock = NGM_SOCK_INVALID;
         }
@@ -223,5 +379,6 @@ void ngm_serverlist_close(ngm_server_list *l) {
     for (i = 0; i < l->count; i++) {
         ngm_net_close(l->entries[i].sock);
         l->entries[i].sock = NGM_SOCK_INVALID;
+        logo_free(&l->entries[i]);
     }
 }

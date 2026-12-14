@@ -22,6 +22,8 @@
 #define NGM_NAME_FILE NGM_DATA_DIR "/name.txt"
 #define NGM_LOG_FILE NGM_DATA_DIR "/client.log" /* readable over FTP; new each start */
 #define NGM_PID_FILE NGM_DATA_DIR "/client.pid" /* lets tools stop this payload */
+#define NGM_CACHE_DIR NGM_DATA_DIR "/cache"    /* resource files of modded servers, logos */
+#define NGM_CHAT_FILE NGM_DATA_DIR "/chat.txt" /* lines put here (e.g. over FTP) are sent as chat */
 
 
 static uint64_t now_ms(void) {
@@ -40,6 +42,22 @@ static void read_line(const char *path, char *out, size_t cap) {
     if (!f) return;
     if (fgets(out, (int)cap, f)) out[strcspn(out, "\r\n")] = 0;
     fclose(f);
+}
+
+/* Until the game has a chat box: every line of chat.txt is sent (chat or
+   /command), then the file is removed. */
+static void chat_file_poll(ngm_client *client) {
+    char line[NGM_MAX_STR + 2];
+    FILE *f;
+    if (ngm_client_state(client) != NGM_CONN_CONNECTED) return;
+    f = fopen(NGM_CHAT_FILE, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0]) printf("[NextGenM] chat.txt: \"%s\" %s\n", line, ngm_strerror(ngm_client_send_chat(client, line)));
+    }
+    fclose(f);
+    remove(NGM_CHAT_FILE);
 }
 
 static void autoconnect_try(ngm_client *client, const char *address) {
@@ -79,6 +97,7 @@ int main(void) {
     cfg.game_version = ps5_game_version(); /* 0 if the game is not running yet */
     read_line(NGM_NAME_FILE, cfg.name, sizeof(cfg.name));
     if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Player");
+    snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", NGM_CACHE_DIR);
 
     ps5_game_api(&api);
     client = ngm_client_create(&cfg, &api);
@@ -88,6 +107,7 @@ int main(void) {
         return 1;
     }
     gta6_set_idle(keep_alive, client);
+    ngm_serverlist_set_cache(ngm_menu_servers(menu), NGM_CACHE_DIR);
 
     hooks = ps5_game_install_hooks(menu);
     printf("[NextGenM] loaded as \"%s\", game menu hooks: %s\n", cfg.name,
@@ -103,6 +123,13 @@ int main(void) {
         if (autoconnect[0] && ngm_client_state(client) == NGM_CONN_DISCONNECTED && t - last_try >= 10000) {
             last_try = t;
             autoconnect_try(client, autoconnect);
+        }
+        {
+            static uint64_t last_chat;
+            if (t - last_chat >= 1000) {
+                last_chat = t;
+                chat_file_poll(client);
+            }
         }
         ps5_game_poll(menu, t);
         ngm_menu_update(menu, t);

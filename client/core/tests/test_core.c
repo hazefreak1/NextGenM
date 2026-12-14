@@ -2,6 +2,8 @@
 #include "ngm_menu.h"
 #include "ngm_loco.h"
 #include "ngm_drive.h"
+#include "ngm_sha256.h"
+#include "ngm_value.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -66,12 +68,140 @@ static void test_decode(void) {
         /* SNAPSHOT with an absurd count must be rejected */
         const uint8_t snap[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x11, 0, 0, 0, 0, 200};
         CHECK(ngm_decode(snap, sizeof(snap), p, NULL) == NGM_ERR_COUNT);
-        /* ROSTER name longer than 32 bytes */
-        uint8_t ro[64] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x12, 1, 1, 0, 1, 33};
-        memset(ro + 9, 'x', 33);
-        CHECK(ngm_decode(ro, 9 + 33, p, NULL) == NGM_ERR_STRING);
+        /* ROSTER name longer than 32 bytes (id 1, PS5, model, name) */
+        uint8_t ro[64] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x12, 1, 1, 0, 1, 0x5D, 0xB7, 0x45, 0x15, 0xE4, 0xDA, 0xF1, 0xFB, 33};
+        memset(ro + 17, 'x', 33);
+        CHECK(ngm_decode(ro, 17 + 33, p, NULL) == NGM_ERR_STRING);
+        ro[16] = 2;
+        CHECK(ngm_decode(ro, 17 + 2, p, NULL) == NGM_OK && p->u.roster.entries[0].model == 0xFBF1DAE41545B75Dull);
     }
     free(p);
+}
+
+static void test_v3_packets(void) {
+    /* Same bytes as protocol/src/tests.rs::wire_layout_is_stable */
+    const uint8_t rel_chat[] = {'N', 'G', 3, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, 'h', 'i'};
+    const uint8_t ack[] = {'N', 'G', 3, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0};
+    uint8_t buf[NGM_MAX_PACKET], msg[64];
+    ngm_packet *p = (ngm_packet *)malloc(sizeof(*p));
+    ngm_message *m = (ngm_message *)malloc(sizeof(*m));
+    int n = ngm_encode_msg_chat(msg, sizeof(msg), "hi");
+    CHECK(n == 7);
+    n = ngm_encode_rel(buf, sizeof(buf), 0x01020304, 0x0506, msg, (size_t)n);
+    CHECK(n == (int)sizeof(rel_chat) && memcmp(buf, rel_chat, sizeof(rel_chat)) == 0);
+    n = ngm_encode_ack(buf, sizeof(buf), 1, 2, 3);
+    CHECK(n == (int)sizeof(ack) && memcmp(buf, ack, sizeof(ack)) == 0);
+
+    /* a REL as the server sends it: keeps the message for in-order delivery */
+    CHECK(ngm_decode(rel_chat, sizeof(rel_chat), p, NULL) == NGM_OK && p->type == NGM_PKT_REL);
+    CHECK(p->u.rel.session_token == 0x01020304u && p->u.rel.seq == 0x0506 && p->u.rel.msg_len == 7);
+    CHECK(ngm_decode_message(p->u.rel.msg, p->u.rel.msg_len, m) == NGM_OK && m->kind == NGM_MSG_CHAT);
+    CHECK(strcmp(m->u.chat.text, "hi") == 0 && m->u.chat.from == 0);
+    CHECK(ngm_decode(rel_chat, 10, p, NULL) < 0); /* no message */
+    CHECK(ngm_decode_message(p->u.rel.msg, 6, m) < 0);
+
+    /* FILE_ENTRY, CHUNK */
+    {
+        uint8_t fe[128] = {0x05, 3, 0, 0, 0, 99, 0, 0, 0};
+        size_t k = 9;
+        memset(fe + k, 9, 32);
+        k += 32;
+        fe[k++] = 4; memcpy(fe + k, "cars", 4); k += 4;
+        fe[k++] = 5; memcpy(fe + k, "a.txt", 5); k += 5;
+        CHECK(ngm_decode_message(fe, k, m) == NGM_OK && m->kind == NGM_MSG_FILE_ENTRY);
+        CHECK(m->u.file_entry.file_id == 3 && m->u.file_entry.size == 99 && m->u.file_entry.sha256[31] == 9);
+        CHECK(!strcmp(m->u.file_entry.resource, "cars") && !strcmp(m->u.file_entry.path, "a.txt"));
+    }
+    {
+        const uint8_t ch[] = {'N', 'G', 3, 0x43, 2, 0, 0, 0, 0, 8, 0, 0, 0x88, 0x13, 0, 0, 3, 0, 1, 2, 3};
+        CHECK(ngm_decode(ch, sizeof(ch), p, NULL) == NGM_OK && p->type == NGM_PKT_CHUNK);
+        CHECK(p->u.chunk.file_id == 2 && p->u.chunk.offset == 2048 && p->u.chunk.total == 5000 && p->u.chunk.len == 3);
+        CHECK(p->u.chunk.data[2] == 3);
+    }
+    /* FETCH: padded without a session, never larger than a packet */
+    n = ngm_encode_fetch(buf, sizeof(buf), 0, NGM_LOGO_FILE_ID, 1024, 1, NGM_UNAUTH_FETCH_MIN_LEN);
+    CHECK(n == NGM_UNAUTH_FETCH_MIN_LEN && buf[3] == NGM_PKT_FETCH && buf[12] == 0 && buf[13] == 4 && buf[16] == 1);
+    CHECK(ngm_encode_fetch(buf, sizeof(buf), 5, 1, 0, 17, 0) == NGM_ERR_ARG);
+    /* EVENT with arguments */
+    {
+        uint8_t args[64];
+        ngm_args_writer w;
+        ngm_args_begin(&w, args, sizeof(args));
+        ngm_args_add_number(&w, 5);
+        ngm_args_add_string(&w, "hi");
+        ngm_args_add_bool(&w, 1);
+        n = ngm_args_end(&w);
+        {
+            /* Same bytes as protocol/src/value.rs::wire_layout_is_stable */
+            const uint8_t expect[] = {6, 3, 0, 3, 5, 0, 0, 0, 5, 2, 0, 'h', 'i', 2};
+            CHECK(n == (int)sizeof(expect) && memcmp(args, expect, sizeof(expect)) == 0);
+        }
+        n = ngm_encode_msg_event(msg, sizeof(msg), "res:ev", args, (size_t)n);
+        CHECK(n > 0 && ngm_decode_message(msg, (size_t)n, m) == NGM_OK && m->kind == NGM_MSG_EVENT);
+        CHECK(!strcmp(m->u.event.name, "res:ev") && m->u.event.args_len == 14);
+    }
+    free(m);
+    free(p);
+}
+
+static void test_values(void) {
+    uint8_t buf[128];
+    char s[32];
+    double d;
+    ngm_args a;
+    ngm_args_writer w;
+    int n;
+    ngm_args_begin(&w, buf, sizeof(buf));
+    ngm_args_add_number(&w, -2270.5);
+    ngm_args_add_number(&w, 4);
+    ngm_args_add_string(&w, "1A57DBC37E9F7092");
+    ngm_args_add_nil(&w);
+    ngm_args_add_string(&w, "12.5");
+    n = ngm_args_end(&w);
+    CHECK(n > 0);
+    CHECK(ngm_args_open(&a, buf, (size_t)n) == 5);
+    CHECK(ngm_args_number(&a, &d) == 0 && d == -2270.5);
+    CHECK(ngm_args_string(&a, s, sizeof(s)) == 0 && strcmp(s, "4") == 0);
+    CHECK(ngm_args_string(&a, s, sizeof(s)) == 0 && strcmp(s, "1A57DBC37E9F7092") == 0);
+    CHECK(ngm_args_peek(&a) == NGM_VAL_NIL && ngm_args_skip(&a) == 0);
+    CHECK(ngm_args_number(&a, &d) == 0 && d == 12.5);
+    CHECK(ngm_args_peek(&a) == -1);
+    CHECK(ngm_args_open(&a, buf, (size_t)n - 1) < 0); /* truncated */
+    CHECK(ngm_args_open(&a, NULL, 0) == 0);
+    {
+        /* nested values are skipped, deep nesting refused */
+        const uint8_t nested[] = {6, 2, 0, 7, 1, 0, 5, 1, 0, 'x', 6, 1, 0, 3, 1, 0, 0, 0, 3, 9, 0, 0, 0};
+        uint8_t deep[80];
+        int i;
+        CHECK(ngm_args_open(&a, nested, sizeof(nested)) == 2);
+        CHECK(ngm_args_skip(&a) == 0 && ngm_args_number(&a, &d) == 0 && d == 9);
+        for (i = 0; i < 25; i++) { deep[3 * i] = 6; deep[3 * i + 1] = 1; deep[3 * i + 2] = 0; }
+        CHECK(ngm_args_open(&a, deep, 75) < 0);
+    }
+}
+
+static void test_sha256(void) {
+    uint8_t d[32];
+    char hex[65];
+    ngm_sha256 s;
+    static char big[1000001];
+    ngm_sha256_digest("abc", 3, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    ngm_sha256_digest("", 0, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    ngm_sha256_digest("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+    memset(big, 'a', 1000000);
+    ngm_sha256_init(&s); /* in uneven pieces */
+    ngm_sha256_update(&s, big, 1);
+    ngm_sha256_update(&s, big, 63);
+    ngm_sha256_update(&s, big, 999936);
+    ngm_sha256_final(&s, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0);
 }
 
 static void test_validation(void) {
@@ -82,6 +212,9 @@ static void test_validation(void) {
     CHECK(!ngm_name_is_valid("   "));
     CHECK(!ngm_name_is_valid("a\tb"));
     CHECK(!ngm_name_is_valid("123456789012345678901234567890123"));
+    CHECK(ngm_chat_is_valid("Hallo"));
+    CHECK(!ngm_chat_is_valid(" "));
+    CHECK(!ngm_chat_is_valid("a\nb"));
     CHECK(ngm_state_is_valid(&s));
     s.pos[0] = NAN;
     CHECK(!ngm_state_is_valid(&s));
@@ -321,6 +454,9 @@ int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
     test_decode();
+    test_v3_packets();
+    test_values();
+    test_sha256();
     test_validation();
     test_parse_address();
     test_serverlist_persistence();

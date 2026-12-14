@@ -1,4 +1,4 @@
-/* NextGenM network protocol v2 – C implementation. Spec: docs/PROTOCOL.md
+/* NextGenM network protocol v3 – C implementation. Spec: docs/PROTOCOL.md
  * Must stay byte-compatible with protocol/src/lib.rs (tested in CI). */
 #ifndef NGM_PROTOCOL_H
 #define NGM_PROTOCOL_H
@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NGM_PROTOCOL_VERSION 2
+#define NGM_PROTOCOL_VERSION 3
 #define NGM_DEFAULT_PORT 27450
 #define NGM_HEADER_LEN 4
 #define NGM_MAX_PACKET 1200
@@ -18,6 +18,14 @@ extern "C" {
 #define NGM_MAX_SNAPSHOT_ENTRIES 22
 #define NGM_MAX_ROSTER_ENTRIES 16
 #define NGM_MAX_STR 255
+#define NGM_CHUNK_SIZE 1024
+#define NGM_MAX_FETCH_COUNT 16
+#define NGM_UNAUTH_FETCH_MIN_LEN 1100
+#define NGM_LOGO_FILE_ID 0
+#define NGM_MAX_MESSAGE_LEN 1180
+#define NGM_MAX_EVENT_ARGS 900
+#define NGM_SHA256_LEN 32
+#define NGM_SERVER_FLAG_MODDED 0x01
 
 enum ngm_platform {
     NGM_PLATFORM_UNKNOWN = 0,
@@ -33,13 +41,28 @@ enum ngm_packet_type {
     NGM_PKT_STATE = 0x10,
     NGM_PKT_SNAPSHOT = 0x11,
     NGM_PKT_ROSTER = 0x12,
-    NGM_PKT_PLAYER_LEFT = 0x13,
     NGM_PKT_PING = 0x20,
     NGM_PKT_PONG = 0x21,
     NGM_PKT_BYE = 0x30,
     NGM_PKT_KICK = 0x31,
     NGM_PKT_QUERY = 0x40,
-    NGM_PKT_INFO = 0x41
+    NGM_PKT_INFO = 0x41,
+    NGM_PKT_FETCH = 0x42,
+    NGM_PKT_CHUNK = 0x43,
+    NGM_PKT_REL = 0x50,
+    NGM_PKT_ACK = 0x51
+};
+
+/* Reliable message kinds (inside NGM_PKT_REL). */
+enum ngm_msg_kind {
+    NGM_MSG_PLAYER_LEFT = 0x01,
+    NGM_MSG_CHAT = 0x02,
+    NGM_MSG_EVENT = 0x03,
+    NGM_MSG_SERVER_INFO = 0x04,
+    NGM_MSG_FILE_ENTRY = 0x05,
+    NGM_MSG_FILES_END = 0x06,
+    NGM_MSG_FILES_READY = 0x07,
+    NGM_MSG_NOTICE = 0x08
 };
 
 enum ngm_reject_reason {
@@ -72,7 +95,9 @@ enum ngm_err {
     NGM_ERR_NET = -10,
     NGM_ERR_RESOLVE = -11,
     NGM_ERR_STATE = -12,
-    NGM_ERR_UNIMPLEMENTED = -13
+    NGM_ERR_UNIMPLEMENTED = -13,
+    NGM_ERR_FULL = -14,
+    NGM_ERR_IO = -15
 };
 
 #define NGM_FLAG_IN_VEHICLE 0x01
@@ -103,8 +128,24 @@ typedef struct ngm_snapshot_entry {
 typedef struct ngm_roster_entry {
     uint16_t player_id;
     uint8_t platform;
+    uint64_t model; /* character model chosen by a server script, 0 = default */
     char name[NGM_MAX_NAME_LEN + 1];
 } ngm_roster_entry;
+
+/* A decoded reliable message. */
+typedef struct ngm_message {
+    uint8_t kind;
+    union {
+        struct { uint16_t player_id; uint8_t reason; } player_left;
+        struct { uint16_t from; char author[NGM_MAX_STR + 1]; char text[NGM_MAX_STR + 1]; } chat;
+        struct { char name[NGM_MAX_STR + 1]; uint16_t args_len; uint8_t args[NGM_MAX_EVENT_ARGS]; } event;
+        struct { char description[NGM_MAX_STR + 1]; uint32_t logo_size; uint8_t logo_sha256[NGM_SHA256_LEN]; } server_info;
+        struct { uint32_t file_id, size; uint8_t sha256[NGM_SHA256_LEN]; char resource[NGM_MAX_STR + 1]; char path[NGM_MAX_STR + 1]; } file_entry;
+        struct { uint16_t count; uint32_t total_size; } files_end;
+        struct { uint16_t ok, failed; } files_ready;
+        struct { char text[NGM_MAX_STR + 1]; } notice;
+    } u;
+} ngm_message;
 
 /* Decoded server-to-client packet. */
 typedef struct ngm_packet {
@@ -114,10 +155,19 @@ typedef struct ngm_packet {
         struct { uint32_t client_nonce; uint8_t reason; char message[NGM_MAX_STR + 1]; } reject;
         struct { uint32_t server_tick; uint8_t count; ngm_snapshot_entry entries[NGM_MAX_SNAPSHOT_ENTRIES]; } snapshot;
         struct { uint8_t count; ngm_roster_entry entries[NGM_MAX_ROSTER_ENTRIES]; } roster;
-        struct { uint16_t player_id; uint8_t reason; } player_left;
         struct { uint32_t ping_id; } pong;
         struct { uint8_t reason; char message[NGM_MAX_STR + 1]; } kick;
-        struct { uint32_t nonce; uint16_t players; uint16_t max_players; uint32_t game_version; uint8_t platform_mask; char name[NGM_MAX_STR + 1]; char description[NGM_MAX_STR + 1]; } info;
+        struct {
+            uint32_t nonce; uint16_t players; uint16_t max_players; uint32_t game_version; uint8_t platform_mask;
+            char name[NGM_MAX_STR + 1]; char description[NGM_MAX_STR + 1];
+            uint32_t logo_size; uint8_t logo_sha256[NGM_SHA256_LEN];
+            uint16_t resource_files; uint32_t download_size; uint8_t flags;
+        } info;
+        struct { uint32_t file_id, offset, total; uint16_t len; uint8_t data[NGM_CHUNK_SIZE]; } chunk;
+        /* REL: the message stays encoded (msg/msg_len), decode it with
+           ngm_decode_message once it is due (in order). */
+        struct { uint32_t session_token; uint16_t seq; uint16_t msg_len; uint8_t msg[NGM_MAX_MESSAGE_LEN]; } rel;
+        struct { uint32_t session_token; uint16_t next; uint32_t mask; } ack;
     } u;
 } ngm_packet;
 
@@ -127,13 +177,28 @@ int ngm_encode_state(uint8_t *buf, size_t cap, uint32_t session_token, uint32_t 
 int ngm_encode_ping(uint8_t *buf, size_t cap, uint32_t session_token, uint32_t ping_id);
 int ngm_encode_bye(uint8_t *buf, size_t cap, uint32_t session_token);
 int ngm_encode_query(uint8_t *buf, size_t cap, uint32_t nonce);
+/* pad_to: zero-pad the packet to at least this many bytes (logo without a
+   session: NGM_UNAUTH_FETCH_MIN_LEN). */
+int ngm_encode_fetch(uint8_t *buf, size_t cap, uint32_t session_token, uint32_t file_id, uint32_t offset, uint8_t count, size_t pad_to);
+/* msg: an encoded message (ngm_encode_msg_*). */
+int ngm_encode_rel(uint8_t *buf, size_t cap, uint32_t session_token, uint16_t seq, const uint8_t *msg, size_t msg_len);
+int ngm_encode_ack(uint8_t *buf, size_t cap, uint32_t session_token, uint16_t next, uint32_t mask);
+
+/* Encoders for client-to-server messages. */
+int ngm_encode_msg_chat(uint8_t *buf, size_t cap, const char *text);
+int ngm_encode_msg_event(uint8_t *buf, size_t cap, const char *name, const uint8_t *args, size_t args_len);
+int ngm_encode_msg_files_ready(uint8_t *buf, size_t cap, uint16_t ok, uint16_t failed);
 
 /* Decodes a server-to-client packet. On NGM_ERR_VERSION, *peer_version
  * (if non-NULL) receives the version from the header. */
 int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_version);
+/* Decodes one message (kind byte + body, as inside a REL packet). */
+int ngm_decode_message(const uint8_t *buf, size_t len, ngm_message *out);
 
 /* 1..32 bytes, no control chars, not only spaces. */
 int ngm_name_is_valid(const char *name);
+/* 1..255 bytes, no control chars, not only spaces. */
+int ngm_chat_is_valid(const char *text);
 int ngm_state_is_valid(const ngm_player_state *s);
 const char *ngm_platform_name(uint8_t platform);
 const char *ngm_strerror(int err);

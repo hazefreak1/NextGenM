@@ -21,6 +21,8 @@ typedef int ngm_socklen;
 typedef socklen_t ngm_socklen;
 #endif
 
+#define NGM_NET_RCVBUF (1024 * 1024)
+
 int ngm_net_init(void) {
 #ifdef _WIN32
     WSADATA d;
@@ -74,11 +76,18 @@ int ngm_net_open(const ngm_addr *peer, ngm_sock *out) {
         DWORD ret = 0;
         WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12) /* SIO_UDP_CONNRESET */, &off, sizeof(off), NULL, 0, &ret, NULL, NULL);
     }
+    {
+        int sz = NGM_NET_RCVBUF;
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char *)&sz, sizeof(sz));
+    }
     *out = (ngm_sock)s;
 #else
     int s = socket(sa->sa_family, SOCK_DGRAM, IPPROTO_UDP);
-    int fl;
+    int fl, sz = NGM_NET_RCVBUF;
     if (s < 0) return NGM_ERR_NET;
+    /* A big receive buffer keeps snapshots and download chunks that arrive
+       while the game thread is busy (the OS may cap it; that is fine). */
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const void *)&sz, sizeof(sz));
     fl = fcntl(s, F_GETFL, 0);
     if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { close(s); return NGM_ERR_NET; }
     *out = (ngm_sock)s;

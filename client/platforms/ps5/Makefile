@@ -22,7 +22,7 @@ CORE := ../../core
 SRCS := main.c game_ps5.c gta6_ped.c \
         $(CORE)/src/ngm_protocol.c $(CORE)/src/ngm_net.c $(CORE)/src/ngm_client.c \
         $(CORE)/src/ngm_serverlist.c $(CORE)/src/ngm_menu.c $(CORE)/src/ngm_loco.c \
-        $(CORE)/src/ngm_drive.c
+        $(CORE)/src/ngm_drive.c $(CORE)/src/ngm_sha256.c $(CORE)/src/ngm_value.c
 
 CFLAGS := -std=gnu99 -O2 -Wall -Wno-unreachable-code-generic-assoc -I$(CORE)/include -D_DEFAULT_SOURCE -DNGM_PS5=1
 LDLIBS :=

@@ -26,6 +26,8 @@ const FULL_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 const UNAUTH_PER_IP_PER_SEC: u32 = 10;
 /// Unauthenticated logo FETCHes per IP and second (padded, so no amplification).
 const UNAUTH_FETCH_PER_IP_PER_SEC: u32 = 200;
+/// Chunk requests a player may have waiting (over the speed limit).
+const MAX_FETCH_QUEUE: usize = 1024;
 /// Script events queued at most per round (TriggerEvent loops).
 const MAX_EVENTS_PER_ROUND: usize = 1000;
 
@@ -50,6 +52,8 @@ pub struct Player {
     last_full: Instant,
     /// Download budget in bytes (refilled every tick).
     dl_budget: f64,
+    /// Requested chunks waiting for budget: (file id, offset).
+    fetch_queue: VecDeque<(u32, u32)>,
     chat_times: VecDeque<Instant>,
     overflow: bool,
 }
@@ -194,6 +198,12 @@ impl Lobby {
 
     pub fn tick_interval(&self) -> Duration {
         Duration::from_secs(1) / u32::from(self.cfg.tick_rate)
+    }
+
+    /// Download bytes a player may get per tick.
+    fn dl_per_tick(&self) -> f64 {
+        (f64::from(self.cfg.download_rate_kb) * 1024.0 / f64::from(self.cfg.tick_rate))
+            .max(CHUNK_SIZE as f64)
     }
 
     fn download_size(&self) -> u64 {
@@ -406,11 +416,12 @@ impl Lobby {
             self.last_roster = now;
         }
 
-        let per_tick =
-            f64::from(self.cfg.download_rate_kb) * 1024.0 / f64::from(self.cfg.tick_rate);
-        let cap = (per_tick * 2.0).max((CHUNK_SIZE * usize::from(MAX_FETCH_COUNT)) as f64);
-        for p in self.players.values_mut() {
-            p.dl_budget = (p.dl_budget + per_tick).min(cap);
+        let per_tick = self.dl_per_tick();
+        let addrs: Vec<SocketAddr> = self.players.keys().copied().collect();
+        for addr in addrs {
+            let p = self.players.get_mut(&addr).unwrap();
+            p.dl_budget = (p.dl_budget + per_tick).min(per_tick * 2.0);
+            self.serve_fetches(addr, &mut out);
         }
 
         let all: Vec<SocketAddr> = self.players.keys().copied().collect();
@@ -651,7 +662,8 @@ impl Lobby {
             rel_in: ReliableIn::default(),
             sent: HashMap::new(),
             last_full: now,
-            dl_budget: (CHUNK_SIZE * usize::from(MAX_FETCH_COUNT)) as f64,
+            dl_budget: self.dl_per_tick(),
+            fetch_queue: VecDeque::new(),
             chat_times: VecDeque::new(),
             overflow: false,
         };
@@ -1081,23 +1093,42 @@ impl Lobby {
             return;
         };
         p.last_seen = now;
-        let file = if file_id == LOGO_FILE_ID {
-            self.logo.as_ref()
-        } else {
-            self.files.iter().find(|f| f.id == file_id)
-        };
-        let Some(file) = file else { return };
+        // Over the speed limit the requests wait for the next ticks instead
+        // of being dropped (the client would only ask again after a timeout).
         let mut off = offset;
         for _ in 0..count {
-            if p.dl_budget < CHUNK_SIZE as f64 {
-                break; // over the speed limit: the client asks again
+            if p.fetch_queue.len() >= MAX_FETCH_QUEUE {
+                break;
             }
-            let Some(c) = chunk(file, off) else { break };
+            if !p.fetch_queue.contains(&(file_id, off)) {
+                p.fetch_queue.push_back((file_id, off)); // a repeat while it waits counts once
+            }
+            off = off.saturating_add(CHUNK_SIZE as u32);
+        }
+        self.serve_fetches(from, out);
+    }
+
+    /// Sends queued chunks while the player's budget lasts.
+    fn serve_fetches(&mut self, addr: SocketAddr, out: &mut Outgoing) {
+        let Some(p) = self.players.get_mut(&addr) else {
+            return;
+        };
+        while p.dl_budget >= CHUNK_SIZE as f64 {
+            let Some((file_id, off)) = p.fetch_queue.pop_front() else {
+                break;
+            };
+            let file = if file_id == LOGO_FILE_ID {
+                self.logo.as_ref()
+            } else {
+                self.files.iter().find(|f| f.id == file_id)
+            };
+            let Some(c) = file.and_then(|f| chunk(f, off)) else {
+                continue;
+            };
             if let Packet::Chunk { data, .. } = &c {
                 p.dl_budget -= data.len() as f64;
             }
-            out.push((from, c));
-            off = off.saturating_add(CHUNK_SIZE as u32);
+            out.push((addr, c));
         }
     }
 
