@@ -14,6 +14,8 @@
 #include <string.h>
 
 static int failures = 0;
+#include "ngm_ipc.h"
+
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
 static void test_wire_layout(void) {
@@ -763,6 +765,21 @@ static void test_crypto(void) {
     CHECK(ngm_random(s1, 32) == 0 && ngm_random(s2, 32) == 0 && memcmp(s1, s2, 32) != 0);
 }
 
+static void test_ipc(void) {
+    ngm_ipc_join j;
+    char out[NGM_IPC_LINE_MAX];
+    CHECK(ngm_ipc_parse("status\n", &j) == NGM_IPC_STATUS);
+    CHECK(ngm_ipc_parse("leave", &j) == NGM_IPC_LEAVE);
+    CHECK(ngm_ipc_parse("join 192.168.1.5 27450\n", &j) == NGM_IPC_JOIN && !strcmp(j.host, "192.168.1.5") && j.port == 27450);
+    CHECK(ngm_ipc_parse("join play.example.org 1", &j) == NGM_IPC_JOIN && j.port == 1);
+    CHECK(ngm_ipc_parse("join host 0", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("join host 70000", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("join bad;host 27450", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("join host 27450 more", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_parse("", &j) == NGM_IPC_BAD && ngm_ipc_parse("reboot", &j) == NGM_IPC_BAD);
+    CHECK(ngm_ipc_status(NULL, 1, out, sizeof(out)) > 0 && !strcmp(out, "status 0 1 0 0 0 0 0 \n"));
+}
+
 int main(void) {
     if (ngm_net_init() != NGM_OK) return 2;
     test_wire_layout();
@@ -774,6 +791,7 @@ int main(void) {
     test_client_scripts();
     test_validation();
     test_parse_address();
+    test_ipc();
     test_serverlist_persistence();
     test_menu_flow();
     test_loco();
