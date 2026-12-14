@@ -37,3 +37,13 @@ against `preview/fake_payload.py`, without a console.
 
 The renderer, font data (Inter, SIL OFL 1.1), pad and memory code come from
 skbenni/yapfast-ps5. The app frame is drakmor/ps5-native-app-boilerplate.
+
+## Known issue
+
+**Opening the app goes straight back to the home screen and starts GTA VI**
+(seen on the console, 2026-12-14). The payload was already joined to a server
+through `autoconnect.txt`. When the app opened, the game check still saw the
+closing GTA VI, so the old connection was kept and counted as "files ready".
+Fixed in 2793d44: opening always drops that connection, and only a connection
+made after opening starts the game. This is **not yet tested on the console**.
+Until it is, remove `/data/nextgenm/autoconnect.txt` before using the app.
