@@ -222,8 +222,8 @@ typedef struct remote_ped {
     int have_last;
     /* jump and crouch */
     int was_jumping, was_crouching;
-    uint64_t jump_ms, duck_ms;
-    int pose_seen; /* what the ped reports: bit 0 jumping, bit 1 ducking (logged on change) */
+    uint64_t jump_ms, duck_ms, pose_ms;
+    int pose_seen; /* what the ped reports: bit 0 jumping, bit 1 ducking, bit 2 read once (logged on change) */
 } remote_ped;
 
 /* The local player's vehicle, polled every 500 ms (natives). */
@@ -611,30 +611,47 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
 static void remote_step(remote_ped *r, uint32_t age_ms);
 
 #define JUMP_HOLD_MS 700 /* no walk orders this long after a jump */
-#define DUCK_MS 1500     /* each crouch order lasts this long ... */
-#define DUCK_RENEW_MS 1000 /* ... and is renewed this often while the player crouches */
+#define CROUCH_CHECK_MS 1000 /* how often a crouching ped is checked (and crouched again) */
+#define STAND_SPEED 1.0f /* m/s: below this a jump counts as one from standing */
 
 /* Jump and crouch of a ped on foot, from the player's flags. Returns 1 while
-   a fresh jump should not get a walk order. */
+   a fresh jump should not get a walk order.
+   TASK_JUMP works only on a ped that moves [proven: standing peds did not
+   jump, walking/running/sprinting ones did]. From standing, the ped is put in
+   the run state for the jump and back to idle at once: a real jump, about
+   1.3 m forward, which the position sync then corrects [measured on Jason]. */
 static int remote_pose(remote_ped *r, const ngm_player_state *s) {
     int jumping = !!(s->flags & NGM_FLAG_JUMPING), crouching = !!(s->flags & NGM_FLAG_CROUCHING);
     uint64_t now = r->step_ms;
     if (!gta6_pose_ready(g_game.pid, g_game.off)) return 0;
     if (jumping && !r->was_jumping) {
+        int standing = hypotf(s->vel[0], s->vel[1]) < STAND_SPEED;
+        if (standing) gta6_ped_motion(g_game.pid, g_game.off, &r->ref, GTA6_MOTION_RUN);
         if (gta6_ped_jump(g_game.pid, g_game.off, &r->ref) == 0) r->jump_ms = now;
         else printf("[NextGenM] #%u: jump failed: %s\n", r->id, gta6_ped_error());
+        if (standing)
+            gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
     }
-    if (crouching != r->was_crouching) printf("[NextGenM] #%u: %s\n", r->id, crouching ? "crouches" : "stands up");
-    if (crouching && (!r->was_crouching || now - r->duck_ms >= DUCK_RENEW_MS)) {
-        if (gta6_ped_duck(g_game.pid, g_game.off, &r->ref, DUCK_MS) == 0) r->duck_ms = now;
+    if (crouching != r->was_crouching) {
+        printf("[NextGenM] #%u: %s\n", r->id, crouching ? "crouches" : "stands up");
+        gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+        r->duck_ms = now;
     }
     r->was_jumping = jumping;
     r->was_crouching = crouching;
-    if (jumping || crouching || r->pose_seen) { /* log what the game reports for the ped (proof) */
+    if (now - r->pose_ms >= (jumping ? 100u : 250u)) {
         int j = 0, d = 0, seen;
-        if (gta6_ped_pose(g_game.pid, g_game.off, &r->ref, &j, &d) == 0 && (seen = j | d << 1) != r->pose_seen) {
-            printf("[NextGenM] #%u: ped reports jumping=%d ducking=%d\n", r->id, j, d);
-            r->pose_seen = seen;
+        r->pose_ms = now;
+        if (gta6_ped_pose(g_game.pid, g_game.off, &r->ref, r->ped, &j, &d) == 0) {
+            if ((seen = j | d << 1 | 4) != r->pose_seen) { /* log what the game reports for the ped (proof) */
+                printf("[NextGenM] #%u: ped reports jumping=%d ducking=%d\n", r->id, j, d);
+                r->pose_seen = seen;
+            }
+            /* crouch lost (a snap, a jump): crouch again; standing up likewise */
+            if (!j && d != crouching && now - r->duck_ms >= CROUCH_CHECK_MS) {
+                gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+                r->duck_ms = now;
+            }
         }
     }
     return r->jump_ms && now - r->jump_ms < JUMP_HOLD_MS;
@@ -752,16 +769,15 @@ static int local_ref(void) {
     return 0;
 }
 
-/* Our own jump and crouch, as the game reports them (IS_PED_JUMPING,
-   IS_PED_DUCKING), polled every 100 ms. Without those natives: a jump guessed
-   from rising fast, no crouch. */
+/* Our own jump (IS_PED_JUMPING) and crouch (collision height), polled
+   every 100 ms. Without them: a jump guessed from rising fast, no crouch. */
 static void local_pose(uint64_t now, ngm_player_state *out) {
     if (out->flags & NGM_FLAG_IN_VEHICLE) return;
     if (g_natives_ok > 0 && gta6_pose_ready(g_game.pid, g_game.off)) {
         if (now - g_local.pose_ms >= 100 && local_ref() == 0) {
             int j = 0, d = 0;
             g_local.pose_ms = now;
-            if (gta6_ped_pose(g_game.pid, g_game.off, &g_local.ref, &j, &d) == 0) {
+            if (gta6_ped_pose(g_game.pid, g_game.off, &g_local.ref, g_local.ped, &j, &d) == 0) {
                 if (j != g_local.jumping || d != g_local.ducking)
                     printf("[NextGenM] we: jumping=%d ducking=%d\n", j, d);
                 g_local.jumping = j;
