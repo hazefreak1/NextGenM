@@ -564,9 +564,17 @@ static void test_drive(void) {
     CHECK(ngm_drive_step(car, &s, 0.3f, &c) == NGM_DRIVE_PUSH && fabsf(c.vel[0] - (10 + 3 * NGM_DRIVE_PULL)) < 1e-3f);
     /* age is capped: 10 s old is treated as NGM_DRIVE_MAX_AGE_S */
     CHECK(ngm_drive_step(car, &s, 10.0f, &c) == NGM_DRIVE_PUSH && fabsf(c.vel[0] - (10 + 5 * NGM_DRIVE_PULL * 0.8f)) < 1e-3f);
-    /* far off: snap to the target */
+    /* far off: snap to the target (at 10 m/s the limit is 7.5 m) */
     s.pos[1] = 7;
-    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_SNAP && c.pos[1] == 7 && c.vel[0] == 10);
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH);
+    s.pos[1] = 8;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_SNAP && c.pos[1] == 8 && c.vel[0] == 10);
+    /* fast: 20 m behind at 30 m/s is pulled, 25 m is placed */
+    s.vel[0] = 30; s.pos[1] = 0; s.pos[0] = 20;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH);
+    s.pos[0] = 25;
+    CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_SNAP);
+    s.vel[0] = 10; s.pos[0] = 0;
     /* parked but displaced: pulled back */
     s.vel[0] = 0; s.pos[1] = 0; s.pos[0] = 1;
     CHECK(ngm_drive_step(car, &s, 0, &c) == NGM_DRIVE_PUSH && c.vel[0] > 0);

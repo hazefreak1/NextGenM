@@ -24,7 +24,8 @@ int ngm_drive_step(const float car_pos[3], const ngm_player_state *s, float age_
     out->roll = s->roll;
     out->heading = s->heading;
 
-    if (dist > NGM_DRIVE_SNAP_M) {
+    /* fast cars fall a few metres behind on any hiccup: pull them back, place only when far off */
+    if (dist > fmaxf(NGM_DRIVE_SNAP_M, speed * NGM_DRIVE_SNAP_S)) {
         out->action = NGM_DRIVE_SNAP;
         for (i = 0; i < 3; i++) {
             out->pos[i] = target[i];

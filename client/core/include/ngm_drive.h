@@ -14,7 +14,8 @@
 extern "C" {
 #endif
 
-#define NGM_DRIVE_SNAP_M 6.0f       /* farther than this: place directly */
+#define NGM_DRIVE_SNAP_M 6.0f       /* farther than this: place directly ... */
+#define NGM_DRIVE_SNAP_S 0.75f      /* ... or than this many seconds of the sender's travel, if more */
 #define NGM_DRIVE_PULL 2.0f         /* m/s of correction per metre of error */
 #define NGM_DRIVE_MAX_PULL 8.0f     /* cap of the correction, m/s */
 #define NGM_DRIVE_REST_SPEED 0.2f   /* below this the sender counts as parked */
