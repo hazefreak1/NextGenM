@@ -82,8 +82,8 @@ static void test_decode(void) {
 
 static void test_v3_packets(void) {
     /* Same bytes as protocol/src/tests.rs::wire_layout_is_stable */
-    const uint8_t rel_chat[] = {'N', 'G', 3, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, 'h', 'i'};
-    const uint8_t ack[] = {'N', 'G', 3, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0};
+    const uint8_t rel_chat[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, 'h', 'i'};
+    const uint8_t ack[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0};
     uint8_t buf[NGM_MAX_PACKET], msg[64];
     ngm_packet *p = (ngm_packet *)malloc(sizeof(*p));
     ngm_message *m = (ngm_message *)malloc(sizeof(*m));
@@ -117,7 +117,7 @@ static void test_v3_packets(void) {
         CHECK(!strcmp(m->u.file_entry.resource, "cars") && !strcmp(m->u.file_entry.path, "a.txt"));
     }
     {
-        const uint8_t ch[] = {'N', 'G', 3, 0x43, 2, 0, 0, 0, 0, 8, 0, 0, 0x88, 0x13, 0, 0, 3, 0, 1, 2, 3};
+        const uint8_t ch[] = {'N', 'G', NGM_PROTOCOL_VERSION, 0x43, 2, 0, 0, 0, 0, 8, 0, 0, 0x88, 0x13, 0, 0, 3, 0, 1, 2, 3};
         CHECK(ngm_decode(ch, sizeof(ch), p, NULL) == NGM_OK && p->type == NGM_PKT_CHUNK);
         CHECK(p->u.chunk.file_id == 2 && p->u.chunk.offset == 2048 && p->u.chunk.total == 5000 && p->u.chunk.len == 3);
         CHECK(p->u.chunk.data[2] == 3);
@@ -198,6 +198,31 @@ static void test_sha256(void) {
     ngm_sha256_digest("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, d);
     ngm_sha256_hex(d, hex);
     CHECK(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+    /* HMAC (RFC 4231 #2), PBKDF2 and the account key/proof (same values in server/src/accounts.rs) */
+    ngm_hmac_sha256("Jefe", 4, "what do ya want for nothing?", 28, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") == 0);
+    ngm_pbkdf2_sha256("password", 8, "salt", 4, 1, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b") == 0);
+    ngm_pbkdf2_sha256("password", 8, "salt", 4, 4096, d);
+    ngm_sha256_hex(d, hex);
+    CHECK(strcmp(hex, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a") == 0);
+    {
+        uint8_t salt[21], msg[36];
+        int i;
+        for (i = 0; i < 16; i++) salt[i] = (uint8_t)(i + 1);
+        memcpy(salt + 16, "benni", 5);
+        ngm_pbkdf2_sha256("geheim-123", 10, salt, 21, NGM_AUTH_ITERATIONS, d);
+        ngm_sha256_hex(d, hex);
+        CHECK(strcmp(hex, "c5a607128d33bc5186d3cb4041027cfbe8dc2ff49304fa0efb1c5b59ceb67cd9") == 0);
+        memset(msg, 9, 32);
+        msg[32] = 77; msg[33] = 0; msg[34] = 0; msg[35] = 0;
+        ngm_hmac_sha256(d, 32, msg, 36, d);
+        ngm_sha256_hex(d, hex);
+        CHECK(strcmp(hex, "4fe5d6458a8f76673daba56a6f6012ee0c206bbf7664513c37ba397b375a4dc3") == 0);
+    }
+    CHECK(ngm_account_name_is_valid("Benni_99") && !ngm_account_name_is_valid("ab") && !ngm_account_name_is_valid("a b c"));
     memset(big, 'a', 1000000);
     ngm_sha256_init(&s); /* in uneven pieces */
     ngm_sha256_update(&s, big, 1);
@@ -243,6 +268,9 @@ static int fs_teleport(void *u, const float pos[3], float h) {
     return 0;
 }
 static void fs_notify(void *u, const char *m) { (void)u; snprintf(g_notice, sizeof(g_notice), "%s", m); }
+static int g_chat_sent;
+static char g_chat_text[128];
+static int fs_chat(void *u, const char *t) { (void)u; g_chat_sent++; snprintf(g_chat_text, sizeof(g_chat_text), "%s", t); return 0; }
 
 static void test_client_scripts(void) {
     ngm_game_api game;
@@ -268,7 +296,8 @@ static void test_client_scripts(void) {
         "end)\n"
         "AddEventHandler('demo:notNet', function() ShowNotification('should not run') end)\n"
         "AddEventHandler('onClientResourceStart', function(r) ShowNotification('started ' .. r) end)\n"
-        "CreateThread(function() Wait(100) ShowNotification(json.encode({ a = { 1, 2 } }) .. tostring(io) .. tostring(os)) end)\n";
+        "CreateThread(function() Wait(100) ShowNotification(json.encode({ a = { 1, 2 } }) .. tostring(io) .. tostring(os)) end)\n"
+        "RegisterCommand('where', function(_, args, raw) ShowNotification(raw .. '|' .. #args .. '|' .. args[2]) ExecuteCommand('hello server') end)\n";
     if (f) { fputs("[{\"x\": 1.5, \"y\": 2, \"z\": 3}, {\"x\": -2270, \"y\": -5709, \"z\": 4.5}]", f); fclose(f); }
     memset(&game, 0, sizeof(game));
     game.get_local_state = fs_local;
@@ -278,6 +307,7 @@ static void test_client_scripts(void) {
     env.send_event = fs_send;
     env.file_path = fs_path;
     env.server_id = fs_id;
+    env.send_chat = fs_chat;
     s = ngm_script_create(&game, &env);
     CHECK(s != NULL);
     CHECK(ngm_script_load(s, "demo", "client.lua", code, strlen(code)) == NGM_OK);
@@ -317,6 +347,12 @@ static void test_client_scripts(void) {
         CHECK((clock() - t0) / CLOCKS_PER_SEC < 6);
         CHECK(ngm_script_server_event(s, "demo:go", args, (size_t)n) == 1 && g_teleports == 2);
     }
+    /* client commands run locally; unknown ones belong to the server */
+    g_sent_count = 0;
+    CHECK(ngm_script_command(s, "Where a b") == 1);
+    CHECK(strcmp(g_notice, "Where a b|2|b") == 0);
+    CHECK(g_chat_sent == 1 && strcmp(g_chat_text, "/hello server") == 0);
+    CHECK(ngm_script_command(s, "kick 3") == 0);
     /* binary chunks are refused */
     CHECK(ngm_script_load(s, "bin", "c.lua", "\x1bLua", 4) < 0);
     (void)text;

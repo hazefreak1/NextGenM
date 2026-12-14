@@ -15,7 +15,19 @@ struct ngm_menu {
     char lines[NGM_MENU_MAX_LINES][NGM_MENU_LINE_LEN];
     int line_count;
     char detail[NGM_MAX_STR + 128];
+    /* ACCOUNT screen: step 0 = choose, 1 = name, 2 = password, 3 = repeat (create) */
+    int acc_step, acc_create;
+    char acc_name[NGM_MAX_NAME_LEN + 1];
+    char acc_pw[128];
 };
+
+/* ACCOUNT screen: 0 = Log in, 1 = Create account, 2 = Leave server. */
+#define ACCOUNT_LINES 3
+
+static void acc_clear(ngm_menu *m) {
+    memset(m->acc_pw, 0, sizeof(m->acc_pw)); /* do not keep the password around */
+    m->acc_step = 0;
+}
 
 /* SESSION screen: 0 = Resume, 1 = Chat, 2 = Leave server. */
 #define SESSION_LINES 3
@@ -128,13 +140,82 @@ void ngm_menu_input(ngm_menu *m, ngm_menu_input_t in, uint64_t now_ms) {
     case NGM_SCREEN_CHAT:
         if (in == NGM_IN_BACK) m->screen = NGM_SCREEN_SESSION;
         break;
+    case NGM_SCREEN_ACCOUNT:
+        if (m->acc_step) { /* typing: Back returns to the choice */
+            if (in == NGM_IN_BACK) acc_clear(m);
+            break;
+        }
+        if (ngm_client_auth_state(m->client) == NGM_AUTH_PENDING) break;
+        if (in == NGM_IN_UP) m->selected = (m->selected + ACCOUNT_LINES - 1) % ACCOUNT_LINES;
+        else if (in == NGM_IN_DOWN) m->selected = (m->selected + 1) % ACCOUNT_LINES;
+        else if (in == NGM_IN_ACCEPT && m->selected < 2) {
+            m->acc_create = m->selected == 1;
+            m->acc_step = 1;
+            set_status(m, "");
+        } else if (in == NGM_IN_BACK || (in == NGM_IN_ACCEPT && m->selected == 2)) {
+            ngm_client_disconnect(m->client);
+            acc_clear(m);
+            m->screen = NGM_SCREEN_SERVERS;
+            m->selected = 0;
+            set_status(m, "Left the server");
+            ngm_serverlist_refresh(&m->servers, now_ms);
+        }
+        break;
     default:
         break;
     }
 }
 
+static void acc_text(ngm_menu *m, const char *text) {
+    int rc;
+    if (!text) { /* keyboard cancelled */
+        acc_clear(m);
+        return;
+    }
+    switch (m->acc_step) {
+    case 1:
+        if (!ngm_account_name_is_valid(text)) {
+            set_status(m, "Account names: 3–24 letters, digits, _ or -");
+            return; /* ask again */
+        }
+        snprintf(m->acc_name, sizeof(m->acc_name), "%s", text);
+        m->acc_step = 2;
+        set_status(m, "");
+        return;
+    case 2:
+        if (m->acc_create && strlen(text) < 6) {
+            set_status(m, "The password needs at least 6 characters");
+            return;
+        }
+        snprintf(m->acc_pw, sizeof(m->acc_pw), "%s", text);
+        if (m->acc_create) {
+            m->acc_step = 3;
+            set_status(m, "");
+            return;
+        }
+        break;
+    case 3:
+        if (strcmp(text, m->acc_pw) != 0) {
+            memset(m->acc_pw, 0, sizeof(m->acc_pw));
+            m->acc_step = 2;
+            set_status(m, "The passwords differ – again");
+            return;
+        }
+        break;
+    default:
+        return;
+    }
+    rc = ngm_client_login(m->client, m->acc_name, m->acc_pw, m->acc_create, 1);
+    acc_clear(m);
+    set_status(m, rc == NGM_OK ? (m->acc_create ? "Creating the account …" : "Logging in …") : "Could not send – try again");
+}
+
 void ngm_menu_text(ngm_menu *m, const char *text, uint64_t now_ms) {
     int idx;
+    if (m && m->screen == NGM_SCREEN_ACCOUNT) {
+        acc_text(m, text);
+        return;
+    }
     if (m && m->screen == NGM_SCREEN_CHAT) {
         m->screen = NGM_SCREEN_SESSION;
         if (!text || !*text) return;
@@ -159,9 +240,28 @@ void ngm_menu_update(ngm_menu *m, uint64_t now_ms) {
     if (!m) return;
     ngm_client_update(m->client, now_ms);
     if (m->screen == NGM_SCREEN_SERVERS) ngm_serverlist_update(&m->servers, now_ms);
+    if (ngm_client_state(m->client) == NGM_CONN_CONNECTED) {
+        ngm_auth_state a = ngm_client_auth_state(m->client);
+        if (a == NGM_AUTH_NEEDED && m->screen != NGM_SCREEN_ACCOUNT) {
+            /* the server asks for an account: the menu opens itself */
+            const char *why = ngm_client_auth_message(m->client);
+            m->screen = NGM_SCREEN_ACCOUNT;
+            m->selected = 0;
+            acc_clear(m);
+            set_status(m, *why ? why : "This server needs an account – log in or create one");
+        } else if (m->screen == NGM_SCREEN_ACCOUNT && a == NGM_AUTH_NEEDED && m->acc_step == 0 &&
+                   ngm_client_auth_status(m->client) > 0) {
+            set_status(m, ngm_client_auth_message(m->client)); /* wrong password etc. */
+        } else if (m->screen == NGM_SCREEN_ACCOUNT && a == NGM_AUTH_OK) {
+            acc_clear(m);
+            m->screen = NGM_SCREEN_CLOSED; /* logged in: into the world */
+            set_status(m, "");
+        }
+    }
     if (m->screen == NGM_SCREEN_CONNECTING) {
         ngm_conn_state st = ngm_client_state(m->client);
-        if (st == NGM_CONN_CONNECTED) {
+        ngm_auth_state a = ngm_client_auth_state(m->client);
+        if (st == NGM_CONN_CONNECTED && a != NGM_AUTH_NEEDED && a != NGM_AUTH_PENDING) {
             m->screen = NGM_SCREEN_CLOSED; /* back into the world */
             set_status(m, "");
         } else if (st == NGM_CONN_DISCONNECTED) {
@@ -169,7 +269,9 @@ void ngm_menu_update(ngm_menu *m, uint64_t now_ms) {
             set_status(m, ngm_client_last_error(m->client));
         }
     }
-    if ((m->screen == NGM_SCREEN_SESSION || m->screen == NGM_SCREEN_CHAT) && ngm_client_state(m->client) != NGM_CONN_CONNECTED) {
+    if ((m->screen == NGM_SCREEN_SESSION || m->screen == NGM_SCREEN_CHAT || m->screen == NGM_SCREEN_ACCOUNT) &&
+        ngm_client_state(m->client) != NGM_CONN_CONNECTED) {
+        acc_clear(m);
         m->screen = NGM_SCREEN_SERVERS;
         m->selected = 0;
         set_status(m, ngm_client_last_error(m->client));
@@ -229,6 +331,22 @@ void ngm_menu_view_get(ngm_menu *m, ngm_menu_view *v) {
         snprintf(m->title, sizeof(m->title), "Online Mode");
         snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Cancel");
         break;
+    case NGM_SCREEN_ACCOUNT: {
+        static const char *prompts[4] = {"", "Account name (3–24 letters, digits, _ -)", "Password", "Repeat the password"};
+        snprintf(m->title, sizeof(m->title), "Account – %s", ngm_client_server_name(m->client));
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Log in");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Create account");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Leave server");
+        snprintf(m->detail, sizeof(m->detail), "%s",
+                 "Your account belongs to this server: it keeps your progress. The password never leaves your console.");
+        v->detail = m->detail;
+        if (m->acc_step >= 1 && m->acc_step <= 3) {
+            v->wants_text = 1;
+            v->text_prompt = prompts[m->acc_step];
+            v->text_secret = m->acc_step >= 2;
+        }
+        break;
+    }
     case NGM_SCREEN_SESSION:
     case NGM_SCREEN_CHAT: {
         ngm_download_info d;

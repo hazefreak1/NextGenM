@@ -1,5 +1,7 @@
 //! NextGenM dedicated server.
 
+pub mod accounts;
+pub mod admin;
 pub mod config;
 pub mod lobby;
 pub mod script;

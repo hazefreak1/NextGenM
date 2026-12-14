@@ -1,4 +1,4 @@
-/* NextGenM network protocol v3 – C implementation. Spec: docs/PROTOCOL.md
+/* NextGenM network protocol v4 – C implementation. Spec: docs/PROTOCOL.md
  * Must stay byte-compatible with protocol/src/lib.rs (tested in CI). */
 #ifndef NGM_PROTOCOL_H
 #define NGM_PROTOCOL_H
@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define NGM_PROTOCOL_VERSION 3
+#define NGM_PROTOCOL_VERSION 4
 #define NGM_DEFAULT_PORT 27450
 #define NGM_HEADER_LEN 4
 #define NGM_MAX_PACKET 1200
@@ -64,7 +64,26 @@ enum ngm_msg_kind {
     NGM_MSG_FILE_ENTRY = 0x05,
     NGM_MSG_FILES_END = 0x06,
     NGM_MSG_FILES_READY = 0x07,
-    NGM_MSG_NOTICE = 0x08
+    NGM_MSG_NOTICE = 0x08,
+    NGM_MSG_AUTH_CHALLENGE = 0x09,
+    NGM_MSG_AUTH = 0x0A,
+    NGM_MSG_AUTH_RESULT = 0x0B
+};
+
+/* Accounts (see docs/PROTOCOL.md). */
+#define NGM_AUTH_ITERATIONS 20000
+#define NGM_AUTH_SALT_LEN 16
+#define NGM_AUTH_LOGIN 0
+#define NGM_AUTH_REGISTER 1
+enum ngm_auth_status {
+    NGM_AUTH_STATUS_OK = 0,
+    NGM_AUTH_STATUS_WRONG_PASSWORD = 1,
+    NGM_AUTH_STATUS_UNKNOWN_ACCOUNT = 2,
+    NGM_AUTH_STATUS_NAME_TAKEN = 3,
+    NGM_AUTH_STATUS_INVALID_NAME = 4,
+    NGM_AUTH_STATUS_TOO_MANY_TRIES = 5,
+    NGM_AUTH_STATUS_BANNED = 6,
+    NGM_AUTH_STATUS_NOT_WHITELISTED = 7
 };
 
 enum ngm_reject_reason {
@@ -72,7 +91,9 @@ enum ngm_reject_reason {
     NGM_REJECT_PROTOCOL_MISMATCH = 2,
     NGM_REJECT_GAME_VERSION_MISMATCH = 3,
     NGM_REJECT_PLATFORM_NOT_ALLOWED = 4,
-    NGM_REJECT_INVALID_NAME = 5
+    NGM_REJECT_INVALID_NAME = 5,
+    NGM_REJECT_BANNED = 6,         /* the message says why and for how long */
+    NGM_REJECT_NOT_WHITELISTED = 7
 };
 
 enum ngm_leave_reason {
@@ -146,6 +167,8 @@ typedef struct ngm_message {
         struct { uint16_t count; uint32_t total_size; } files_end;
         struct { uint16_t ok, failed; } files_ready;
         struct { char text[NGM_MAX_STR + 1]; } notice;
+        struct { uint8_t flags; uint8_t salt[NGM_AUTH_SALT_LEN]; uint8_t nonce[32]; } auth_challenge;
+        struct { uint8_t status; uint32_t account_id; char account[NGM_MAX_STR + 1]; char message[NGM_MAX_STR + 1]; } auth_result;
     } u;
 } ngm_message;
 
@@ -190,6 +213,7 @@ int ngm_encode_ack(uint8_t *buf, size_t cap, uint32_t session_token, uint16_t ne
 int ngm_encode_msg_chat(uint8_t *buf, size_t cap, const char *text);
 int ngm_encode_msg_event(uint8_t *buf, size_t cap, const char *name, const uint8_t *args, size_t args_len);
 int ngm_encode_msg_files_ready(uint8_t *buf, size_t cap, uint16_t ok, uint16_t failed);
+int ngm_encode_msg_auth(uint8_t *buf, size_t cap, uint8_t mode, const char *account, const uint8_t proof[32]);
 
 /* Decodes a server-to-client packet. On NGM_ERR_VERSION, *peer_version
  * (if non-NULL) receives the version from the header. */
@@ -201,6 +225,8 @@ int ngm_decode_message(const uint8_t *buf, size_t len, ngm_message *out);
 int ngm_name_is_valid(const char *name);
 /* 1..255 bytes, no control chars, not only spaces. */
 int ngm_chat_is_valid(const char *text);
+/* Account names: 3–24 characters, letters, digits, _ and -. */
+int ngm_account_name_is_valid(const char *name);
 int ngm_state_is_valid(const ngm_player_state *s);
 const char *ngm_platform_name(uint8_t platform);
 const char *ngm_strerror(int err);

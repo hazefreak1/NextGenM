@@ -90,6 +90,30 @@ end
 
 function GetGameTimer() return now_ms end
 
+-- exports('name', fn) offers a function to other resources;
+-- exports.resource:name(...) or exports['resource']:name(...) calls one.
+local export_proxies = {}
+exports = setmetatable({}, {
+    __call = function(_, name, fn)
+        assert(type(name) == "string" and type(fn) == "function", "exports(name, function)")
+        native.export_register(name, fn)
+    end,
+    __index = function(_, res)
+        local proxy = export_proxies[res]
+        if proxy then return proxy end
+        proxy = setmetatable({}, {
+            __index = function(p, fname)
+                return function(first, ...)
+                    if first == p then return native.export_call(res, fname, ...) end
+                    return native.export_call(res, fname, first, ...)
+                end
+            end,
+        })
+        export_proxies[res] = proxy
+        return proxy
+    end,
+})
+
 Citizen = {
     CreateThread = CreateThread,
     Wait = Wait,

@@ -52,7 +52,7 @@ RegisterCommand('me', function(src, args)
     SendChatMessage(-1, '* ' .. GetPlayerName(src), table.concat(args, ' '))
 end)
 
--- an admin command, only from the server console
+-- an admin command: admins in the chat and the server console
 RegisterCommand('announce', function(_, args)
     SendNotice(-1, table.concat(args, ' '))
 end, true)

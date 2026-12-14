@@ -102,3 +102,62 @@ void ngm_sha256_hex(const uint8_t d[32], char out[65]) {
     }
     out[64] = 0;
 }
+
+void ngm_hmac_sha256(const void *key, size_t key_len, const void *msg, size_t msg_len, uint8_t out[32]) {
+    uint8_t k[64], pad[64], inner[32];
+    ngm_sha256 s;
+    int i;
+    memset(k, 0, sizeof(k));
+    if (key_len > 64) ngm_sha256_digest(key, key_len, k);
+    else memcpy(k, key, key_len);
+    for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;
+    ngm_sha256_init(&s);
+    ngm_sha256_update(&s, pad, 64);
+    ngm_sha256_update(&s, msg, msg_len);
+    ngm_sha256_final(&s, inner);
+    for (i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;
+    ngm_sha256_init(&s);
+    ngm_sha256_update(&s, pad, 64);
+    ngm_sha256_update(&s, inner, 32);
+    ngm_sha256_final(&s, out);
+}
+
+void ngm_pbkdf2_sha256(const void *password, size_t pw_len, const void *salt, size_t salt_len, uint32_t iterations,
+                       uint8_t out[32]) {
+    /* one block (32 bytes); HMAC keyed with the password, pads computed once */
+    uint8_t k[64], ipad[64], opad[64], u[32], first[256];
+    ngm_sha256 base_i, base_o, s;
+    uint32_t n;
+    int i;
+    memset(k, 0, sizeof(k));
+    if (pw_len > 64) ngm_sha256_digest(password, pw_len, k);
+    else memcpy(k, password, pw_len);
+    for (i = 0; i < 64; i++) {
+        ipad[i] = k[i] ^ 0x36;
+        opad[i] = k[i] ^ 0x5c;
+    }
+    ngm_sha256_init(&base_i);
+    ngm_sha256_update(&base_i, ipad, 64);
+    ngm_sha256_init(&base_o);
+    ngm_sha256_update(&base_o, opad, 64);
+    /* U1 = HMAC(P, salt || INT(1)) */
+    if (salt_len > sizeof(first) - 4) salt_len = sizeof(first) - 4;
+    memcpy(first, salt, salt_len);
+    first[salt_len] = 0; first[salt_len + 1] = 0; first[salt_len + 2] = 0; first[salt_len + 3] = 1;
+    s = base_i;
+    ngm_sha256_update(&s, first, salt_len + 4);
+    ngm_sha256_final(&s, u);
+    s = base_o;
+    ngm_sha256_update(&s, u, 32);
+    ngm_sha256_final(&s, u);
+    memcpy(out, u, 32);
+    for (n = 1; n < iterations; n++) {
+        s = base_i;
+        ngm_sha256_update(&s, u, 32);
+        ngm_sha256_final(&s, u);
+        s = base_o;
+        ngm_sha256_update(&s, u, 32);
+        ngm_sha256_final(&s, u);
+        for (i = 0; i < 32; i++) out[i] ^= u[i];
+    }
+}

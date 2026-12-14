@@ -39,6 +39,9 @@ fn world() -> World {
     w.players.insert(
         3,
         PlayerView {
+            admin: false,
+            account_id: 12,
+            identifiers: vec!["ip:10.0.0.1".into(), "name:lucia".into()],
             name: "Lucia".into(),
             platform: "ps5".into(),
             ip: "10.0.0.1".into(),
@@ -130,7 +133,7 @@ fn events_commands_threads_and_files() {
     let mut cv = BTreeMap::new();
     cv.insert("motd".into(), "Welcome".into());
     cv.insert("n".into(), "7".into());
-    let mut h = ScriptHost::new(d.0.clone(), &[], cv);
+    let mut h = ScriptHost::new(d.0.clone(), &[], cv, d.0.join("data"));
     assert_eq!(h.resource_names(), ["base"]);
     let files: Vec<String> = h.client_files().iter().map(|f| f.path.clone()).collect();
     assert_eq!(files, ["client.lua", "data/a.txt", "data/b.txt"]);
@@ -184,13 +187,13 @@ fn events_commands_threads_and_files() {
         }]
     );
 
-    assert!(h.command("tp", 3, &["10".into(), "20".into()], "tp 10 20"));
+    assert!(h.command("tp", 3, &["10".into(), "20".into()], "tp 10 20", false));
     assert!(
         matches!(&h.take_actions()[0], Action::ClientEvent { name, args, .. }
         if name == "ngm:teleport" && args[..2] == [Value::Num(10.0), Value::Num(20.0)])
     );
-    assert!(!h.command("nope", 3, &[], "nope"));
-    assert!(h.command("admin", 3, &[], "admin"));
+    assert!(!h.command("nope", 3, &[], "nope", false));
+    assert!(h.command("admin", 3, &[], "admin", false));
     assert!(matches!(&h.take_actions()[0], Action::Notice { .. }));
 
     h.tick(); // the thread starts and waits one tick
@@ -208,7 +211,7 @@ fn events_commands_threads_and_files() {
     h.restart("base").unwrap();
     assert!(h.is_running("base"));
     h.stop("base").unwrap();
-    assert!(!h.command("tp", 3, &[], "tp"));
+    assert!(!h.command("tp", 3, &[], "tp", false));
 }
 
 #[test]
@@ -239,7 +242,7 @@ fn endless_loop_is_stopped_and_broken_resources_skipped() {
             "AddEventHandler('x', function() SendNotice(-1, 'ok') end)",
         )],
     );
-    let mut h = ScriptHost::new(d.0.clone(), &[], BTreeMap::new());
+    let mut h = ScriptHost::new(d.0.clone(), &[], BTreeMap::new(), d.0.join("data"));
     assert_eq!(h.resource_names(), ["a_loop", "d_ok"]);
     let t = Instant::now();
     h.dispatch("x", 0, &[], false);
@@ -269,7 +272,12 @@ fn resource_files_stay_inside() {
             "#,
         )],
     );
-    let mut h = ScriptHost::new(d.0.clone(), &["save".into()], BTreeMap::new());
+    let mut h = ScriptHost::new(
+        d.0.clone(),
+        &["save".into()],
+        BTreeMap::new(),
+        d.0.join("data"),
+    );
     h.dispatch("check", 0, &[], false);
     assert_eq!(h.take_actions().len(), 1);
     assert!(!d.0.join("escape.txt").exists());
@@ -280,7 +288,7 @@ fn example_resources_work() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../deploy/resources");
     let mut cv = BTreeMap::new();
     cv.insert("motd".into(), "Hi there".into());
-    let mut h = ScriptHost::new(dir, &[], cv);
+    let mut h = ScriptHost::new(dir, &[], cv, std::env::temp_dir().join("ngm-example-data"));
     assert_eq!(h.resource_names(), ["assets-demo", "basic"]);
     let files: Vec<String> = h
         .client_files()
@@ -305,20 +313,134 @@ fn example_resources_work() {
         target: 3,
         text: "Hi there".into()
     }));
-    assert!(h.command("players", 3, &[], "players"));
+    assert!(h.command("players", 3, &[], "players", false));
     assert!(matches!(&h.take_actions()[0], Action::Chat { text, .. } if text.contains("#3 Lucia")));
     assert!(h.command(
         "car",
         3,
         &["0x1A57DBC37E9F7092".into()],
-        "car 0x1A57DBC37E9F7092"
+        "car 0x1A57DBC37E9F7092",
+        false
     ));
     assert!(
         matches!(&h.take_actions()[0], Action::ClientEvent { name, args, .. }
         if name == "ngm:spawnVehicle" && args[0] == Value::Str("1A57DBC37E9F7092".into()))
     );
-    assert!(h.command("car", 3, &["zz".into()], "car zz"));
+    assert!(h.command("car", 3, &["zz".into()], "car zz", false));
     assert!(
         matches!(&h.take_actions()[0], Action::Chat { text, .. } if text == "Invalid model key")
+    );
+}
+
+#[test]
+fn exports_kvp_admin_natives_and_hot_reload() {
+    let d = tmp("v21");
+    resource(
+        &d.0,
+        "bank",
+        "server_script 's.lua'",
+        &[(
+            "s.lua",
+            r#"
+            exports('balance', function(id) return GetResourceKvpInt('money:' .. id), 'EUR' end)
+            exports('pay', function(id, amount)
+                SetResourceKvpInt('money:' .. id, GetResourceKvpInt('money:' .. id) + amount)
+                return true
+            end)
+            "#,
+        )],
+    );
+    resource(
+        &d.0,
+        "shop",
+        "server_script 's.lua'",
+        &[(
+            "s.lua",
+            r#"
+            RegisterCommand('buy', function(src)
+                exports.bank:pay(src, 50)
+                local money, cur = exports['bank']:balance(src)
+                SetResourceKvp('last', GetPlayerName(src))
+                SendNotice(src, money .. ' ' .. cur .. ' ' .. tostring(IsPlayerAdmin(src)) .. ' ' .. GetPlayerIdentifiers(src)[2])
+            end)
+            RegisterCommand('punish', function(src, args)
+                BanPlayer(tonumber(args[1]), '2h', 'griefing')
+                ExecuteCommand('say done')
+            end, true)
+            RegisterCommand('missing', function() exports.nope:thing() end)
+            "#,
+        )],
+    );
+    let data = d.0.join("data");
+    let mut h = ScriptHost::new(d.0.clone(), &[], BTreeMap::new(), data.clone());
+    let mut w = world();
+    w.players.get_mut(&3).unwrap().admin = true;
+    h.set_world(w);
+    assert!(h.command("buy", 3, &[], "buy", false));
+    assert_eq!(
+        h.take_actions(),
+        [Action::Notice {
+            target: 3,
+            text: "50 EUR true name:lucia".into()
+        }]
+    );
+    assert!(h.command("buy", 3, &[], "buy", false));
+    assert!(
+        matches!(&h.take_actions()[0], Action::Notice { text, .. } if text.starts_with("100 EUR"))
+    );
+    // a calling error does not break the host
+    assert!(h.command("missing", 3, &[], "missing", false));
+    assert!(h.take_actions().is_empty());
+
+    // restricted: only admins (or the console)
+    assert!(h.command("punish", 3, &["4".into()], "punish 4", false));
+    assert!(
+        matches!(&h.take_actions()[0], Action::Notice { text, .. } if text.contains("only for admins"))
+    );
+    assert!(h.command("punish", 3, &["4".into()], "punish 4", true));
+    assert_eq!(
+        h.take_actions(),
+        [
+            Action::Ban {
+                player: 4,
+                seconds: 7200,
+                reason: "griefing".into()
+            },
+            Action::Command {
+                line: "say done".into()
+            }
+        ]
+    );
+
+    // the KVP store survives a restart of the server
+    drop(h);
+    let mut h = ScriptHost::new(d.0.clone(), &[], BTreeMap::new(), data.clone());
+    h.set_world(world());
+    assert!(h.command("buy", 3, &[], "buy", false));
+    assert!(
+        matches!(&h.take_actions()[0], Action::Notice { text, .. } if text.starts_with("150 EUR false"))
+    );
+    assert!(data.join("kvp").join("shop.json").exists());
+
+    // hot reload: a changed file restarts the resource
+    assert!(h.reload_changed().is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        d.0.join("shop").join("s.lua"),
+        "RegisterCommand('buy', function(src) SendNotice(src, 'new version') end)",
+    )
+    .unwrap();
+    assert_eq!(h.reload_changed(), ["shop"]);
+    assert!(h.command("buy", 3, &[], "buy", false));
+    assert_eq!(
+        h.take_actions(),
+        [Action::Notice {
+            target: 3,
+            text: "new version".into()
+        }]
+    );
+    assert!(
+        !h.command("punish", 0, &[], "punish", true),
+        "old commands are gone"
     );
 }

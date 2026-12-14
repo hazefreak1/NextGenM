@@ -16,7 +16,7 @@
 //! The full API is documented in `docs/SCRIPTING.md`.
 
 use mlua::{
-    Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table,
+    Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, MultiValue, RegistryKey, StdLib, Table,
     Value as LuaValue, VmState,
 };
 use ngm_protocol::value::Value;
@@ -40,6 +40,10 @@ pub const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 /// What scripts can see of a player.
 #[derive(Debug, Clone, Default)]
 pub struct PlayerView {
+    pub admin: bool,
+    /// 0 = no accounts on this server
+    pub account_id: u32,
+    pub identifiers: Vec<String>,
     pub name: String,
     pub platform: String,
     pub ip: String,
@@ -87,6 +91,16 @@ pub enum Action {
         player: u16,
         model: u64,
     },
+    /// BanPlayer: seconds 0 = permanent.
+    Ban {
+        player: u16,
+        seconds: u64,
+        reason: String,
+    },
+    /// ExecuteCommand: a console line.
+    Command {
+        line: String,
+    },
 }
 
 /// A file clients download.
@@ -106,16 +120,23 @@ struct Shared {
     /// command name -> (resource, restricted)
     commands: HashMap<String, (String, bool)>,
     deadline: Option<Instant>,
+    /// (resource, export name) -> the function in that resource's state
+    exports: HashMap<(String, String), (Lua, Arc<RegistryKey>)>,
+    /// resource -> its key/value store (SetResourceKvp)
+    kvp: HashMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 struct Resource {
     name: String,
     lua: Lua,
     client_files: Vec<ClientFile>,
+    /// Sizes and change times of its files, for hot reload.
+    fingerprint: u64,
 }
 
 pub struct ScriptHost {
     dir: PathBuf,
+    data_dir: PathBuf,
     convars: Arc<BTreeMap<String, String>>,
     shared: Arc<Mutex<Shared>>,
     running: Vec<Resource>,
@@ -177,6 +198,24 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
         }
     }
     m(pattern.as_bytes(), path.as_bytes())
+}
+
+/// Sizes and change times of all files of a resource folder (hot reload).
+fn fingerprint(root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut all = vec![];
+    walk(root, "", &mut all);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for f in &all {
+        f.hash(&mut h);
+        if let Ok(m) = fs::metadata(root.join(f)) {
+            m.len().hash(&mut h);
+            if let Ok(t) = m.modified() {
+                t.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -345,6 +384,15 @@ pub fn parse_model(v: &LuaValue) -> Option<u64> {
     }
 }
 
+fn save_kvp(path: &Path, text: &str) {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if fs::write(path, text).is_err() {
+        tracing::error!(file = %path.display(), "cannot save the KVP store (is data_dir writable?)");
+    }
+}
+
 fn strip_colors(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
@@ -386,9 +434,15 @@ impl ScriptHost {
     /// Starts the resources in `dir`: those in `list` in that order, or all
     /// folders (alphabetically) if `list` is empty. A broken resource is
     /// logged and skipped.
-    pub fn new(dir: PathBuf, list: &[String], convars: BTreeMap<String, String>) -> ScriptHost {
+    pub fn new(
+        dir: PathBuf,
+        list: &[String],
+        convars: BTreeMap<String, String>,
+        data_dir: PathBuf,
+    ) -> ScriptHost {
         let mut host = ScriptHost {
             dir,
+            data_dir,
             convars: Arc::new(convars),
             shared: Arc::new(Mutex::new(Shared::default())),
             running: vec![],
@@ -500,6 +554,7 @@ impl ScriptHost {
             });
         }
 
+        self.kvp_load(name);
         let lua = self.new_state(name, &root).map_err(|e| e.to_string())?;
         let mut server_paths = vec![];
         for pat in manifest.shared.iter().chain(&manifest.server) {
@@ -524,6 +579,7 @@ impl ScriptHost {
             name: name.to_string(),
             lua,
             client_files,
+            fingerprint: fingerprint(&root),
         });
         self.dispatch("onResourceStart", 0, &[Value::Str(name.to_string())], false);
         Ok(())
@@ -535,11 +591,11 @@ impl ScriptHost {
         };
         self.dispatch("onResourceStop", 0, &[Value::Str(name.to_string())], false);
         self.running.remove(i);
-        self.shared
-            .lock()
-            .unwrap()
-            .commands
-            .retain(|_, (res, _)| res != name);
+        let mut sh = self.shared.lock().unwrap();
+        sh.commands.retain(|_, (res, _)| res != name);
+        sh.exports.retain(|(res, _), _| res != name);
+        sh.kvp.remove(name);
+        drop(sh);
         tracing::info!(resource = name, "resource stopped");
         Ok(())
     }
@@ -592,7 +648,14 @@ impl ScriptHost {
 
     /// Runs a command registered with RegisterCommand. `source` 0 = console.
     /// Returns false if no resource registered it.
-    pub fn command(&mut self, name: &str, source: u16, args: &[String], raw: &str) -> bool {
+    pub fn command(
+        &mut self,
+        name: &str,
+        source: u16,
+        args: &[String],
+        raw: &str,
+        admin: bool,
+    ) -> bool {
         let owner = {
             let s = self.shared.lock().unwrap();
             s.commands.get(name).cloned()
@@ -600,10 +663,10 @@ impl ScriptHost {
         let Some((res, restricted)) = owner else {
             return false;
         };
-        if restricted && source != 0 {
+        if restricted && source != 0 && !admin {
             self.shared.lock().unwrap().actions.push(Action::Notice {
                 target: i64::from(source),
-                text: format!("/{name} is only allowed from the server console"),
+                text: format!("/{name} is only for admins"),
             });
             return true;
         }
@@ -620,6 +683,36 @@ impl ScriptHost {
             tracing::warn!(resource = %res, command = name, "script error: {e}");
         }
         true
+    }
+
+    /// Restarts every resource whose files changed since it started (hot
+    /// reload). Returns the names restarted.
+    pub fn reload_changed(&mut self) -> Vec<String> {
+        let changed: Vec<String> = self
+            .running
+            .iter()
+            .filter(|r| fingerprint(&self.dir.join(&r.name)) != r.fingerprint)
+            .map(|r| r.name.clone())
+            .collect();
+        for n in &changed {
+            tracing::info!(resource = %n, "files changed: restarting");
+            if let Err(e) = self.restart(n) {
+                tracing::error!(resource = %n, "could not start: {e}");
+            }
+        }
+        changed
+    }
+
+    fn kvp_path(&self, res: &str) -> PathBuf {
+        self.data_dir.join("kvp").join(format!("{res}.json"))
+    }
+
+    fn kvp_load(&self, res: &str) {
+        let map = fs::read_to_string(self.kvp_path(res))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        self.shared.lock().unwrap().kvp.insert(res.to_string(), map);
     }
 
     /// Resumes due threads and timers (call every server tick).
@@ -763,7 +856,7 @@ impl ScriptHost {
                 Ok(())
             })?,
         )?;
-        g.set("__ngm", native)?;
+        g.set("__ngm", native.clone())?;
 
         // ---- players
         let sh = self.shared.clone();
@@ -869,6 +962,211 @@ impl ScriptHost {
                 Ok(())
             })?,
         )?;
+        with_player(&lua, self.shared.clone(), "GetPlayerAccountId", |_, p| {
+            Ok(if p.account_id == 0 {
+                LuaValue::Nil
+            } else {
+                LuaValue::Integer(i64::from(p.account_id))
+            })
+        })?;
+        with_player(&lua, self.shared.clone(), "IsPlayerAdmin", |_, p| {
+            Ok(LuaValue::Boolean(p.admin))
+        })?;
+        with_player(
+            &lua,
+            self.shared.clone(),
+            "GetPlayerIdentifiers",
+            |lua, p| {
+                Ok(LuaValue::Table(lua.create_sequence_from(
+                    p.identifiers.iter().map(String::as_str),
+                )?))
+            },
+        )?;
+        let sh = self.shared.clone();
+        g.set(
+            "BanPlayer",
+            lua.create_function(
+                move |_, (id, dur, reason): (LuaValue, LuaValue, Option<String>)| {
+                    let id = player_id(&id)
+                        .ok_or_else(|| mlua::Error::runtime("BanPlayer: invalid player id"))?;
+                    let seconds = match &dur {
+                        LuaValue::Nil => 0,
+                        LuaValue::Integer(m) if *m >= 0 => (*m as u64) * 60,
+                        LuaValue::Number(m) if *m >= 0.0 => (*m * 60.0) as u64,
+                        LuaValue::String(s) => crate::admin::parse_duration(&s.to_string_lossy())
+                            .ok_or_else(|| {
+                            mlua::Error::runtime(
+                                "BanPlayer: duration like \"30m\", \"2h\", \"7d\" or \"perm\"",
+                            )
+                        })?,
+                        _ => {
+                            return Err(mlua::Error::runtime(
+                                "BanPlayer: duration in minutes or like \"7d\"",
+                            ))
+                        }
+                    };
+                    sh.lock().unwrap().actions.push(Action::Ban {
+                        player: id,
+                        seconds,
+                        reason: reason.unwrap_or_else(|| "Banned by the server".into()),
+                    });
+                    Ok(())
+                },
+            )?,
+        )?;
+        let sh = self.shared.clone();
+        g.set(
+            "ExecuteCommand",
+            lua.create_function(move |_, line: String| {
+                let line = line.trim().trim_start_matches('/').to_string();
+                if !line.is_empty() {
+                    sh.lock().unwrap().actions.push(Action::Command { line });
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // ---- exports between resources
+        let sh = self.shared.clone();
+        let res = res_name.clone();
+        native.set(
+            "export_register",
+            lua.create_function(move |lua, (name, f): (String, Function)| {
+                let key = lua.create_registry_value(f)?;
+                sh.lock()
+                    .unwrap()
+                    .exports
+                    .insert((res.clone(), name), (lua.clone(), Arc::new(key)));
+                Ok(())
+            })?,
+        )?;
+        let sh = self.shared.clone();
+        native.set(
+            "export_call",
+            lua.create_function(move |lua, args: MultiValue| {
+                let mut it = args.into_iter();
+                let (Some(LuaValue::String(res)), Some(LuaValue::String(name))) =
+                    (it.next(), it.next())
+                else {
+                    return Err(mlua::Error::runtime(
+                        "exports: use exports.resource:name(...)",
+                    ));
+                };
+                let (res, name) = (res.to_str()?.to_string(), name.to_str()?.to_string());
+                let target = sh
+                    .lock()
+                    .unwrap()
+                    .exports
+                    .get(&(res.clone(), name.clone()))
+                    .cloned();
+                let Some((target, key)) = target else {
+                    return Err(mlua::Error::runtime(format!(
+                        "no export '{name}' in resource '{res}' (not started?)"
+                    )));
+                };
+                // values travel between the two Lua states as plain data
+                let rest: MultiValue = it.collect();
+                let args = values(&rest);
+                let f: Function = target.registry_value(&key)?;
+                let out: MultiValue = f.call(MultiValue::from_iter(lua_args(&target, &args)?))?;
+                let back = values(&out);
+                Ok(MultiValue::from_iter(lua_args(lua, &back)?))
+            })?,
+        )?;
+
+        // ---- key/value store of the resource (data_dir/kvp/<resource>.json)
+        let kvp_path = self.kvp_path(name);
+        for (fname, kind) in [
+            ("SetResourceKvp", 0u8),
+            ("SetResourceKvpInt", 1),
+            ("SetResourceKvpFloat", 2),
+        ] {
+            let shared = self.shared.clone();
+            let res = res_name.clone();
+            let path = kvp_path.clone();
+            g.set(
+                fname,
+                lua.create_function(move |_, (key, v): (String, LuaValue)| {
+                    let jv = match (kind, &v) {
+                        (0, LuaValue::String(s)) => {
+                            serde_json::Value::String(s.to_str()?.to_string())
+                        }
+                        (1, LuaValue::Integer(i)) => serde_json::Value::from(*i),
+                        (1, LuaValue::Number(n)) => serde_json::Value::from(*n as i64),
+                        (2, LuaValue::Integer(i)) => serde_json::Value::from(*i as f64),
+                        (2, LuaValue::Number(n)) => serde_json::Value::from(*n),
+                        _ => return Err(mlua::Error::runtime("SetResourceKvp: wrong value type")),
+                    };
+                    if key.is_empty() || key.len() > 255 {
+                        return Err(mlua::Error::runtime(
+                            "SetResourceKvp: key must be 1–255 bytes",
+                        ));
+                    }
+                    let mut s = shared.lock().unwrap();
+                    let map = s.kvp.entry(res.clone()).or_default();
+                    map.insert(key, jv);
+                    let text = serde_json::to_string_pretty(map).unwrap_or_default();
+                    drop(s);
+                    save_kvp(&path, &text);
+                    Ok(())
+                })?,
+            )?;
+        }
+        for (fname, kind) in [
+            ("GetResourceKvpString", 0u8),
+            ("GetResourceKvpInt", 1),
+            ("GetResourceKvpFloat", 2),
+        ] {
+            let shared = self.shared.clone();
+            let res = res_name.clone();
+            g.set(
+                fname,
+                lua.create_function(move |lua, key: String| {
+                    let v = shared
+                        .lock()
+                        .unwrap()
+                        .kvp
+                        .get(&res)
+                        .and_then(|m| m.get(&key))
+                        .cloned();
+                    Ok(match (kind, v) {
+                        (0, Some(serde_json::Value::String(t))) => {
+                            LuaValue::String(lua.create_string(t)?)
+                        }
+                        (1, Some(serde_json::Value::Number(n))) => {
+                            LuaValue::Integer(n.as_i64().unwrap_or(0))
+                        }
+                        (1, _) => LuaValue::Integer(0),
+                        (2, Some(serde_json::Value::Number(n))) => {
+                            LuaValue::Number(n.as_f64().unwrap_or(0.0))
+                        }
+                        (2, _) => LuaValue::Number(0.0),
+                        _ => LuaValue::Nil,
+                    })
+                })?,
+            )?;
+        }
+        {
+            let shared = self.shared.clone();
+            let res = res_name.clone();
+            let path = kvp_path.clone();
+            g.set(
+                "DeleteResourceKvp",
+                lua.create_function(move |_, key: String| {
+                    let mut s = shared.lock().unwrap();
+                    let text = s.kvp.get_mut(&res).and_then(|map| {
+                        map.remove(&key)
+                            .map(|_| serde_json::to_string_pretty(map).unwrap_or_default())
+                    });
+                    drop(s);
+                    if let Some(text) = text {
+                        save_kvp(&path, &text);
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+
         let sh = self.shared.clone();
         g.set(
             "SetPlayerModel",

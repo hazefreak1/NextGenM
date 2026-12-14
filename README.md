@@ -30,6 +30,9 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | Server: **Lua resources** like FiveM (fxmanifest, events, commands, threads, convars, files) | ✅ done, tested ([docs/SCRIPTING.md](docs/SCRIPTING.md)) |
 | **Downloads** of resource files: SHA-256 checked, cached, speed limit, works with packet loss | ✅ done, tested (20 % loss in CI) |
 | **Client scripts** (Lua 5.4, sandboxed) run on every client, use downloaded files (`LoadResourceFile`) | ✅ done, tested (desktop + CI), built into the PS5 payload |
+| **Accounts** on both server kinds: log in / create once before joining, fixed account ids for save games, password never sent | ✅ done, tested (CI); account screen in the menu logic, PS5: `account.txt` until the menu is drawn in game |
+| **Admins, bans, whitelist**: `/login`, `kick`/`ban`/`unban`/`bans`/`whitelist` in chat and console, kept on disk | ✅ done, tested (CI) |
+| Scripting: `exports`, KVP store, hot reload, client commands, `BanPlayer`, `ExecuteCommand` | ✅ done, tested |
 | Install on Ubuntu (systemd) – one script per server kind, Docker | ✅ |
 | Client core (C): connect, player sync, server list with logo, Online Mode menu logic (with chat), movement logic, downloads | ✅ done, tested |
 | Desktop simulator (test client without the game) | ✅ |
@@ -52,7 +55,8 @@ What works in game today: join a server, see the other players walk, run and dri
 1. Run a server (below) and note its address.
 2. On the console, put the address into `/data/nextgenm/autoconnect.txt` (for example over FTP), e.g. `192.168.1.10:27450`. Optional: your name in `/data/nextgenm/name.txt`.
 3. Start GTA VI, load into the world, then send `nextgenm.elf` (from the CI artifacts) to your ELF loader (port 9021).
-4. The payload logs to `/data/nextgenm/client.log` (chat lines too). To chat or send a `/command`, put a line into `/data/nextgenm/chat.txt`.
+4. Account: put your account name (line 1) and a password (line 2) into `/data/nextgenm/account.txt` – the payload logs in, or creates the account the first time, and remembers it (`accounts.txt`). (In game this will be the account screen of the Online Mode menu.)
+5. The payload logs to `/data/nextgenm/client.log` (chat lines too). To chat or send a `/command`, put a line into `/data/nextgenm/chat.txt`.
 
 Details: [client/platforms/ps5/README.md](client/platforms/ps5/README.md).
 
@@ -73,6 +77,8 @@ curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/instal
 The scripts install `ngm-server` to `/opt/nextgenm`, create `/etc/nextgenm/server.toml`, set up the systemd service `nextgenm` and open UDP port **27450** in `ufw` (if active). The modded one puts the resources into `/var/lib/nextgenm/resources`. Running the other script later switches the server over (the config is kept). Without a release they build from source.
 
 Name, description and logo: `name`, `description` and `logo = "logo.png"` (a PNG or JPEG next to the config, at most 256 KiB) in `server.toml`.
+
+Admins: `admins = ["name:You"]` or `admin_password` (then `/login <password>` in the chat); bans and the whitelist: see [docs/SCRIPTING.md](docs/SCRIPTING.md#admins-bans-whitelist).
 
 ```sh
 sudo nano /etc/nextgenm/server.toml     # name, description, max players ...

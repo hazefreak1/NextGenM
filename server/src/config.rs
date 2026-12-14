@@ -41,6 +41,22 @@ pub struct Config {
     pub chat_per_10s: u32,
     /// Settings scripts read with GetConvar("name", "default").
     pub convars: BTreeMap<String, toml::Value>,
+    /// Where the server keeps what it writes (bans.json, whitelist.json,
+    /// kvp/). "" = the working directory (systemd and Docker: /var/lib/nextgenm).
+    pub data_dir: String,
+    /// Admins by identifier: "ip:203.0.113.5", "name:Benni".
+    pub admins: Vec<String>,
+    /// `/login <password>` in the chat makes a player admin. "" = off.
+    /// Chat is not encrypted: use a password used nowhere else.
+    pub admin_password: String,
+    /// Only players on the whitelist (whitelist.json) and admins may join.
+    pub whitelist: bool,
+    /// Modded servers: restart a resource when one of its files changes.
+    pub hot_reload: bool,
+    /// Every player logs in or creates an account (once) before joining;
+    /// accounts get fixed ids (scripts: GetPlayerAccountId). Kept in
+    /// data_dir/accounts.json.
+    pub accounts: bool,
 
     /// Directory of the config file (relative paths start here).
     #[serde(skip)]
@@ -67,6 +83,12 @@ impl Default for Config {
             download_rate_kb: 4096,
             chat_per_10s: 10,
             convars: BTreeMap::new(),
+            data_dir: String::new(),
+            admins: vec![],
+            admin_password: String::new(),
+            whitelist: false,
+            hot_reload: false,
+            accounts: true,
             base_dir: PathBuf::from("."),
         }
     }
@@ -156,6 +178,16 @@ impl Config {
         if !(1..=1000).contains(&self.chat_per_10s) {
             return err("chat_per_10s must be between 1 and 1000");
         }
+        for a in &self.admins {
+            if crate::admin::normalize(a).is_none() {
+                return Err(ConfigError(format!(
+                    "admins: '{a}' is no identifier (use \"account:1\", \"ip:1.2.3.4\" or \"name:Player\")"
+                )));
+            }
+        }
+        if !self.admin_password.is_empty() && self.admin_password.len() < 8 {
+            return err("admin_password must be at least 8 characters (or \"\" for no /login)");
+        }
         for r in &self.resources {
             if !crate::script::is_valid_resource_name(r) {
                 return Err(ConfigError(format!(
@@ -180,6 +212,15 @@ impl Config {
             p.to_path_buf()
         } else {
             self.base_dir.join(p)
+        }
+    }
+
+    /// A file in `data_dir`.
+    pub fn data_path(&self, file: &str) -> PathBuf {
+        if self.data_dir.is_empty() {
+            PathBuf::from(file)
+        } else {
+            self.path(&self.data_dir).join(file)
         }
     }
 
@@ -268,6 +309,13 @@ mod tests {
         assert!(c.validate().is_err());
         let mut c = Config::default();
         c.resources = vec!["../etc".into()];
+        assert!(c.validate().is_err());
+        let mut c = Config::default();
+        c.admins = vec!["Benni".into()];
+        assert!(c.validate().is_err());
+        c.admins = vec!["name:Benni".into(), "ip:10.0.0.1".into()];
+        c.validate().unwrap();
+        c.admin_password = "short".into();
         assert!(c.validate().is_err());
     }
 

@@ -3,7 +3,13 @@ use super::*;
 use std::fs;
 use std::path::PathBuf;
 
-fn lobby(cfg: Config) -> (Lobby, Instant) {
+/// A lobby without accounts (most tests); `lobby_accounts` with.
+fn lobby(mut cfg: Config) -> (Lobby, Instant) {
+    cfg.accounts = false;
+    lobby_accounts(cfg)
+}
+
+fn lobby_accounts(cfg: Config) -> (Lobby, Instant) {
     let now = Instant::now();
     let mut n = 100;
     (
@@ -698,4 +704,425 @@ fn standard_server_ignores_resources() {
         total_size: 0
     }));
     assert!(l.console("restart hello", now).1.contains("standard"));
+}
+
+fn reject_of(out: &Outgoing) -> Option<(u8, String)> {
+    out.iter().find_map(|(_, p)| match p {
+        Packet::Reject {
+            reason, message, ..
+        } => Some((*reason, message.clone())),
+        _ => None,
+    })
+}
+
+fn notices(out: &Outgoing, who: SocketAddr) -> Vec<String> {
+    msgs(out, who)
+        .into_iter()
+        .filter_map(|m| match m {
+            Message::Notice { text } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn bans_from_console_and_chat_persist() {
+    let d = tmp("bans");
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.admin_password = "secret-pass".into();
+    let (mut l, now) = lobby(cfg.clone());
+    let (id_a, ta) = join(&mut l, addr(1), "Admin", now);
+    let (id_b, _) = join(&mut l, addr(2), "Griefer", now);
+    let _ = id_a;
+
+    // not an admin yet
+    let out = l.handle_datagram(addr(1), &chat(ta, 0, &format!("/ban {id_b}")), now);
+    assert_eq!(notices(&out, addr(1)), ["/ban is only for admins"]);
+    let out = l.handle_datagram(addr(1), &chat(ta, 1, "/login wrong"), now);
+    assert_eq!(notices(&out, addr(1)), ["Wrong password"]);
+    let out = l.handle_datagram(addr(1), &chat(ta, 2, "/login secret-pass"), now);
+    assert_eq!(notices(&out, addr(1)), ["You are an admin now"]);
+
+    // ban for 2 hours: kicked, and refused when coming back (also from another address)
+    let out = l.handle_datagram(
+        addr(1),
+        &chat(ta, 3, &format!("/ban {id_b} 2h spawn killing")),
+        now,
+    );
+    assert!(notices(&out, addr(1))[0].starts_with("Banned Griefer for 2 h"));
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(2) && matches!(p, Packet::Kick { reason: 2, .. })));
+    assert_eq!(l.player_count(), 1);
+    let (reason, msg) = reject_of(&l.handle_datagram(addr(3), &hello("Griefer", 9), now)).unwrap();
+    assert_eq!(reason, RejectReason::Banned as u8);
+    assert!(
+        msg.contains("for 2 h") && msg.contains("spawn killing"),
+        "{msg}"
+    );
+    let (reason, _) = reject_of(&l.handle_datagram(addr(2), &hello("NewName", 9), now)).unwrap();
+    assert_eq!(reason, RejectReason::Banned as u8, "same IP, other name");
+    // the admin on another address stays
+    assert!(l.players().any(|p| p.name == "Admin"));
+
+    // survives a server restart
+    let (mut l2, now2) = lobby(cfg.clone());
+    assert!(reject_of(&l2.handle_datagram(addr(3), &hello("griefer", 9), now2)).is_some());
+    let (_, reply) = l2.console("bans", now2);
+    assert!(reply.starts_with("#1 Griefer"), "{reply}");
+    let (_, reply) = l2.console("unban #1", now2);
+    assert_eq!(reply, "Unbanned Griefer");
+    assert!(matches!(
+        l2.handle_datagram(addr(3), &hello("Griefer", 10), now2)[0].1,
+        Packet::Welcome { .. }
+    ));
+    // ban by identifier: an online player with it is kicked at once
+    let out = l2.console("ban name:griefer 1h again", now2).0;
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(3) && matches!(p, Packet::Kick { .. })));
+    // offline ban by identifier
+    let (_, reply) = l2.console("ban ip:10.0.0.9 perm", now2);
+    assert_eq!(reply, "Banned ip:10.0.0.9 permanently");
+    assert!(l2.console("ban nobody", now2).1.contains("No player"));
+}
+
+#[test]
+fn whitelist_and_admins_from_the_config() {
+    let d = tmp("whitelist");
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.whitelist = true;
+    cfg.admins = vec!["name:Boss".into()];
+    let (mut l, now) = lobby(cfg);
+    let (reason, _) = reject_of(&l.handle_datagram(addr(1), &hello("Guest", 1), now)).unwrap();
+    assert_eq!(reason, RejectReason::NotWhitelisted as u8);
+    // an admin always gets in, and is an admin right away
+    let (_, tb) = join(&mut l, addr(2), "Boss", now);
+    assert!(l.players().any(|p| p.name == "Boss" && p.admin));
+    let out = l.handle_datagram(addr(2), &chat(tb, 0, "/whitelist add name:Guest"), now);
+    assert_eq!(notices(&out, addr(2)), ["Added name:guest"]);
+    join(&mut l, addr(1), "Guest", now);
+    assert!(l.console("whitelist list", now).1.contains("name:guest"));
+    assert_eq!(
+        l.console("whitelist remove name:guest", now).1,
+        "Removed name:guest"
+    );
+    l.console("whitelist off", now);
+    join(&mut l, addr(3), "Anyone", now);
+    // console: admin for an online player
+    let id = l.players().find(|p| p.name == "Anyone").unwrap().id;
+    assert!(l
+        .console(&format!("admin {id}"), now)
+        .1
+        .contains("is an admin"));
+    assert!(l.players().any(|p| p.name == "Anyone" && p.admin));
+}
+
+#[test]
+fn scripts_ban_and_run_commands() {
+    let d = tmp("scriptban");
+    let res = d.0.join("resources").join("mod");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(res.join("fxmanifest.lua"), "server_script 's.lua'").unwrap();
+    fs::write(
+        res.join("s.lua"),
+        r#"
+        RegisterCommand('cheat', function(src) BanPlayer(src, 30, 'cheating') end)
+        RegisterCommand('announce', function(_, args) ExecuteCommand('say ' .. table.concat(args, ' ')) end, true)
+        RegisterCommand('loop', function() ExecuteCommand('loop') end)
+        "#,
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.mode = ServerMode::Modded;
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    cfg.admins = vec!["name:Mod".into()];
+    let (mut l, now) = lobby(cfg);
+    let (_, tm) = join(&mut l, addr(1), "Mod", now);
+    let (_, tc) = join(&mut l, addr(2), "Cheater", now);
+    // restricted command, allowed for the admin: runs a console command
+    let out = l.handle_datagram(addr(1), &chat(tm, 0, "/announce Hallo alle"), now);
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .any(|m| matches!(m, Message::Chat { text, .. } if text == "Hallo alle")));
+    // a command that runs itself stops
+    l.handle_datagram(addr(1), &chat(tm, 1, "/loop"), now);
+    // a script bans
+    let out = l.handle_datagram(addr(2), &chat(tc, 0, "/cheat"), now);
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(2) && matches!(p, Packet::Kick { .. })));
+    let (reason, msg) = reject_of(&l.handle_datagram(addr(2), &hello("Cheater", 5), now)).unwrap();
+    assert_eq!(reason, RejectReason::Banned as u8);
+    assert!(
+        msg.contains("for 30 min") && msg.contains("cheating"),
+        "{msg}"
+    );
+}
+
+// ------------------------------------------------------------ accounts
+
+use crate::accounts::{account_key, login_proof};
+use ngm_protocol::auth_status as st;
+
+/// Joins and returns (id, token, salt, nonce) from the AUTH_CHALLENGE.
+fn join_auth(
+    l: &mut Lobby,
+    a: SocketAddr,
+    name: &str,
+    now: Instant,
+) -> (u16, u32, [u8; 16], [u8; 32]) {
+    let out = l.handle_datagram(a, &hello(name, 7), now);
+    let (id, token) = match &out[0].1 {
+        Packet::Welcome {
+            player_id,
+            session_token,
+            ..
+        } => (*player_id, *session_token),
+        p => panic!("{p:?}"),
+    };
+    let m = msgs(&out, a);
+    assert!(
+        !m.iter().any(|m| matches!(m, Message::FilesEnd { .. })),
+        "no files before logging in"
+    );
+    let (salt, nonce) = m
+        .iter()
+        .find_map(|m| match m {
+            Message::AuthChallenge { salt, nonce, .. } => Some((*salt, *nonce)),
+            _ => None,
+        })
+        .expect("auth challenge");
+    (id, token, salt, nonce)
+}
+
+fn auth(token: u32, seq: u16, mode: u8, account: &str, proof: [u8; 32]) -> Vec<u8> {
+    rel(
+        token,
+        seq,
+        Message::Auth {
+            mode,
+            account: account.into(),
+            proof,
+        },
+    )
+}
+
+fn result_of(out: &Outgoing, who: SocketAddr) -> (u8, u32, String) {
+    msgs(out, who)
+        .into_iter()
+        .find_map(|m| match m {
+            Message::AuthResult {
+                status,
+                account_id,
+                message,
+                ..
+            } => Some((status, account_id, message)),
+            _ => None,
+        })
+        .expect("auth result")
+}
+
+fn acc_cfg(d: &Path) -> Config {
+    let mut cfg = Config::default();
+    cfg.base_dir = d.to_path_buf();
+    cfg.data_dir = "data".into();
+    assert!(cfg.accounts, "accounts are on by default");
+    cfg
+}
+
+#[test]
+fn accounts_register_login_and_world_access() {
+    let d = tmp("accounts");
+    let (mut l, now) = lobby_accounts(acc_cfg(&d.0));
+    let (a, b) = (addr(1), addr(2));
+    let (_, ta, salt, _) = join_auth(&mut l, a, "PS5-Player", now);
+    let (_, tb, _, nb) = join_auth(&mut l, b, "Other", now);
+
+    // not logged in: nobody sees anybody, states and chat are ignored
+    l.handle_datagram(a, &state_pkt(ta, 1, 5.0), now);
+    let out = l.tick(now);
+    assert!(snap_for(&out, a).is_empty() && snap_for(&out, b).is_empty());
+    assert!(!out.iter().any(|(_, p)| matches!(p, Packet::Roster { .. })));
+    let out = l.handle_datagram(b, &chat(tb, 0, "hi"), now);
+    assert!(msgs(&out, a).is_empty());
+
+    // create an account: the player gets its name and id and enters the world
+    let key = account_key("geheim-123", &salt, "Benni");
+    let out = l.handle_datagram(
+        a,
+        &auth(ta, 0, ngm_protocol::AUTH_REGISTER, "Benni", key),
+        now,
+    );
+    let (status, account_id, text) = result_of(&out, a);
+    assert_eq!((status, account_id), (st::OK, 1));
+    assert!(text.contains("created"));
+    assert!(msgs(&out, a)
+        .iter()
+        .any(|m| matches!(m, Message::FilesEnd { .. })));
+    assert!(out.iter().any(|(to, p)| *to == a
+        && matches!(p, Packet::Roster { entries } if entries.iter().any(|e| e.name == "Benni"))));
+    assert!(l
+        .players()
+        .any(|p| p.name == "Benni" && p.account_id == 1 && p.authed));
+
+    // the other one: unknown account, wrong password, then right
+    let kb = account_key("pw-lucia-1", &salt, "Lucia");
+    let out = l.handle_datagram(
+        b,
+        &auth(
+            tb,
+            1,
+            ngm_protocol::AUTH_LOGIN,
+            "Lucia",
+            login_proof(&kb, &nb, tb),
+        ),
+        now,
+    );
+    assert_eq!(result_of(&out, b).0, st::UNKNOWN_ACCOUNT);
+    let out = l.handle_datagram(
+        b,
+        &auth(tb, 2, ngm_protocol::AUTH_REGISTER, "benni", kb),
+        now,
+    );
+    assert_eq!(result_of(&out, b).0, st::NAME_TAKEN);
+    let out = l.handle_datagram(
+        b,
+        &auth(tb, 3, ngm_protocol::AUTH_REGISTER, "Lucia", kb),
+        now,
+    );
+    assert_eq!(result_of(&out, b).1, 2);
+    // now they see each other
+    l.handle_datagram(a, &state_pkt(ta, 2, 7.0), now);
+    let t = now + Duration::from_millis(33);
+    assert_eq!(snap_for(&l.tick(t), b).len(), 1);
+
+    // after a restart: same accounts and ids; wrong password; login from a
+    // second place ends the first session
+    let (mut l2, now2) = lobby_accounts(acc_cfg(&d.0));
+    let (_, t1, salt2, n1) = join_auth(&mut l2, addr(3), "x", now2);
+    assert_eq!(salt2, salt, "the salt is kept");
+    let wrong = login_proof(&account_key("falsch", &salt, "Benni"), &n1, t1);
+    let out = l2.handle_datagram(
+        addr(3),
+        &auth(t1, 0, ngm_protocol::AUTH_LOGIN, "Benni", wrong),
+        now2,
+    );
+    assert_eq!(result_of(&out, addr(3)).0, st::WRONG_PASSWORD);
+    let good = login_proof(&key, &n1, t1);
+    let out = l2.handle_datagram(
+        addr(3),
+        &auth(t1, 1, ngm_protocol::AUTH_LOGIN, "BENNI", good),
+        now2,
+    );
+    assert_eq!(result_of(&out, addr(3)).1, 1);
+    // a recorded proof does not work for another session
+    let (_, t2, _, n2) = join_auth(&mut l2, addr(4), "y", now2);
+    let out = l2.handle_datagram(
+        addr(4),
+        &auth(t2, 0, ngm_protocol::AUTH_LOGIN, "Benni", good),
+        now2,
+    );
+    assert_eq!(result_of(&out, addr(4)).0, st::WRONG_PASSWORD);
+    let out = l2.handle_datagram(
+        addr(4),
+        &auth(
+            t2,
+            1,
+            ngm_protocol::AUTH_LOGIN,
+            "Benni",
+            login_proof(&key, &n2, t2),
+        ),
+        now2,
+    );
+    assert_eq!(result_of(&out, addr(4)).0, st::OK);
+    assert!(
+        out.iter()
+            .any(|(to, p)| *to == addr(3) && matches!(p, Packet::Kick { .. })),
+        "first session ends"
+    );
+}
+
+#[test]
+fn accounts_limits_bans_and_scripts() {
+    let d = tmp("accounts2");
+    let res = d.0.join("resources").join("save");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(res.join("fxmanifest.lua"), "server_script 's.lua'").unwrap();
+    fs::write(
+        res.join("s.lua"),
+        "RegisterCommand('whoami', function(src) SendNotice(src, 'account ' .. GetPlayerAccountId(src) .. ' ' .. GetPlayerIdentifiers(src)[3]) end)",
+    )
+    .unwrap();
+    let mut cfg = acc_cfg(&d.0);
+    cfg.mode = ServerMode::Modded;
+    let (mut l, now) = lobby_accounts(cfg);
+
+    // too many wrong tries: thrown out
+    let (_, t, salt, n) = join_auth(&mut l, addr(1), "a", now);
+    let key = account_key("richtig-1", &salt, "Gamer");
+    l.handle_datagram(
+        addr(1),
+        &auth(t, 0, ngm_protocol::AUTH_REGISTER, "Gamer", key),
+        now,
+    );
+    l.console("say x", now);
+    let (_, t, _, n2) = join_auth(&mut l, addr(2), "b", now);
+    let _ = n;
+    let mut kicked = false;
+    for i in 0..5 {
+        let out = l.handle_datagram(
+            addr(2),
+            &auth(t, i, ngm_protocol::AUTH_LOGIN, "Gamer", [i as u8; 32]),
+            now,
+        );
+        kicked |= out
+            .iter()
+            .any(|(to, p)| *to == addr(2) && matches!(p, Packet::Kick { .. }));
+    }
+    assert!(kicked);
+    let _ = n2;
+
+    // scripts see the account id; identifiers include it
+    let out = l.handle_datagram(addr(1), &chat(t_of(&l, addr(1)), 1, "/whoami"), now);
+    assert_eq!(notices(&out, addr(1)), ["account 1 account:1"]);
+
+    // ban by account: refused after logging in
+    assert!(l
+        .console("ban account:1 1d test", now)
+        .1
+        .starts_with("Banned Gamer"));
+    let (_, t3, _, n3) = join_auth(&mut l, addr(5), "c", now);
+    let out = l.handle_datagram(
+        addr(5),
+        &auth(
+            t3,
+            0,
+            ngm_protocol::AUTH_LOGIN,
+            "Gamer",
+            login_proof(&key, &n3, t3),
+        ),
+        now,
+    );
+    let (status, _, msg) = result_of(&out, addr(5));
+    assert_eq!(status, st::BANNED);
+    assert!(msg.contains("test"));
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(5) && matches!(p, Packet::Kick { .. })));
+
+    // nobody stays without logging in
+    join_auth(&mut l, addr(6), "idle", now);
+    let later = now + Duration::from_secs(181);
+    l.tick(later);
+    assert!(!l.players().any(|p| p.addr == addr(6)));
+}
+
+fn t_of(l: &Lobby, a: SocketAddr) -> u32 {
+    l.players().find(|p| p.addr == a).unwrap().token
 }

@@ -109,6 +109,18 @@ struct ngm_client {
 
     ngm_script *scripts; /* client scripts of the resources, NULL = none running */
 
+    /* accounts */
+    char host[NGM_MAX_STR + 1];
+    uint16_t port;
+    ngm_auth_state auth;
+    uint8_t auth_salt[NGM_AUTH_SALT_LEN], auth_nonce[32];
+    uint8_t pending_key[32];
+    char pending_account[NGM_MAX_STR + 1];
+    int pending_remember, pending_auto, auth_status;
+    char auth_message[NGM_MAX_STR + 1];
+    uint32_t account_id;
+    char account_name[NGM_MAX_STR + 1];
+
     remote remotes[NGM_MAX_REMOTE_PLAYERS];
 };
 
@@ -171,6 +183,8 @@ static void close_session(ngm_client *c, const char *reason) {
     c->sock = NGM_SOCK_INVALID;
     c->state = NGM_CONN_DISCONNECTED;
     c->ping_ms = -1;
+    c->auth = NGM_AUTH_NONE;
+    memset(c->pending_key, 0, sizeof(c->pending_key));
     if (reason) {
         set_error(c, reason);
         notify(c, reason);
@@ -231,6 +245,13 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
     memset(c->in, 0, sizeof(c->in));
     c->srtt_ms = 150.0f;
     dl_reset(c);
+    snprintf(c->host, sizeof(c->host), "%s", host);
+    c->port = port ? port : NGM_DEFAULT_PORT;
+    c->auth = NGM_AUTH_NONE;
+    c->auth_status = -1;
+    c->auth_message[0] = 0;
+    c->account_id = 0;
+    c->account_name[0] = 0;
     c->state = NGM_CONN_CONNECTING;
     return NGM_OK;
 }
@@ -358,6 +379,15 @@ static void rel_receive(ngm_client *c, uint16_t seq, const uint8_t *msg, uint16_
 int ngm_client_send_chat(ngm_client *c, const char *text) {
     uint8_t buf[NGM_MAX_MESSAGE_LEN];
     if (!c || !ngm_chat_is_valid(text)) return NGM_ERR_ARG;
+    /* a /command a client script registered runs here, not on the server */
+    if (text[0] == '/' && c->scripts && ngm_script_command(c->scripts, text + 1) == 1) return NGM_OK;
+    return rel_send(c, buf, ngm_encode_msg_chat(buf, sizeof(buf), text));
+}
+
+static int env_send_chat(void *u, const char *text) {
+    ngm_client *c = (ngm_client *)u;
+    uint8_t buf[NGM_MAX_MESSAGE_LEN];
+    if (!ngm_chat_is_valid(text)) return NGM_ERR_ARG;
     return rel_send(c, buf, ngm_encode_msg_chat(buf, sizeof(buf), text));
 }
 
@@ -366,6 +396,151 @@ int ngm_client_send_event(ngm_client *c, const char *name, const uint8_t *args, 
     if (!c || !name) return NGM_ERR_ARG;
     return rel_send(c, buf, ngm_encode_msg_event(buf, sizeof(buf), name, args, args_len));
 }
+
+/* ------------------------------------------------------------ accounts */
+
+static void to_hex(const uint8_t *b, size_t n, char *out) {
+    static const char h[] = "0123456789abcdef";
+    size_t i;
+    for (i = 0; i < n; i++) { out[2 * i] = h[b[i] >> 4]; out[2 * i + 1] = h[b[i] & 15]; }
+    out[2 * n] = 0;
+}
+
+static int from_hex(const char *s, uint8_t *b, size_t n) {
+    size_t i;
+    if (strlen(s) != 2 * n) return -1;
+    for (i = 0; i < n; i++) {
+        unsigned v;
+        if (sscanf(s + 2 * i, "%2x", &v) != 1) return -1;
+        b[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+/* Remembered logins: "<host>:<port> <salt hex> <account> <key hex>" per line. */
+static int remember_find(const ngm_client *c, char *account, size_t cap, uint8_t key[32]) {
+    char line[512], where[300], salt_hex[64], acc[64], key_hex[80], want_salt[40];
+    FILE *f;
+    int found = 0;
+    if (!c->cfg.accounts_file[0] || !(f = fopen(c->cfg.accounts_file, "r"))) return 0;
+    to_hex(c->auth_salt, NGM_AUTH_SALT_LEN, want_salt);
+    snprintf(where, sizeof(where), "%s:%u", c->host, (unsigned)c->port);
+    while (!found && fgets(line, sizeof(line), f)) {
+        char w[300];
+        if (sscanf(line, "%299s %63s %63s %79s", w, salt_hex, acc, key_hex) != 4) continue;
+        if (strcmp(w, where) || strcmp(salt_hex, want_salt) || from_hex(key_hex, key, 32)) continue;
+        snprintf(account, cap, "%s", acc);
+        found = 1;
+    }
+    fclose(f);
+    return found;
+}
+
+/* Rewrites the file without this server's entry, then adds `account` (if any). */
+static void remember_store(const ngm_client *c, const char *account, const uint8_t key[32]) {
+    char where[300], tmp[220], line[512], w[300];
+    FILE *in, *out;
+    if (!c->cfg.accounts_file[0]) return;
+    snprintf(where, sizeof(where), "%s:%u", c->host, (unsigned)c->port);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", c->cfg.accounts_file);
+    out = fopen(tmp, "w");
+    if (!out) return;
+    in = fopen(c->cfg.accounts_file, "r");
+    if (in) {
+        while (fgets(line, sizeof(line), in))
+            if (sscanf(line, "%299s", w) == 1 && strcmp(w, where)) fputs(line, out);
+        fclose(in);
+    }
+    if (account) {
+        char salt_hex[40], key_hex[80];
+        to_hex(c->auth_salt, NGM_AUTH_SALT_LEN, salt_hex);
+        to_hex(key, 32, key_hex);
+        fprintf(out, "%s %s %s %s\n", where, salt_hex, account, key_hex);
+    }
+    fclose(out);
+    remove(c->cfg.accounts_file);
+    rename(tmp, c->cfg.accounts_file);
+}
+
+static int send_auth(ngm_client *c, uint8_t mode, const char *account, const uint8_t key[32]) {
+    uint8_t proof[32], msg[64], buf[NGM_MAX_MESSAGE_LEN];
+    if (mode == NGM_AUTH_REGISTER) {
+        memcpy(proof, key, 32);
+    } else {
+        memcpy(msg, c->auth_nonce, 32);
+        msg[32] = (uint8_t)c->token; msg[33] = (uint8_t)(c->token >> 8);
+        msg[34] = (uint8_t)(c->token >> 16); msg[35] = (uint8_t)(c->token >> 24);
+        ngm_hmac_sha256(key, 32, msg, 36, proof);
+    }
+    memcpy(c->pending_key, key, 32);
+    snprintf(c->pending_account, sizeof(c->pending_account), "%s", account);
+    c->auth = NGM_AUTH_PENDING;
+    return rel_send(c, buf, ngm_encode_msg_auth(buf, sizeof(buf), mode, account, proof));
+}
+
+int ngm_client_login(ngm_client *c, const char *account, const char *password, int create, int remember) {
+    uint8_t salt[NGM_AUTH_SALT_LEN + 32], key[32];
+    size_t n, i;
+    if (!c || !password || !ngm_account_name_is_valid(account)) return NGM_ERR_ARG;
+    if (c->auth != NGM_AUTH_NEEDED) return NGM_ERR_STATE;
+    if (create && strlen(password) < 6) return NGM_ERR_ARG;
+    if (!*password) return NGM_ERR_ARG;
+    /* key = PBKDF2(password, server salt || lower-case account name) */
+    memcpy(salt, c->auth_salt, NGM_AUTH_SALT_LEN);
+    n = strlen(account);
+    for (i = 0; i < n; i++) salt[NGM_AUTH_SALT_LEN + i] = (uint8_t)((account[i] >= 'A' && account[i] <= 'Z') ? account[i] + 32 : account[i]);
+    ngm_pbkdf2_sha256(password, strlen(password), salt, NGM_AUTH_SALT_LEN + n, NGM_AUTH_ITERATIONS, key);
+    c->pending_remember = remember;
+    c->pending_auto = 0;
+    return send_auth(c, create ? NGM_AUTH_REGISTER : NGM_AUTH_LOGIN, account, key);
+}
+
+static void on_auth_challenge(ngm_client *c, const ngm_message *m) {
+    char account[64];
+    uint8_t key[32];
+    memcpy(c->auth_salt, m->u.auth_challenge.salt, NGM_AUTH_SALT_LEN);
+    memcpy(c->auth_nonce, m->u.auth_challenge.nonce, 32);
+    c->auth = NGM_AUTH_NEEDED;
+    if (remember_find(c, account, sizeof(account), key)) {
+        char msg[96];
+        c->pending_remember = 1;
+        c->pending_auto = 1;
+        snprintf(msg, sizeof(msg), "Logging in as %s", account);
+        notify(c, msg);
+        send_auth(c, NGM_AUTH_LOGIN, account, key);
+        return;
+    }
+    notify(c, "This server needs an account: log in or create one");
+}
+
+static void on_auth_result(ngm_client *c, const ngm_message *m) {
+    c->auth_status = m->u.auth_result.status;
+    snprintf(c->auth_message, sizeof(c->auth_message), "%s", m->u.auth_result.message);
+    if (m->u.auth_result.status == NGM_AUTH_STATUS_OK) {
+        c->auth = NGM_AUTH_OK;
+        c->account_id = m->u.auth_result.account_id;
+        snprintf(c->account_name, sizeof(c->account_name), "%s", m->u.auth_result.account);
+        if (c->pending_remember) remember_store(c, c->account_name, c->pending_key);
+    } else {
+        c->auth = NGM_AUTH_NEEDED; /* try again */
+        if (c->pending_auto && (m->u.auth_result.status == NGM_AUTH_STATUS_WRONG_PASSWORD ||
+                                m->u.auth_result.status == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT))
+            remember_store(c, NULL, NULL); /* the remembered login is no good any more */
+    }
+    c->pending_auto = 0;
+    memset(c->pending_key, 0, sizeof(c->pending_key));
+    if (m->u.auth_result.message[0]) notify(c, m->u.auth_result.message);
+}
+
+void ngm_client_forget_login(ngm_client *c) {
+    if (c && c->host[0]) remember_store(c, NULL, NULL);
+}
+
+ngm_auth_state ngm_client_auth_state(const ngm_client *c) { return c ? c->auth : NGM_AUTH_NONE; }
+int ngm_client_auth_status(const ngm_client *c) { return c ? c->auth_status : -1; }
+const char *ngm_client_auth_message(const ngm_client *c) { return c ? c->auth_message : ""; }
+uint32_t ngm_client_account_id(const ngm_client *c) { return c ? c->account_id : 0; }
+const char *ngm_client_account_name(const ngm_client *c) { return c ? c->account_name : ""; }
 
 /* ------------------------------------------------------------ remotes */
 
@@ -623,6 +798,7 @@ static void scripts_start(ngm_client *c) {
     env.server_id = env_server_id;
     env.players = env_players;
     env.player_name = env_player_name;
+    env.send_chat = env_send_chat;
     c->scripts = ngm_script_create(&c->game, &env);
     if (!c->scripts) return;
     loaded = 0;
@@ -740,6 +916,7 @@ static const char *reject_text(uint8_t reason) {
     case NGM_REJECT_GAME_VERSION_MISMATCH: return "Your game version does not match the server";
     case NGM_REJECT_PLATFORM_NOT_ALLOWED: return "Your platform is not allowed on this server";
     case NGM_REJECT_INVALID_NAME: return "Invalid player name";
+    case NGM_REJECT_NOT_WHITELISTED: return "This server is whitelisted";
     default: return "The server refused the connection";
     }
 }
@@ -806,6 +983,12 @@ static void handle_message(ngm_client *c, const ngm_message *m, uint64_t now_ms)
     case NGM_MSG_FILES_END:
         dl_on_end(c, now_ms);
         break;
+    case NGM_MSG_AUTH_CHALLENGE:
+        on_auth_challenge(c, m);
+        break;
+    case NGM_MSG_AUTH_RESULT:
+        on_auth_result(c, m);
+        break;
     default:
         break;
     }
@@ -828,7 +1011,11 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
         break;
     case NGM_PKT_REJECT:
         if (c->state == NGM_CONN_CONNECTING && p->u.reject.client_nonce == c->nonce) {
-            snprintf(msg, sizeof(msg), "%s", reject_text(p->u.reject.reason));
+            /* bans and whitelists: the server's text says why and how long */
+            if ((p->u.reject.reason == NGM_REJECT_BANNED || p->u.reject.reason == NGM_REJECT_NOT_WHITELISTED) && p->u.reject.message[0])
+                snprintf(msg, sizeof(msg), "%s", p->u.reject.message);
+            else
+                snprintf(msg, sizeof(msg), "%s", reject_text(p->u.reject.reason));
             close_session(c, msg);
         }
         break;

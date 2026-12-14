@@ -31,7 +31,11 @@ async fn two_clients_see_each_other_over_udp() {
     let server = ngm_server::bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = server.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(ngm_server::run(Config::default(), server, async {
+    let cfg = Config {
+        accounts: false,
+        ..Config::default()
+    };
+    let handle = tokio::spawn(ngm_server::run(cfg, server, async {
         let _ = stop_rx.await;
     }));
 

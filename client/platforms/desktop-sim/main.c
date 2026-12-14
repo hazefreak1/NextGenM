@@ -54,6 +54,40 @@ static const char *g_chat[8];           /* --chat: lines to send after joining *
 static int g_chat_count = 0;
 static const char *g_event = NULL, *g_event_arg = NULL; /* --event NAME [ARG] */
 static int g_files_ready = 0;
+static const char *g_account = NULL, *g_password = NULL; /* --account / --password */
+
+/* Accounts: log in, or create the account when the server does not know it.
+   Without --account: the player name (made valid), password "sim-<name>-pw". */
+static void sim_auth(ngm_client *c, const char *player) {
+    static int step; /* 0 = nothing sent, 1 = login sent, 2 = register sent */
+    static char acc[33], pw[64];
+    size_t i, n = 0;
+    if (ngm_client_auth_state(c) != NGM_AUTH_NEEDED) {
+        if (ngm_client_auth_state(c) == NGM_AUTH_NONE) step = 0;
+        return;
+    }
+    if (!acc[0]) {
+        const char *src = g_account ? g_account : player;
+        for (i = 0; src[i] && n < 24; i++) {
+            char ch = src[i];
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') acc[n++] = ch;
+        }
+        while (n < 3) acc[n++] = '_';
+        acc[n] = 0;
+        snprintf(pw, sizeof(pw), "%s", g_password ? g_password : "");
+        if (!pw[0]) snprintf(pw, sizeof(pw), "sim-%s-pw", acc);
+    }
+    if (step == 0) {
+        step = 1;
+        printf("[account] log in as %s: %s\n", acc, ngm_strerror(ngm_client_login(c, acc, pw, 0, 0)));
+    } else if (step == 1 && ngm_client_auth_status(c) == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT) {
+        step = 2;
+        printf("[account] create %s: %s\n", acc, ngm_strerror(ngm_client_login(c, acc, pw, 1, 0)));
+    } else if (step < 3) {
+        step = 3; /* wrong password etc.: give up, the server decides */
+        printf("[account] failed: %s\n", ngm_client_auth_message(c));
+    }
+}
 
 static int sim_get_local_state(void *u, ngm_player_state *s) {
     sim *g = (sim *)u;
@@ -274,7 +308,10 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
         while (now_ms() < end) {
             ngm_client_update(c, now_ms());
             if (ngm_client_state(c) == NGM_CONN_DISCONNECTED) break;
-            if (ngm_client_state(c) == NGM_CONN_CONNECTED && !connected_at) connected_at = now_ms();
+            sim_auth(c, name);
+            if (ngm_client_state(c) == NGM_CONN_CONNECTED && !connected_at &&
+                (ngm_client_auth_state(c) == NGM_AUTH_OK || ngm_client_auth_state(c) == NGM_AUTH_NONE))
+                connected_at = now_ms();
             /* talk to the scripts a moment after joining, one line every 300 ms */
             if (connected_at && sent < g_chat_count + (g_event ? 1 : 0) && now_ms() - connected_at >= 800u + 300u * (unsigned)sent) {
                 if (sent < g_chat_count) {
@@ -301,6 +338,12 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
     ok = ngm_client_state(c) == NGM_CONN_CONNECTED;
     printf("Status: %s, player id %u, ping %d ms, visible players: %d\n", ok ? "connected" : ngm_client_last_error(c),
            ngm_client_player_id(c), ngm_client_ping_ms(c), ngm_client_remote_count(c));
+    if (ngm_client_auth_state(c) == NGM_AUTH_OK)
+        printf("Account: %s (id %u)\n", ngm_client_account_name(c), (unsigned)ngm_client_account_id(c));
+    else if (ngm_client_auth_state(c) != NGM_AUTH_NONE) {
+        printf("Account: not logged in (%s)\n", ngm_client_auth_message(c));
+        ok = 0;
+    }
     {
         ngm_download_info d;
         ngm_client_downloads(c, &d);
@@ -333,7 +376,7 @@ static void print_view(ngm_menu *m, const char *step) {
     if (v.status && *v.status) printf(" [%s]\n", v.status);
     if (v.detail && *v.detail) printf(" (%s)\n", v.detail);
     if (v.logo) printf(" [logo: %u bytes]\n", (unsigned)v.logo_len);
-    if (v.wants_text) printf(" (keyboard: %s)\n", v.text_prompt);
+    if (v.wants_text) printf(" (keyboard%s: %s)\n", v.text_secret ? ", hidden" : "", v.text_prompt);
     fflush(stdout);
 }
 
@@ -369,7 +412,27 @@ static int cmd_menu(const char *address, const char *name) {
     print_view(m, "Server selected");
     pump(m, 1500);
     print_view(m, "After connecting");
-    ok = ngm_client_state(c) == NGM_CONN_CONNECTED;
+    if (ngm_menu_screen_get(m) == NGM_SCREEN_ACCOUNT) { /* the server needs an account */
+        char acc[33];
+        size_t i, n = 0;
+        for (i = 0; name[i] && n < 20; i++)
+            if ((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= 'A' && name[i] <= 'Z') || (name[i] >= '0' && name[i] <= '9')) acc[n++] = name[i];
+        while (n < 3) acc[n++] = '_';
+        acc[n] = 0;
+        ngm_menu_input(m, NGM_IN_DOWN, now_ms());   /* "Create account" */
+        ngm_menu_input(m, NGM_IN_ACCEPT, now_ms());
+        print_view(m, "\"Create account\"");
+        ngm_menu_text(m, acc, now_ms());
+        print_view(m, "Name entered");
+        ngm_menu_text(m, "menu-pass-1", now_ms());
+        ngm_menu_text(m, "menu-pass-2", now_ms());   /* typo: asked again */
+        print_view(m, "Passwords differ");
+        ngm_menu_text(m, "menu-pass-1", now_ms());
+        ngm_menu_text(m, "menu-pass-1", now_ms());
+        pump(m, 1500);
+        print_view(m, "After creating the account");
+    }
+    ok = ngm_client_state(c) == NGM_CONN_CONNECTED && ngm_client_auth_state(c) != NGM_AUTH_NEEDED;
     pump(m, 2500);
     ngm_menu_open(m, now_ms());
     print_view(m, "Pause menu → \"Online Mode\"");
@@ -399,6 +462,7 @@ static void usage(void) {
             "                [--car MODEL_HEX | --ride OWNER_ID SEAT]   drive a vehicle / ride in someone's\n"
             "                [--cache DIR] [--expect-files N]   download a modded server's files\n"
             "                [--chat TEXT]... [--event NAME [ARG]]   chat, /commands, server events\n"
+            "                [--account NAME] [--password PW]   log in (created if unknown); default: the name\n"
             "  ngm-sim menu  <address> <name>\n");
 }
 
@@ -433,6 +497,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--speed") && i + 1 < argc) g_speed = (float)atof(argv[++i]);
             else if (!strcmp(argv[i], "--car") && i + 1 < argc) g_car_model = strtoull(argv[++i], NULL, 16);
             else if (!strcmp(argv[i], "--cache") && i + 1 < argc) g_cache = argv[++i];
+            else if (!strcmp(argv[i], "--account") && i + 1 < argc) g_account = argv[++i];
+            else if (!strcmp(argv[i], "--password") && i + 1 < argc) g_password = argv[++i];
             else if (!strcmp(argv[i], "--expect-files") && i + 1 < argc) expect_files = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--chat") && i + 1 < argc && g_chat_count < 8) g_chat[g_chat_count++] = argv[++i];
             else if (!strcmp(argv[i], "--event") && i + 1 < argc) {
