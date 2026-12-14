@@ -38,6 +38,7 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ### Fixed
 - `kick` also takes a player's name (`kick Jason`, `kick name:Jason`, case ignored, one player online must match); before only the id worked, which chat users do not see.
+- PS5: a newly made ped without a script reference is removed and made again later instead of being moved by writing into it. Seen once right after a model change (`SetPlayerModel`), followed by a game crash; the cause is not proven.
 - PS5: other players' cars no longer jerk along without steering. The copy's driver now gets a drive order from the game's own driver AI every 0.5 s (`TASK_VEHICLE_DRIVE_TO_COORD`, a point 1.5 s ahead on the sender's track), so wheels and steering animate; our velocity still keeps it on the track, and the rotation is only forced when the copy points more than about 35° off. Without the native (another game build) the old way is used.
 
 ## [2.0.0] – 2026-12-14

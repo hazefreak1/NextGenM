@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef NGM_PS5 /* real console build */
 #include <sys/types.h>
@@ -366,7 +367,23 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
     g_models[id % MAX_PEDS] = model;
     g_entities_dirty = 1;
     ngm_loco_reset(&r->loco);
-    if (g_natives_ok > 0) r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
+    if (g_natives_ok > 0) {
+        /* a fresh ped can take a moment to get its script reference; without
+           one it is not touched (writing into a ped the game is still setting
+           up is the likeliest cause of a crash seen once after a model change) */
+        int tries;
+        for (tries = 0; tries < 5 && !r->have_ref; tries++) {
+            if (tries) usleep(100 * 1000);
+            r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
+        }
+        if (!r->have_ref) {
+            printf("[NextGenM] #%u %s: new ped 0x%llx has no reference, removed: %s\n", id, name,
+                   (unsigned long long)r->ped, gta6_ped_error());
+            gta6_ped_delete(g_game.pid, g_game.off, r->ped);
+            memset(r, 0, sizeof(*r));
+            return -1;
+        }
+    }
     printf("[NextGenM] #%u %s (%s): ped 0x%llx%s\n", id, name, ngm_platform_name(platform),
            (unsigned long long)r->ped, r->have_ref ? "" : " (no reference: placed directly)");
     return 0;
