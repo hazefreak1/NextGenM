@@ -50,6 +50,16 @@ int gta6_ped_turn(int pid, const gta6_offsets *o, const gta6_ref *r, float headi
 /* Puts a ped directly at pos facing heading (for large corrections). */
 int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float pos[3], float heading);
 
+/* Jump and crouch. gta6_pose_ready: 1 when the four natives match this game
+   (checked once per process). */
+int gta6_pose_ready(int pid, const gta6_offsets *o);
+/* Whether a ped is jumping / ducking right now. 0 on success. */
+int gta6_ped_pose(int pid, const gta6_offsets *o, const gta6_ref *r, int *jumping, int *ducking);
+/* Makes a ped jump (from where it stands or runs). */
+int gta6_ped_jump(int pid, const gta6_offsets *o, const gta6_ref *r);
+/* Makes a ped duck for ms milliseconds (-1 = until another task replaces it). */
+int gta6_ped_duck(int pid, const gta6_offsets *o, const gta6_ref *r, int ms);
+
 /* Removes a ped from the game. 0 when the game reported it removed. */
 int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped);
 
