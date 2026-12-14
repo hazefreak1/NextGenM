@@ -16,7 +16,7 @@ Supported game build: **PPSA38500 01.002.001**. Any other build is detected (ver
 | Other players: Jason character, walks/runs with game animation, deleted on leave | tested on the console |
 | Game restart while running: found again, characters made again | tested on the console |
 | Vehicles: see others drive, ride along | tested on the console |
-| Server features (v2.0): teleport, vehicle for the player, character model from scripts, chat in the log, resource files in the cache | written against the proven functions, **not yet tested on the console** |
+| Server features (v2.0): teleport, vehicle for the player, character model from scripts, chat in the log, resource files in the cache, **client Lua scripts** (output in `client.log`) | written against the proven functions, **not yet tested on the console** |
 | **Online Mode** entry in the main menu, chat box, on-screen notifications | planned |
 
 ## How it works
@@ -60,6 +60,6 @@ In `/data/nextgenm/`:
 1. **Menu**: an **Online Mode** entry in the main menu, drawing `ngm_menu_view` (with the server logo and details), forwarding buttons, the system keyboard for the address and the chat.
 2. **Notifications and chat box**: `ps5_notify` / `ps5_chat` → on screen.
 3. **Console tests** of the v2.0 features: `/tp`, `/car <key>`, `SetPlayerModel`.
-4. **Client Lua** and new game assets: see [docs/SCRIPTING.md](../../../docs/SCRIPTING.md).
+4. **New game assets** (own models/textures): see [docs/SCRIPTING.md](../../../docs/SCRIPTING.md).
 
 The desktop simulator (`client/platforms/desktop-sim`) is a complete reference implementation of the game interface.

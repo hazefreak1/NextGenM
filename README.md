@@ -6,7 +6,7 @@ Anyone can run their own server (for example on an Ubuntu VPS). Players join thr
 Two kinds of server:
 
 - **Standard** – everyone in one world. Nothing to script, nothing to download.
-- **Modded** – plus Lua resources like on a FiveM server (events, commands, threads, `fxmanifest.lua`) and files that clients download, checked and cached. Guide: [docs/SCRIPTING.md](docs/SCRIPTING.md).
+- **Modded** – plus Lua resources like on a FiveM server (events, commands, threads, `fxmanifest.lua`) and files that clients download, checked and cached; client scripts run on every client, also on the PS5. Guide: [docs/SCRIPTING.md](docs/SCRIPTING.md).
 
 Both show a name, a description and a logo in the server list.
 
@@ -29,6 +29,7 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | Server: **standard** and **modded** mode, name, description, **logo** | ✅ done, tested |
 | Server: **Lua resources** like FiveM (fxmanifest, events, commands, threads, convars, files) | ✅ done, tested ([docs/SCRIPTING.md](docs/SCRIPTING.md)) |
 | **Downloads** of resource files: SHA-256 checked, cached, speed limit, works with packet loss | ✅ done, tested (20 % loss in CI) |
+| **Client scripts** (Lua 5.4, sandboxed) run on every client, use downloaded files (`LoadResourceFile`) | ✅ done, tested (desktop + CI), built into the PS5 payload |
 | Install on Ubuntu (systemd) – one script per server kind, Docker | ✅ |
 | Client core (C): connect, player sync, server list with logo, Online Mode menu logic (with chat), movement logic, downloads | ✅ done, tested |
 | Desktop simulator (test client without the game) | ✅ |
@@ -41,7 +42,7 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | PS5: vehicles (see others drive, ride along, they ride with you) | ✅ tested on the console (creating a vehicle can still fail now and then, see research notes) |
 | PS5: teleport, vehicles and character models from scripts, chat (log + `chat.txt`), file cache | ✅ written, not yet tested on the console |
 | PS5: **Online Mode** entry in the main menu, chat box, notifications on screen | 🔜 planned (until then: `autoconnect.txt`, log) |
-| PS5: client Lua, new 3D models/textures in the game | 🔜 research needed (see [docs/SCRIPTING.md](docs/SCRIPTING.md#what-the-console-can-do-with-downloaded-files--honestly)) |
+| PS5: new 3D models/textures in the game | 🔜 research needed (see [docs/SCRIPTING.md](docs/SCRIPTING.md#what-the-console-can-do-with-downloaded-files--honestly)) |
 | Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
 What works in game today: join a server, see the other players walk, run and drive, and ride along in each other's cars. Version 2.0 adds the server side for modding (scripts, commands, downloads) and its first uses on the console (teleport, vehicles, character models) – see the roadmap in [CHANGELOG.md](CHANGELOG.md).
@@ -158,4 +159,5 @@ MIT, see [LICENSE](LICENSE). Some parts carry extra conditions from their source
 - **How other players' characters are walked** (one "go straight" order aimed ahead, pace from speed, snap only when far): learned from the analysis of LeonidaMenu v0.6 in [GotTwoApples](https://github.com/TideOPL/GotTwoApples) (`docs/research/leonida/NOTES.md`) by TideOPL and contributors. Our code is written from scratch; no GotTwoApples code is used.
 - **Native call context, game addresses and the vehicle route** (creation request, vehicle pool, delete) learned from [OpenLeonidaLoader](https://github.com/bizkut/OpenLeonidaLoader) by bizkut; every address re-checked against our own dump and tested on the console. No code is copied.
 - Console automation: [PS5 DevLoop](https://github.com/griches/PS5_DevLoop).
+- [Lua](https://www.lua.org/) 5.4.7 (MIT), bundled unchanged in `client/vendor/lua` for client scripts.
 - Server scripting: Lua 5.4 through [mlua](https://github.com/mlua-rs/mlua); the resource format (`fxmanifest.lua`) and the script API names follow [FiveM](https://docs.fivem.net/) so FiveM scripters feel at home. No FiveM code is used.

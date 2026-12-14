@@ -1,5 +1,6 @@
 #include "ngm_client.h"
 #include "ngm_net.h"
+#include "ngm_script.h"
 #include "ngm_sha256.h"
 #include "ngm_value.h"
 
@@ -63,6 +64,7 @@ enum { DL_PENDING = 0, DL_DONE = 1, DL_FAILED = 2 };
 typedef struct dl_file {
     uint32_t id, size;
     uint8_t sha[NGM_SHA256_LEN];
+    uint8_t kind; /* NGM_FILE_KIND_* */
     char resource[65];
     char path[NGM_MAX_STR + 1];
     int state;
@@ -105,6 +107,8 @@ struct ngm_client {
     float dl_rtt_ms;    /* measured time from asking for a chunk to getting it */
     uint64_t last_progress_ms, started_ms, last_notice_ms, bytes_done;
 
+    ngm_script *scripts; /* client scripts of the resources, NULL = none running */
+
     remote remotes[NGM_MAX_REMOTE_PLAYERS];
 };
 
@@ -145,6 +149,8 @@ static void despawn_all(ngm_client *c) {
 }
 
 static void dl_reset(ngm_client *c) {
+    ngm_script_destroy(c->scripts); /* a new file list: the scripts start again when it is there */
+    c->scripts = NULL;
     if (c->fp) fclose(c->fp);
     c->fp = NULL;
     free(c->have);
@@ -578,6 +584,72 @@ static void dl_on_chunk(ngm_client *c, uint32_t file_id, uint32_t offset, uint32
     if (c->cur >= 0) dl_request(c, now_ms);
 }
 
+/* ---- client scripts: what the script host may use ---- */
+
+static int env_send_event(void *u, const char *name, const uint8_t *args, size_t len) {
+    return ngm_client_send_event((ngm_client *)u, name, args, len);
+}
+static int env_file_path(void *u, const char *res, const char *path, char *out, size_t cap) {
+    return ngm_client_file_path((ngm_client *)u, res, path, out, cap);
+}
+static uint16_t env_server_id(void *u) { return ((ngm_client *)u)->player_id; }
+static int env_players(void *u, uint16_t *ids, int max) {
+    ngm_client *c = (ngm_client *)u;
+    int i, n = 0;
+    for (i = 0; i < NGM_MAX_REMOTE_PLAYERS && n < max; i++)
+        if (c->remotes[i].used && c->remotes[i].has_name) ids[n++] = c->remotes[i].id;
+    return n;
+}
+static const char *env_player_name(void *u, uint16_t id) {
+    ngm_client *c = (ngm_client *)u;
+    int i;
+    if (id == c->player_id) return c->cfg.name;
+    for (i = 0; i < NGM_MAX_REMOTE_PLAYERS; i++)
+        if (c->remotes[i].used && c->remotes[i].has_name && c->remotes[i].id == id) return c->remotes[i].name;
+    return NULL;
+}
+
+/* All files are there: run the resources' client scripts, in manifest order. */
+static void scripts_start(ngm_client *c) {
+    ngm_script_env env;
+    int i, loaded = 0;
+    if (c->cfg.no_client_scripts || c->scripts) return;
+    for (i = 0; i < c->nfiles && !loaded; i++) loaded = c->files[i].kind == NGM_FILE_KIND_CLIENT_SCRIPT;
+    if (!loaded) return;
+    memset(&env, 0, sizeof(env));
+    env.user = c;
+    env.send_event = env_send_event;
+    env.file_path = env_file_path;
+    env.server_id = env_server_id;
+    env.players = env_players;
+    env.player_name = env_player_name;
+    c->scripts = ngm_script_create(&c->game, &env);
+    if (!c->scripts) return;
+    loaded = 0;
+    for (i = 0; i < c->nfiles; i++) {
+        const dl_file *f = &c->files[i];
+        char path[300];
+        FILE *fp;
+        char *code;
+        long size;
+        if (f->kind != NGM_FILE_KIND_CLIENT_SCRIPT || f->state != DL_DONE) continue;
+        cache_path(c, f, "", path, sizeof(path));
+        fp = fopen(path, "rb");
+        if (!fp) continue;
+        code = (char *)malloc(f->size + 1);
+        size = code ? (long)fread(code, 1, f->size, fp) : 0;
+        fclose(fp);
+        if (code && size == (long)f->size && ngm_script_load(c->scripts, f->resource, f->path, code, f->size) == NGM_OK) loaded++;
+        free(code);
+    }
+    ngm_script_started(c->scripts);
+    if (loaded) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Client scripts running: %d (%d resources)", loaded, ngm_script_resources(c->scripts));
+        notify(c, msg);
+    }
+}
+
 static void dl_update(ngm_client *c, uint64_t now_ms) {
     int i, done = 0, failed = 0;
     if (!c->manifest_done) return;
@@ -611,6 +683,7 @@ static void dl_update(ngm_client *c, uint64_t now_ms) {
         uint8_t buf[16];
         if (rel_send(c, buf, ngm_encode_msg_files_ready(buf, sizeof(buf), (uint16_t)done, (uint16_t)failed)) == NGM_OK) {
             c->ready_sent = 1;
+            scripts_start(c);
             if (c->nfiles) {
                 char msg[128];
                 snprintf(msg, sizeof(msg), failed ? "Server files: %d ready, %d failed" : "Server files ready (%d)", done, failed);
@@ -635,6 +708,7 @@ static void dl_on_entry(ngm_client *c, const ngm_message *m) {
     memset(f, 0, sizeof(*f));
     f->id = m->u.file_entry.file_id;
     f->size = m->u.file_entry.size;
+    f->kind = m->u.file_entry.kind;
     memcpy(f->sha, m->u.file_entry.sha256, NGM_SHA256_LEN);
     copy_str(f->resource, sizeof(f->resource), m->u.file_entry.resource); /* resource names are short */
     snprintf(f->path, sizeof(f->path), "%s", m->u.file_entry.path);
@@ -695,8 +769,9 @@ static void builtin_event(ngm_client *c, const ngm_message *m) {
     } else if (!strcmp(name, "ngm:notify")) {
         char text[NGM_MAX_STR + 1];
         if (ngm_args_string(&a, text, sizeof(text)) == 0) notify(c, text);
-    } else if (c->game.server_event) {
-        c->game.server_event(c->game.user, name, m->u.event.args, m->u.event.args_len);
+    } else {
+        if (c->scripts) ngm_script_server_event(c->scripts, name, m->u.event.args, m->u.event.args_len);
+        if (c->game.server_event) c->game.server_event(c->game.user, name, m->u.event.args, m->u.event.args_len);
     }
 }
 
@@ -885,6 +960,8 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
         c->last_ping_ms = c->last_ping_sent_ms = now_ms;
     }
     dl_update(c, now_ms);
+    if (c->scripts) ngm_script_tick(c->scripts, now_ms);
+    if (c->state != NGM_CONN_CONNECTED) return; /* a script may have disconnected us */
     rel_poll(c, now_ms);
     for (i = 0; i < NGM_MAX_REMOTE_PLAYERS; i++) {
         remote *r = &c->remotes[i];

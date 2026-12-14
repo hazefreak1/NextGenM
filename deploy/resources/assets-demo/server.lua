@@ -3,15 +3,12 @@ local spawns = json.decode(LoadResourceFile(GetCurrentResourceName(), 'data/spaw
 print(('%d spawn points loaded'):format(#spawns))
 
 AddEventHandler('playerJoining', function()
-    local p = spawns[math.random(#spawns)]
-    if p then
-        -- tells the client which downloaded file it can use, and moves the player
-        TriggerClientEvent('assets-demo:ready', source, 'data/spawnpoints.json')
-        TeleportPlayer(source, p.x, p.y, p.z, p.heading)
-    end
+    if #spawns == 0 then return end
+    -- the client script reads the same file it downloaded and moves the player
+    TriggerClientEvent('assets-demo:spawn', source, math.random(#spawns))
 end)
 
--- clients can send this event (TriggerServerEvent on the client)
+-- clients can send this event (TriggerServerEvent in client.lua)
 RegisterNetEvent('assets-demo:hello', function(text)
     print(('%s says: %s'):format(GetPlayerName(source), tostring(text)))
 end)

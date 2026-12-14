@@ -26,6 +26,8 @@ extern "C" {
 #define NGM_MAX_EVENT_ARGS 900
 #define NGM_SHA256_LEN 32
 #define NGM_SERVER_FLAG_MODDED 0x01
+#define NGM_FILE_KIND_DATA 0
+#define NGM_FILE_KIND_CLIENT_SCRIPT 1 /* a shared/client script: clients run it, in manifest order */
 
 enum ngm_platform {
     NGM_PLATFORM_UNKNOWN = 0,
@@ -140,7 +142,7 @@ typedef struct ngm_message {
         struct { uint16_t from; char author[NGM_MAX_STR + 1]; char text[NGM_MAX_STR + 1]; } chat;
         struct { char name[NGM_MAX_STR + 1]; uint16_t args_len; uint8_t args[NGM_MAX_EVENT_ARGS]; } event;
         struct { char description[NGM_MAX_STR + 1]; uint32_t logo_size; uint8_t logo_sha256[NGM_SHA256_LEN]; } server_info;
-        struct { uint32_t file_id, size; uint8_t sha256[NGM_SHA256_LEN]; char resource[NGM_MAX_STR + 1]; char path[NGM_MAX_STR + 1]; } file_entry;
+        struct { uint32_t file_id, size; uint8_t sha256[NGM_SHA256_LEN]; uint8_t kind; char resource[NGM_MAX_STR + 1]; char path[NGM_MAX_STR + 1]; } file_entry;
         struct { uint16_t count; uint32_t total_size; } files_end;
         struct { uint16_t ok, failed; } files_ready;
         struct { char text[NGM_MAX_STR + 1]; } notice;

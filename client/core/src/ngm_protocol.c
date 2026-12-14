@@ -325,6 +325,7 @@ int ngm_decode_message(const uint8_t *buf, size_t len, ngm_message *out) {
         out->u.file_entry.file_id = r_u32(&r);
         out->u.file_entry.size = r_u32(&r);
         r_copy(&r, out->u.file_entry.sha256, NGM_SHA256_LEN);
+        out->u.file_entry.kind = r_u8(&r);
         r_str(&r, out->u.file_entry.resource, sizeof(out->u.file_entry.resource));
         r_str(&r, out->u.file_entry.path, sizeof(out->u.file_entry.path));
         break;

@@ -157,18 +157,48 @@ On the PS5 the files land in `/data/nextgenm/cache/` (name = SHA-256).
 
 | | today | |
 |---|---|---|
-| Data files (JSON, text, configs) | ✅ downloaded, checked, cached | a port can read them (`ngm_client_file_path`) |
-| Server logo in the server list | ✅ | shown once the menu is drawn in game |
-| Character models that **exist in the game** | ✅ `SetPlayerModel` | any ped model key the game knows |
-| Vehicles that exist in the game | ✅ `SpawnVehicle` | |
-| **Client Lua** (`client_script`) | ⏳ downloaded, **not run yet** | needs a Lua runtime in the payload – planned |
-| **New 3D models, textures, sounds** (`stream/`) | ❌ not yet | GTA VI's asset formats and streaming are not researched; injecting own models needs that research first |
+| **Client Lua** (`client_script`, `shared_script`) | ✅ downloaded, checked **and run** on every client (PS5 payload included) | sandboxed Lua 5.4, see *Client scripts* below |
+| Data files (JSON, text, configs) | ✅ client scripts read them with `LoadResourceFile` | `json.decode` built in |
+| Server logo in the server list | ✅ loaded, checked, cached | drawn once the in-game menu exists |
+| Character models that **exist in the game** | ✅ `SetPlayerModel` (server) | any ped model key the game knows |
+| Vehicles that exist in the game | ✅ `SpawnVehicle` (server and client) | |
+| Positions, teleports | ✅ `GetEntityCoords`, `SetEntityCoords` (client) | |
+| **New 3D models, textures, sounds** (`stream/`) | ❌ not yet | the files are downloaded, but GTA VI's asset formats and streaming are not researched; loading own models into the game needs that research first |
 
-So: resources, scripts, commands, events and file downloads work today on the server and in every client. The console uses what the game already has (models, vehicles, positions). Truly new content inside the game needs further reverse engineering of GTA VI and is on the roadmap.
+So: resources, server and client scripts, commands, events and file downloads work today, also on the console. The game itself only shows what it already has (models, vehicles, places). Truly new content inside the game needs further reverse engineering of GTA VI and is on the roadmap.
+
+## Client scripts
+
+Files listed as `client_script(s)` or `shared_script(s)` are run by every client once all files of the server are downloaded – in manifest order, each resource in its own Lua 5.4 state. The sandbox has `string`, `table`, `math`, `coroutine`, `utf8` and `json`, but **no** `io`, `os`, `require`, `dofile`, `loadfile`; precompiled chunks are refused; a call longer than 2 s is stopped; a resource may use 64 MiB. Clients can turn client scripts off (`no_client_scripts`); the files are still downloaded.
+
+```lua
+local data = json.decode(LoadResourceFile(GetCurrentResourceName(), 'data/spawnpoints.json'))
+
+RegisterNetEvent('myres:spawn', function(i)          -- the server may trigger only registered events
+    local p = data[i]
+    SetEntityCoords(PlayerPedId(), p.x, p.y, p.z, p.heading)
+    ShowNotification('Welcome!')
+    TriggerServerEvent('myres:spawned', i)            -- RegisterNetEvent('myres:spawned') on the server
+end)
+```
+
+| Function | |
+|---|---|
+| `AddEventHandler`, `RemoveEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `CancelEvent` | as on the server; `onClientResourceStart(name)` when a resource's scripts ran |
+| `TriggerServerEvent(name, ...)` | to the server's `RegisterNetEvent` handlers (`source` = this player) |
+| `CreateThread`, `Wait`, `SetTimeout`, `GetGameTimer`, `Citizen.*` | |
+| `PlayerPedId()`, `PlayerId()`, `GetPlayerServerId(PlayerId())` | the local player; its id on the server |
+| `GetEntityCoords(ped)` → `{x, y, z}`, `GetEntityHeading(ped)`, `IsPedInAnyVehicle(ped)` | the local player |
+| `SetEntityCoords(ped, x, y, z [, heading])` | teleport (the vehicle too, when driving) |
+| `SpawnVehicle(model)` | a vehicle at the player, player at the wheel |
+| `GetPlayers()` / `GetActivePlayers()`, `GetPlayerName(id)` | ids of everyone on the server (own id first) |
+| `ShowNotification(text)` | on-screen notice (the console's log until it has one) |
+| `LoadResourceFile(resource, path)` | contents of a downloaded file of that resource |
+| `GetCurrentResourceName()`, `vector3(x, y, z)`, `json.encode/decode`, `print` | `print` goes to the client log |
 
 ## Client side (for ports)
 
-Server events reach a port through `ngm_game_api.server_event` (arguments: `ngm_args_open` in `ngm_value.h`). A port sends events with `ngm_client_send_event` and chat lines or `/commands` with `ngm_client_send_chat`. The built-in client events (`ngm:teleport`, `ngm:spawnVehicle`, `ngm:notify`) are handled by the client core.
+Server events go to the client scripts first and then to `ngm_game_api.server_event` (arguments: `ngm_args_open` in `ngm_value.h`). A port sends events with `ngm_client_send_event` and chat lines or `/commands` with `ngm_client_send_chat`. The built-in client events (`ngm:teleport`, `ngm:spawnVehicle`, `ngm:notify`) are handled by the client core.
 
 Try everything without a console:
 

@@ -299,10 +299,8 @@ fn example_resources_work() {
     let a = h.take_actions();
     assert!(a
         .iter()
-        .any(|a| matches!(a, Action::ClientEvent { name, .. } if name == "assets-demo:ready")));
-    assert!(a
-        .iter()
-        .any(|a| matches!(a, Action::ClientEvent { name, .. } if name == "ngm:teleport")));
+        .any(|a| matches!(a, Action::ClientEvent { name, args, .. }
+        if name == "assets-demo:spawn" && matches!(args[0], Value::Int(1 | 2)))));
     assert!(a.contains(&Action::Notice {
         target: 3,
         text: "Hi there".into()

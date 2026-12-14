@@ -94,6 +94,8 @@ pub enum Action {
 pub struct ClientFile {
     pub resource: String,
     pub path: String,
+    /// A shared or client script: clients run it (in this order).
+    pub script: bool,
     pub data: Arc<Vec<u8>>,
 }
 
@@ -462,25 +464,25 @@ impl ScriptHost {
         walk(&root, "", &mut all);
 
         // files for clients: client + shared scripts and `files`
-        let mut client_paths: Vec<String> = vec![];
-        for pat in manifest
+        let mut client_paths: Vec<(String, bool)> = vec![];
+        let scripts = manifest
             .shared
             .iter()
             .chain(&manifest.client)
-            .chain(&manifest.files)
-        {
+            .map(|p| (p, true));
+        for (pat, script) in scripts.chain(manifest.files.iter().map(|p| (p, false))) {
             let found = expand(&root, &all, pat);
             if found.is_empty() {
                 tracing::warn!(resource = name, "no file matches '{pat}'");
             }
             for f in found {
-                if !client_paths.contains(&f) {
-                    client_paths.push(f);
+                if !client_paths.iter().any(|(p, _)| *p == f) {
+                    client_paths.push((f, script));
                 }
             }
         }
         let mut client_files = vec![];
-        for p in client_paths {
+        for (p, script) in client_paths {
             if p.len() > 255 {
                 return Err(format!("path too long: {p}"));
             }
@@ -493,6 +495,7 @@ impl ScriptHost {
             client_files.push(ClientFile {
                 resource: name.to_string(),
                 path: p,
+                script,
                 data: Arc::new(data),
             });
         }

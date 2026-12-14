@@ -38,6 +38,7 @@ fn all_messages() -> Vec<Message> {
             file_id: 3,
             size: 99,
             sha256: [9; 32],
+            kind: FILE_KIND_CLIENT_SCRIPT,
             resource: "cars".into(),
             path: "data/list.txt".into(),
         },

@@ -47,6 +47,9 @@ pub const SHA256_LEN: usize = 32;
 /// INFO flag: a "modded" server (scripts, resource downloads). Without it the
 /// server is a "standard" server: everyone in one world, nothing to download.
 pub const SERVER_FLAG_MODDED: u8 = 0x01;
+/// FILE_ENTRY kinds.
+pub const FILE_KIND_DATA: u8 = 0;
+pub const FILE_KIND_CLIENT_SCRIPT: u8 = 1;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -192,6 +195,9 @@ pub enum Message {
         file_id: u32,
         size: u32,
         sha256: [u8; SHA256_LEN],
+        /// `FILE_KIND_*`: a data file, or a script the client runs (in
+        /// manifest order).
+        kind: u8,
         resource: String,
         path: String,
     },
@@ -464,12 +470,14 @@ impl Message {
                 file_id,
                 size,
                 sha256,
+                kind,
                 resource,
                 path,
             } => {
                 w.u32(*file_id);
                 w.u32(*size);
                 w.0.extend_from_slice(sha256);
+                w.u8(*kind);
                 w.str(resource)?;
                 w.str(path)?;
             }
@@ -524,6 +532,7 @@ impl Message {
                 file_id: r.u32()?,
                 size: r.u32()?,
                 sha256: r.sha()?,
+                kind: r.u8()?,
                 resource: r.str()?,
                 path: r.str()?,
             },

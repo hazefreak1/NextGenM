@@ -72,6 +72,7 @@ impl std::fmt::Debug for Player {
 #[derive(Clone)]
 pub struct ServedFile {
     pub id: u32,
+    pub script: bool,
     pub resource: String,
     pub path: String,
     pub data: Arc<Vec<u8>>,
@@ -131,6 +132,7 @@ impl Lobby {
                 }
                 Some(ServedFile {
                     id: LOGO_FILE_ID,
+                    script: false,
                     resource: String::new(),
                     path: cfg.logo.clone(),
                     sha256: sha256(&data),
@@ -233,6 +235,7 @@ impl Lobby {
             }
             files.push(ServedFile {
                 id: self.next_file_id,
+                script: f.script,
                 sha256: sha256(&f.data),
                 resource: f.resource,
                 path: f.path,
@@ -699,6 +702,11 @@ impl Lobby {
                 file_id: f.id,
                 size: f.data.len() as u32,
                 sha256: f.sha256,
+                kind: if f.script {
+                    FILE_KIND_CLIENT_SCRIPT
+                } else {
+                    FILE_KIND_DATA
+                },
                 resource: f.resource.clone(),
                 path: f.path.clone(),
             })

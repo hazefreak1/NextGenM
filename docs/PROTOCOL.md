@@ -107,12 +107,14 @@ The sender keeps at most 64 messages in flight, repeats a message after a timeou
 | 0x02 | both | CHAT | `u16 from, str author, str text` (C→S: `from` = 0, `author` = "") |
 | 0x03 | both | EVENT | `str name, blob args` (args: see *Script values*, ≤ 900 bytes) |
 | 0x04 | S→C | SERVER_INFO | `str description, u32 logo_size, sha256 logo` |
-| 0x05 | S→C | FILE_ENTRY | `u32 file_id, u32 size, sha256, str resource, str path` |
+| 0x05 | S→C | FILE_ENTRY | `u32 file_id, u32 size, sha256, u8 kind, str resource, str path` |
 | 0x06 | S→C | FILES_END | `u16 count, u32 total_size` |
 | 0x07 | C→S | FILES_READY | `u16 ok, u16 failed` |
 | 0x08 | S→C | NOTICE | `str text` |
 
 `CHAT.from` (S→C): the sender's player id, 0 = the server or a script. A client's chat text that starts with `/` is a command for the server's scripts.
+
+`FILE_ENTRY.kind`: 0 = data file, 1 = a script the client runs (shared and client scripts, in manifest order).
 
 `EVENT` C→S reaches only script handlers of events registered with `RegisterNetEvent`. S→C events starting with `ngm:` are built into every client:
 

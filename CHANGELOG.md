@@ -33,6 +33,11 @@ cannot join 2.0 ones – update server and payload together.**
 - Server list: kind, description, downloads and the logo (`ngm_serverlist_set_cache`); menu: details and logo of the selected server, **Chat** in the pause menu, download progress.
 - Simulator: `query --logo FILE`, `join --cache DIR --expect-files N --chat TEXT --event NAME [ARG]`.
 
+### Added – client scripts
+- **Client Lua on every client, the PS5 payload included**: `client_script`/`shared_script` files of a modded server are run once all files are downloaded, in manifest order, one Lua 5.4 state per resource (bundled, unchanged, `client/vendor/lua`). FiveM-like API: events (`RegisterNetEvent`, `TriggerServerEvent`, `onClientResourceStart`), threads, `PlayerPedId`, `GetEntityCoords`, `SetEntityCoords`, `SpawnVehicle`, `GetPlayers`, `ShowNotification`, `LoadResourceFile` (**downloaded assets**), `json`. Sandbox: no io/os/file loading, no precompiled chunks, 2 s per call, 64 MiB per resource; clients can turn it off.
+- `FILE_ENTRY` says which files are client scripts (`kind`).
+- The example `assets-demo` now runs a client script that reads the downloaded spawn points, moves the player and answers the server – checked in CI.
+
 ### Added – PS5
 - Server features in the payload (written against the proven game functions, **not yet tested on the console**): teleport (also in a vehicle), a vehicle for the local player (`/car`), character models from `SetPlayerModel` (unknown ones fall back to Jason), chat and server events in the log, resource files in `/data/nextgenm/cache`, chat lines and `/commands` from `/data/nextgenm/chat.txt`.
 
@@ -82,7 +87,7 @@ cannot join 2.0 ones – update server and payload together.**
 ### Known limitations
 - Only GTA VI 01.002.001 on PS5.
 - No **Online Mode** entry, chat box or on-screen notices in the game yet; connect with `autoconnect.txt`, chat with `chat.txt`, read `client.log`.
-- The console downloads client scripts but does not run client Lua yet; new 3D models/textures cannot be loaded into the game yet (needs research into GTA VI's asset streaming).
+- New 3D models/textures/sounds are downloaded but cannot be loaded into the game yet (needs research into GTA VI's asset streaming); scripts use what the game has.
 - The PS5 parts of the v2.0 server features are not yet tested on the console.
 - `ngm-probe`'s `pwatch` (data watchpoint) never hit on the PS5 and is not reliable.
 

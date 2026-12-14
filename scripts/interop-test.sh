@@ -66,8 +66,13 @@ grep -q "Welcome to CI" "$LOG/ma.log" || fail "playerJoining script did not run"
 grep -q "Lucia, #. Jason\|Jason, #. Lucia" "$LOG/ma.log" || fail "/players command"
 grep -q "\[chat\]    Lucia: Hallo" "$LOG/mb.log" || fail "chat did not reach Jason"
 grep -q "\[teleport\] 1.0 2.0 3.0" "$LOG/ma.log" || fail "/tp did not teleport"
-grep -q "assets-demo:ready" "$LOG/ma.log" || fail "client event did not arrive"
+grep -q "assets-demo:spawn" "$LOG/ma.log" || fail "client event did not arrive"
 grep -q "Lucia says: from CI" "$LOG/modded.log" || fail "client event did not reach the server script"
+# the client script ran, used the downloaded file, moved the player and answered
+grep -q "Client scripts running" "$LOG/ma.log" || fail "client scripts did not start"
+grep -q "2 spawn points from the downloaded file" "$LOG/ma.log" || fail "client script did not read the downloaded file"
+grep -q "\[teleport\] -22[67]0.0" "$LOG/ma.log" || fail "client script did not move the player"
+grep -q "Lucia says: loaded 2 spawn points" "$LOG/modded.log" || fail "client script did not answer the server"
 
 # ------------------------------------------------------------ 3. 20 % loss
 python3 "$ROOT/scripts/lossy_proxy.py" 27497 27498 0.20 40 > "$LOG/proxy.log" &

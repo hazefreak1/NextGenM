@@ -10,6 +10,7 @@
             │  │  menu · server list · client       │            │
             │  │  movement (ngm_loco)               │            │
             │  │  protocol · UDP (ngm_net)          │            │
+            │  │  client scripts (Lua 5.4)          │            │
             │  └──────────────┬────────────────────┘            │
             └─────────────────┼─────────────────────────────────┘
                               │ UDP, protocol v3
@@ -73,6 +74,6 @@ For real crossplay all platforms must run **the same game content** (same coordi
 3. ✅ Vehicles (see others drive, ride along).
 4. ✅ Server scripts (Lua resources as in FiveM), chat, console commands, downloads, logo, standard/modded servers (v2.0).
 5. **Online Mode** menu entry in game, chat box, on-screen notices; more states (jump, aim).
-6. Client Lua on the console; research into GTA VI's asset streaming for new models/textures.
+6. ✅ Client Lua on every client (v2.0). Next: research into GTA VI's asset streaming for new models/textures.
 7. Xbox and PC ports → crossplay.
 8. Encrypted sessions, accounts, bans, server browser (master server).

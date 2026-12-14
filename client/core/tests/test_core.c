@@ -4,6 +4,8 @@
 #include "ngm_drive.h"
 #include "ngm_sha256.h"
 #include "ngm_value.h"
+#include "ngm_script.h"
+#include <time.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -106,10 +108,12 @@ static void test_v3_packets(void) {
         size_t k = 9;
         memset(fe + k, 9, 32);
         k += 32;
+        fe[k++] = NGM_FILE_KIND_CLIENT_SCRIPT;
         fe[k++] = 4; memcpy(fe + k, "cars", 4); k += 4;
         fe[k++] = 5; memcpy(fe + k, "a.txt", 5); k += 5;
         CHECK(ngm_decode_message(fe, k, m) == NGM_OK && m->kind == NGM_MSG_FILE_ENTRY);
         CHECK(m->u.file_entry.file_id == 3 && m->u.file_entry.size == 99 && m->u.file_entry.sha256[31] == 9);
+        CHECK(m->u.file_entry.kind == NGM_FILE_KIND_CLIENT_SCRIPT);
         CHECK(!strcmp(m->u.file_entry.resource, "cars") && !strcmp(m->u.file_entry.path, "a.txt"));
     }
     {
@@ -202,6 +206,122 @@ static void test_sha256(void) {
     ngm_sha256_final(&s, d);
     ngm_sha256_hex(d, hex);
     CHECK(strcmp(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0);
+}
+
+/* ---- client scripts ---- */
+static char g_sent_name[64], g_notice[128];
+static uint8_t g_sent_args[NGM_MAX_EVENT_ARGS];
+static size_t g_sent_len;
+static int g_sent_count, g_teleports;
+static float g_tp[3];
+
+static int fs_send(void *u, const char *name, const uint8_t *args, size_t len) {
+    (void)u;
+    snprintf(g_sent_name, sizeof(g_sent_name), "%s", name);
+    memcpy(g_sent_args, args, len);
+    g_sent_len = len;
+    g_sent_count++;
+    return 0;
+}
+static int fs_path(void *u, const char *res, const char *path, char *out, size_t cap) {
+    (void)u;
+    if (strcmp(res, "demo") || strcmp(path, "data/spawn.json")) return -1;
+    snprintf(out, cap, "ngm_test_asset.json");
+    return 0;
+}
+static uint16_t fs_id(void *u) { (void)u; return 7; }
+static int fs_local(void *u, ngm_player_state *s) {
+    (void)u;
+    memset(s, 0, sizeof(*s));
+    s->pos[0] = 10; s->pos[1] = 20; s->pos[2] = 30;
+    return 1;
+}
+static int fs_teleport(void *u, const float pos[3], float h) {
+    (void)u; (void)h;
+    memcpy(g_tp, pos, sizeof(g_tp));
+    g_teleports++;
+    return 0;
+}
+static void fs_notify(void *u, const char *m) { (void)u; snprintf(g_notice, sizeof(g_notice), "%s", m); }
+
+static void test_client_scripts(void) {
+    ngm_game_api game;
+    ngm_script_env env;
+    ngm_script *s;
+    uint8_t args[64];
+    ngm_args_writer w;
+    ngm_args a;
+    char text[64];
+    double d;
+    int n;
+    FILE *f = fopen("ngm_test_asset.json", "wb");
+    const char *code =
+        "local spawns = json.decode(LoadResourceFile('demo', 'data/spawn.json'))\n"
+        "RegisterNetEvent('demo:go', function(i)\n"
+        "  local p = spawns[i]\n"
+        "  SetEntityCoords(PlayerPedId(), p.x, p.y, p.z)\n"
+        "  TriggerEvent('demo:local', i)\n"
+        "end)\n"
+        "AddEventHandler('demo:local', function(i)\n"
+        "  local c = GetEntityCoords(PlayerPedId())\n"
+        "  TriggerServerEvent('demo:arrived', i, GetPlayerServerId(PlayerId()), c.x, { tag = 'ok' })\n"
+        "end)\n"
+        "AddEventHandler('demo:notNet', function() ShowNotification('should not run') end)\n"
+        "AddEventHandler('onClientResourceStart', function(r) ShowNotification('started ' .. r) end)\n"
+        "CreateThread(function() Wait(100) ShowNotification(json.encode({ a = { 1, 2 } }) .. tostring(io) .. tostring(os)) end)\n";
+    if (f) { fputs("[{\"x\": 1.5, \"y\": 2, \"z\": 3}, {\"x\": -2270, \"y\": -5709, \"z\": 4.5}]", f); fclose(f); }
+    memset(&game, 0, sizeof(game));
+    game.get_local_state = fs_local;
+    game.teleport = fs_teleport;
+    game.notify = fs_notify;
+    memset(&env, 0, sizeof(env));
+    env.send_event = fs_send;
+    env.file_path = fs_path;
+    env.server_id = fs_id;
+    s = ngm_script_create(&game, &env);
+    CHECK(s != NULL);
+    CHECK(ngm_script_load(s, "demo", "client.lua", code, strlen(code)) == NGM_OK);
+    CHECK(ngm_script_load(s, "broken", "c.lua", "this is not lua", 15) < 0);
+    CHECK(ngm_script_resources(s) == 2);
+    ngm_script_started(s);
+    CHECK(strcmp(g_notice, "started broken") == 0 || strcmp(g_notice, "started demo") == 0);
+
+    /* a server event a script registered: uses the downloaded asset */
+    ngm_args_begin(&w, args, sizeof(args));
+    ngm_args_add_number(&w, 2);
+    n = ngm_args_end(&w);
+    CHECK(ngm_script_server_event(s, "demo:go", args, (size_t)n) == 1);
+    CHECK(g_teleports == 1 && g_tp[0] == -2270.0f && g_tp[2] == 4.5f);
+    /* ... which triggered a local event, which sent a server event */
+    CHECK(g_sent_count == 1 && strcmp(g_sent_name, "demo:arrived") == 0);
+    CHECK(ngm_args_open(&a, g_sent_args, g_sent_len) == 4);
+    CHECK(ngm_args_number(&a, &d) == 0 && d == 2);
+    CHECK(ngm_args_number(&a, &d) == 0 && d == 7);
+    CHECK(ngm_args_number(&a, &d) == 0 && d == 10);
+    CHECK(ngm_args_peek(&a) == NGM_VAL_MAP);
+    /* not registered with RegisterNetEvent: the server cannot trigger it */
+    g_notice[0] = 0;
+    CHECK(ngm_script_server_event(s, "demo:notNet", NULL, 0) == 0 && g_notice[0] == 0);
+    /* threads, json, and no io/os in the sandbox */
+    ngm_script_tick(s, 1000);
+    ngm_script_tick(s, 1050);
+    CHECK(g_notice[0] == 0);
+    ngm_script_tick(s, 1100);
+    CHECK(strcmp(g_notice, "{\"a\":[1,2]}nilnil") == 0);
+    /* an endless loop is stopped, and the host keeps working */
+    {
+        const char *loop = "RegisterNetEvent('spin', function() while true do end end)";
+        clock_t t0 = clock();
+        CHECK(ngm_script_load(s, "spin", "c.lua", loop, strlen(loop)) == NGM_OK);
+        ngm_script_server_event(s, "spin", NULL, 0);
+        CHECK((clock() - t0) / CLOCKS_PER_SEC < 6);
+        CHECK(ngm_script_server_event(s, "demo:go", args, (size_t)n) == 1 && g_teleports == 2);
+    }
+    /* binary chunks are refused */
+    CHECK(ngm_script_load(s, "bin", "c.lua", "\x1bLua", 4) < 0);
+    (void)text;
+    ngm_script_destroy(s);
+    remove("ngm_test_asset.json");
 }
 
 static void test_validation(void) {
@@ -457,6 +577,7 @@ int main(void) {
     test_v3_packets();
     test_values();
     test_sha256();
+    test_client_scripts();
     test_validation();
     test_parse_address();
     test_serverlist_persistence();

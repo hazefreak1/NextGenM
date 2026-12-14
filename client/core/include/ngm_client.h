@@ -27,6 +27,9 @@ typedef struct ngm_client_config {
     /* Where resource files of modded servers are kept (created if missing),
        e.g. "/data/nextgenm/cache". Empty = no downloads (files count as failed). */
     char cache_dir[200];
+    /* 1 = do not run the client scripts of modded servers (they are still
+       downloaded). Default 0: they run, sandboxed (docs/SCRIPTING.md). */
+    int no_client_scripts;
 } ngm_client_config;
 
 typedef struct ngm_remote_info {
