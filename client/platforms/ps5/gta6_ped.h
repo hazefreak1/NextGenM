@@ -86,6 +86,9 @@ int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta
 int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
                   float heading, const float vel[3]);
 
+/* Model key of an entity (ped or vehicle), 0 when unreadable. */
+uint64_t gta6_entity_model(int pid, uint64_t ent);
+
 /* Last error text (for the payload log). */
 const char *gta6_ped_error(void);
 

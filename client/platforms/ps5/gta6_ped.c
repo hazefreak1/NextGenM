@@ -645,6 +645,8 @@ static uint64_t veh_model(int pid, uint64_t veh) {
     uint64_t info = rd64(pid, veh + 0x20);
     return info ? rd64(pid, info + 0x60) : 0;
 }
+/* the same archetype field holds a ped's model (checked on the player) */
+uint64_t gta6_entity_model(int pid, uint64_t ent) { return ent ? veh_model(pid, ent) : 0; }
 
 uint64_t gta6_veh_find(int pid, const gta6_offsets *o, uint64_t model, const float pos[3], float radius,
                        const uint64_t *skip, int nskip) {
@@ -878,6 +880,7 @@ int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pi
     (void)pid; (void)veh; (void)pos; (void)heading; (void)pitch; (void)roll; (void)model;
     return -1;
 }
+uint64_t gta6_entity_model(int pid, uint64_t ent) { (void)pid; (void)ent; return 0; }
 int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64_t *veh, int *seat) {
     (void)pid; (void)o; (void)ped;
     *veh = 0;

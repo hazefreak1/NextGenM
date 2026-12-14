@@ -251,7 +251,9 @@ static void entities_save(void) {
     if (!f) return;
     fprintf(f, "pid %d\n", g_game.pid);
     for (i = 0; i < MAX_PEDS; i++) {
-        if (g_peds[i].ped) fprintf(f, "ped %llx\n", (unsigned long long)g_peds[i].ped);
+        if (g_peds[i].ped)
+            fprintf(f, "ped %llx %llx\n", (unsigned long long)g_peds[i].ped,
+                    (unsigned long long)gta6_entity_model(g_game.pid, g_peds[i].ped));
         if (g_peds[i].car) fprintf(f, "veh %llx %llx\n", (unsigned long long)g_peds[i].car,
                                    (unsigned long long)g_peds[i].car_model);
     }
@@ -280,7 +282,12 @@ static void leftovers_remove(void) {
     }
     while (fscanf(f, "%7s %llx", kind, &a) == 2) {
         if (!strcmp(kind, "ped")) {
-            if (a && a != player && gta6_ped_delete(g_game.pid, g_game.off, a) == 0) peds++;
+            /* only if that slot still holds a ped of the model we made (an old
+               address deleted blindly killed the payload); lines without a
+               model (older payloads) are skipped */
+            if (fscanf(f, "%*[ ]%llx", &model) == 1 && model && a && a != player &&
+                gta6_entity_model(g_game.pid, a) == model && gta6_ped_delete(g_game.pid, g_game.off, a) == 0)
+                peds++;
         } else if (!strcmp(kind, "veh") && fscanf(f, " %llx", &model) == 1) {
             uint64_t m = 0;
             float p[3], h;
