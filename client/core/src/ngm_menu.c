@@ -14,7 +14,11 @@ struct ngm_menu {
     char title[96];
     char lines[NGM_MENU_MAX_LINES][NGM_MENU_LINE_LEN];
     int line_count;
+    char detail[NGM_MAX_STR + 128];
 };
+
+/* SESSION screen: 0 = Resume, 1 = Chat, 2 = Leave server. */
+#define SESSION_LINES 3
 
 /* SERVERS screen layout: 0 = "+ Add server", 1..count = servers, last = "Back". */
 static int servers_line_count(const ngm_menu *m) { return m->servers.count + 2; }
@@ -107,16 +111,22 @@ void ngm_menu_input(ngm_menu *m, ngm_menu_input_t in, uint64_t now_ms) {
         }
         break;
     case NGM_SCREEN_SESSION:
-        /* 0 = Resume, 1 = Leave server */
-        if (in == NGM_IN_UP || in == NGM_IN_DOWN) m->selected ^= 1;
+        if (in == NGM_IN_UP) m->selected = (m->selected + SESSION_LINES - 1) % SESSION_LINES;
+        else if (in == NGM_IN_DOWN) m->selected = (m->selected + 1) % SESSION_LINES;
         else if (in == NGM_IN_BACK || (in == NGM_IN_ACCEPT && m->selected == 0)) ngm_menu_close(m);
         else if (in == NGM_IN_ACCEPT && m->selected == 1) {
+            m->screen = NGM_SCREEN_CHAT;
+            set_status(m, "");
+        } else if (in == NGM_IN_ACCEPT && m->selected == 2) {
             ngm_client_disconnect(m->client);
             m->screen = NGM_SCREEN_SERVERS;
             m->selected = 0;
             set_status(m, "Left the server");
             ngm_serverlist_refresh(&m->servers, now_ms);
         }
+        break;
+    case NGM_SCREEN_CHAT:
+        if (in == NGM_IN_BACK) m->screen = NGM_SCREEN_SESSION;
         break;
     default:
         break;
@@ -125,6 +135,12 @@ void ngm_menu_input(ngm_menu *m, ngm_menu_input_t in, uint64_t now_ms) {
 
 void ngm_menu_text(ngm_menu *m, const char *text, uint64_t now_ms) {
     int idx;
+    if (m && m->screen == NGM_SCREEN_CHAT) {
+        m->screen = NGM_SCREEN_SESSION;
+        if (!text || !*text) return;
+        set_status(m, ngm_client_send_chat(m->client, text) == NGM_OK ? "Sent" : "Could not send (1–255 characters)");
+        return;
+    }
     if (!m || m->screen != NGM_SCREEN_ADD) return;
     m->screen = NGM_SCREEN_SERVERS;
     if (!text || !*text) return;
@@ -153,7 +169,7 @@ void ngm_menu_update(ngm_menu *m, uint64_t now_ms) {
             set_status(m, ngm_client_last_error(m->client));
         }
     }
-    if (m->screen == NGM_SCREEN_SESSION && ngm_client_state(m->client) != NGM_CONN_CONNECTED) {
+    if ((m->screen == NGM_SCREEN_SESSION || m->screen == NGM_SCREEN_CHAT) && ngm_client_state(m->client) != NGM_CONN_CONNECTED) {
         m->screen = NGM_SCREEN_SERVERS;
         m->selected = 0;
         set_status(m, ngm_client_last_error(m->client));
@@ -163,7 +179,8 @@ void ngm_menu_update(ngm_menu *m, uint64_t now_ms) {
 static void server_line(const ngm_server_entry *e, char *out, size_t cap) {
     switch (e->status) {
     case NGM_SRV_ONLINE:
-        snprintf(out, cap, "%s   %u/%u players   %d ms", e->name, (unsigned)e->players, (unsigned)e->max_players, e->ping_ms);
+        snprintf(out, cap, "%s   [%s]   %u/%u players   %d ms", e->name, ngm_server_kind(e), (unsigned)e->players,
+                 (unsigned)e->max_players, e->ping_ms);
         break;
     case NGM_SRV_QUERYING: snprintf(out, cap, "%s:%u   …", e->host, (unsigned)e->port); break;
     case NGM_SRV_OFFLINE: snprintf(out, cap, "%s:%u   offline", e->host, (unsigned)e->port); break;
@@ -188,6 +205,21 @@ void ngm_menu_view_get(ngm_menu *m, ngm_menu_view *v) {
         snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "+ Add server");
         for (i = 0; i < m->servers.count; i++) server_line(&m->servers.entries[i], m->lines[m->line_count++], NGM_MENU_LINE_LEN);
         snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Back");
+        if (m->selected >= 1 && m->selected <= m->servers.count) {
+            const ngm_server_entry *e = &m->servers.entries[m->selected - 1];
+            if (e->status == NGM_SRV_ONLINE) {
+                if (e->resource_files)
+                    snprintf(m->detail, sizeof(m->detail), "%s server – %s – %u files to download (%.1f MB)", ngm_server_kind(e),
+                             e->description, (unsigned)e->resource_files, (double)e->download_size / 1048576.0);
+                else
+                    snprintf(m->detail, sizeof(m->detail), "%s server – %s", ngm_server_kind(e), e->description);
+                v->detail = m->detail;
+                if (e->logo_state == NGM_LOGO_READY) {
+                    v->logo = e->logo;
+                    v->logo_len = e->logo_len;
+                }
+            }
+        }
         if (m->screen == NGM_SCREEN_ADD) {
             v->wants_text = 1;
             v->text_prompt = "Server address (IP or domain, optional :port)";
@@ -198,11 +230,27 @@ void ngm_menu_view_get(ngm_menu *m, ngm_menu_view *v) {
         snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Cancel");
         break;
     case NGM_SCREEN_SESSION:
+    case NGM_SCREEN_CHAT: {
+        ngm_download_info d;
         snprintf(m->title, sizeof(m->title), "%s – players: %d – %d ms", ngm_client_server_name(m->client),
                  ngm_client_remote_count(m->client), ngm_client_ping_ms(m->client));
         snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Resume");
+        snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Chat");
         snprintf(m->lines[m->line_count++], NGM_MENU_LINE_LEN, "Leave server");
+        ngm_client_downloads(m->client, &d);
+        if (d.files_total && !d.ready) {
+            snprintf(m->detail, sizeof(m->detail), "Downloading server files: %d/%d (%.1f/%.1f MB)", d.files_done + d.files_failed,
+                     d.files_total, (double)d.bytes_done / 1048576.0, (double)d.bytes_total / 1048576.0);
+            v->detail = m->detail;
+        } else if (*ngm_client_server_description(m->client)) {
+            v->detail = ngm_client_server_description(m->client);
+        }
+        if (m->screen == NGM_SCREEN_CHAT) {
+            v->wants_text = 1;
+            v->text_prompt = "Chat message or /command";
+        }
         break;
+    }
     }
     v->visible = 1;
     v->count = m->line_count;

@@ -8,6 +8,9 @@ Type=simple
 User=nextgenm
 Group=nextgenm
 ExecStart=/opt/nextgenm/ngm-server --config /etc/nextgenm/server.toml
+# /var/lib/nextgenm: resources of a modded server (scripts may save files there)
+StateDirectory=nextgenm
+WorkingDirectory=/var/lib/nextgenm
 Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=info

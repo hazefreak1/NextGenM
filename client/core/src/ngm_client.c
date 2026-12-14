@@ -1,9 +1,21 @@
 #include "ngm_client.h"
 #include "ngm_net.h"
+#include "ngm_script.h"
+#include "ngm_sha256.h"
+#include "ngm_value.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#  include <direct.h>
+#  define ngm_mkdir(p) _mkdir(p)
+#else
+#  include <sys/stat.h>
+#  define ngm_mkdir(p) mkdir((p), 0755)
+#endif
 
 #define HELLO_INTERVAL_MS 500
 #define HELLO_MAX_TRIES 10
@@ -11,15 +23,52 @@
 #define SERVER_TIMEOUT_MS 10000
 #define REMOTE_TIMEOUT_MS 5000
 
+/* reliable messages */
+#define REL_OUT_SLOTS 128  /* queued at most */
+#define REL_WINDOW 64      /* in flight at most (the server buffers as many) */
+#define REL_GIVE_UP_MS 20000
+/* downloads */
+#define DL_WINDOW 256           /* chunks in flight at most (from the first missing one) */
+#define DL_STALL_MS 15000       /* no progress at all: the file failed */
+#define DL_NOTICE_MS 3000
+
 typedef struct remote {
     int used;
     uint16_t id;
     uint8_t platform;
+    uint64_t model;
     char name[NGM_MAX_NAME_LEN + 1];
-    int has_name, has_state, spawned;
+    int has_name, has_state, spawned, announced;
+    uint64_t spawned_model;
     ngm_player_state state;
+    uint32_t last_tick;
+    int has_tick;
     uint64_t last_seen_ms;
 } remote;
+
+typedef struct rel_out {
+    uint16_t seq, len;
+    int acked, sends;
+    uint64_t first_ms, last_ms;
+    uint8_t msg[NGM_MAX_MESSAGE_LEN];
+} rel_out;
+
+typedef struct rel_in {
+    int have;
+    uint16_t seq, len;
+    uint8_t msg[NGM_MAX_MESSAGE_LEN];
+} rel_in;
+
+enum { DL_PENDING = 0, DL_DONE = 1, DL_FAILED = 2 };
+
+typedef struct dl_file {
+    uint32_t id, size;
+    uint8_t sha[NGM_SHA256_LEN];
+    uint8_t kind; /* NGM_FILE_KIND_* */
+    char resource[65];
+    char path[NGM_MAX_STR + 1];
+    int state;
+} dl_file;
 
 struct ngm_client {
     ngm_client_config cfg;
@@ -29,13 +78,36 @@ struct ngm_client {
     ngm_addr server;
     char error[160];
     char server_name[NGM_MAX_STR + 1];
+    char server_description[NGM_MAX_STR + 1];
 
     uint32_t nonce, token, seq, ping_id;
     uint16_t player_id;
     int hello_tries;
     uint64_t last_hello_ms, last_state_ms, last_ping_ms, last_ping_sent_ms, last_rx_ms;
     int ping_ms;
+    float srtt_ms;
     uint32_t rng;
+
+    /* reliable channel */
+    rel_out out[REL_OUT_SLOTS];
+    int out_count;
+    uint16_t out_next_seq;
+    rel_in in[REL_WINDOW];
+    uint16_t in_next;
+
+    /* resource downloads */
+    dl_file *files;
+    int nfiles, manifest_done, manifest_open, ready_sent, failed_notice;
+    uint64_t total_bytes;
+    int cur;            /* file being downloaded, -1 = none */
+    FILE *fp;
+    uint8_t *have;      /* per chunk: 0 = not asked for, 1 = asked for, 2 = here */
+    uint32_t *sent;     /* per chunk: when it was asked for (ms, wrapping) */
+    uint32_t nchunks, base, got_chunks;
+    float dl_rtt_ms;    /* measured time from asking for a chunk to getting it */
+    uint64_t last_progress_ms, started_ms, last_notice_ms, bytes_done;
+
+    ngm_script *scripts; /* client scripts of the resources, NULL = none running */
 
     remote remotes[NGM_MAX_REMOTE_PLAYERS];
 };
@@ -45,6 +117,14 @@ static uint32_t next_rand(ngm_client *c) {
     uint32_t x = c->rng ? c->rng : 0x9E3779B9u;
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     return c->rng = x;
+}
+
+/* Copies at most cap-1 bytes (truncating). */
+static void copy_str(char *dst, size_t cap, const char *src) {
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
 }
 
 static void notify(ngm_client *c, const char *msg) {
@@ -68,8 +148,25 @@ static void despawn_all(ngm_client *c) {
     }
 }
 
+static void dl_reset(ngm_client *c) {
+    ngm_script_destroy(c->scripts); /* a new file list: the scripts start again when it is there */
+    c->scripts = NULL;
+    if (c->fp) fclose(c->fp);
+    c->fp = NULL;
+    free(c->have);
+    free(c->sent);
+    c->have = NULL;
+    c->sent = NULL;
+    free(c->files);
+    c->files = NULL;
+    c->nfiles = c->manifest_done = c->manifest_open = c->ready_sent = c->failed_notice = 0;
+    c->total_bytes = c->bytes_done = 0;
+    c->cur = -1;
+}
+
 static void close_session(ngm_client *c, const char *reason) {
     despawn_all(c);
+    dl_reset(c);
     ngm_net_close(c->sock);
     c->sock = NGM_SOCK_INVALID;
     c->state = NGM_CONN_DISCONNECTED;
@@ -86,11 +183,13 @@ ngm_client *ngm_client_create(const ngm_client_config *cfg, const ngm_game_api *
     c = (ngm_client *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->cfg = *cfg;
-    if (!c->cfg.send_rate_hz) c->cfg.send_rate_hz = 20;
+    c->cfg.cache_dir[sizeof(c->cfg.cache_dir) - 1] = 0;
+    if (!c->cfg.send_rate_hz) c->cfg.send_rate_hz = 30;
     if (c->cfg.send_rate_hz > 60) c->cfg.send_rate_hz = 60;
     c->game = *game;
     c->sock = NGM_SOCK_INVALID;
     c->ping_ms = -1;
+    c->cur = -1;
     c->rng = (uint32_t)(uintptr_t)c ^ 0xA5A5F00Du;
     return c;
 }
@@ -98,6 +197,7 @@ ngm_client *ngm_client_create(const ngm_client_config *cfg, const ngm_game_api *
 void ngm_client_destroy(ngm_client *c) {
     if (!c) return;
     ngm_client_disconnect(c);
+    dl_reset(c);
     free(c);
 }
 
@@ -107,6 +207,7 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
     if (c->state != NGM_CONN_DISCONNECTED) ngm_client_disconnect(c);
     c->error[0] = 0;
     c->server_name[0] = 0;
+    c->server_description[0] = 0;
     rc = ngm_net_resolve(host, port ? port : NGM_DEFAULT_PORT, &c->server);
     if (rc != NGM_OK) {
         set_error(c, "Server address not found");
@@ -124,6 +225,12 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
     c->hello_tries = 0;
     c->last_hello_ms = 0;
     c->last_rx_ms = now_ms;
+    c->out_count = 0;
+    c->out_next_seq = 0;
+    c->in_next = 0;
+    memset(c->in, 0, sizeof(c->in));
+    c->srtt_ms = 150.0f;
+    dl_reset(c);
     c->state = NGM_CONN_CONNECTING;
     return NGM_OK;
 }
@@ -137,6 +244,127 @@ void ngm_client_disconnect(ngm_client *c) {
         for (i = 0; i < 2; i++) send_raw(c, buf, n); /* UDP: send twice */
     }
     close_session(c, NULL);
+}
+
+/* ------------------------------------------------------------ reliable */
+
+static int rel_send(ngm_client *c, const uint8_t *msg, int len) {
+    rel_out *o;
+    if (len <= 0) return len < 0 ? len : NGM_ERR_ARG;
+    if (c->state != NGM_CONN_CONNECTED) return NGM_ERR_STATE;
+    if (c->out_count >= REL_OUT_SLOTS) return NGM_ERR_FULL;
+    o = &c->out[c->out_count++];
+    memset(o, 0, sizeof(*o) - sizeof(o->msg));
+    o->seq = c->out_next_seq++;
+    o->len = (uint16_t)len;
+    memcpy(o->msg, msg, (size_t)len);
+    return NGM_OK;
+}
+
+static uint64_t rel_rto(ngm_client *c, int sends) {
+    float base = c->srtt_ms * 2.0f + 20.0f, v;
+    int i;
+    if (base < 60.0f) base = 60.0f;
+    v = base;
+    for (i = 1; i < sends && i < 6; i++) v *= 2.0f;
+    return (uint64_t)(v > 2000.0f ? 2000.0f : v);
+}
+
+/* Sends new and due messages; at most REL_WINDOW in flight. */
+static void rel_poll(ngm_client *c, uint64_t now_ms) {
+    uint8_t buf[NGM_MAX_PACKET];
+    int i, n;
+    for (i = 0; i < c->out_count && i < REL_WINDOW; i++) {
+        rel_out *o = &c->out[i];
+        if (o->acked) continue;
+        if (o->sends && now_ms - o->last_ms < rel_rto(c, o->sends)) continue;
+        n = ngm_encode_rel(buf, sizeof(buf), c->token, o->seq, o->msg, o->len);
+        send_raw(c, buf, n);
+        if (!o->sends) o->first_ms = now_ms;
+        o->sends++;
+        o->last_ms = now_ms;
+    }
+}
+
+static int seq_before(uint16_t seq, uint16_t next) {
+    uint16_t d = (uint16_t)(next - seq);
+    return d != 0 && d < 0x8000;
+}
+
+static void rel_on_ack(ngm_client *c, uint16_t next, uint32_t mask, uint64_t now_ms) {
+    int i, j = 0;
+    for (i = 0; i < c->out_count; i++) {
+        rel_out *o = &c->out[i];
+        uint16_t ahead = (uint16_t)(o->seq - next - 1);
+        if (o->sends && (seq_before(o->seq, next) || (ahead < 32 && (mask & (1u << ahead))))) {
+            if (!o->acked && o->sends == 1) {
+                float ms = (float)(now_ms - o->first_ms);
+                c->srtt_ms = c->srtt_ms * 0.875f + ms * 0.125f;
+            }
+            o->acked = 1;
+        }
+    }
+    for (i = 0; i < c->out_count; i++) { /* drop acknowledged ones, keep order */
+        if (c->out[i].acked) continue;
+        if (i != j) memcpy(&c->out[j], &c->out[i], sizeof(rel_out));
+        j++;
+    }
+    c->out_count = j;
+}
+
+static void handle_message(ngm_client *c, const ngm_message *m, uint64_t now_ms);
+
+static void rel_receive(ngm_client *c, uint16_t seq, const uint8_t *msg, uint16_t len, uint64_t now_ms) {
+    uint8_t buf[32];
+    uint32_t mask = 0;
+    uint16_t ahead = (uint16_t)(seq - c->in_next);
+    int i, n;
+    if (!seq_before(seq, c->in_next) && ahead < REL_WINDOW) {
+        rel_in *slot = &c->in[seq % REL_WINDOW];
+        if (!slot->have) {
+            slot->have = 1;
+            slot->seq = seq;
+            slot->len = len;
+            memcpy(slot->msg, msg, len);
+        }
+    }
+    /* Deliver what is due, in order. The ack goes out first: delivering can
+       take long (a callback into the game). */
+    {
+        uint16_t next = c->in_next;
+        while (c->in[next % REL_WINDOW].have && c->in[next % REL_WINDOW].seq == next) next++;
+        mask = 0;
+        for (i = 0; i < 32; i++) {
+            uint16_t s = (uint16_t)(next + 1 + i);
+            const rel_in *slot = &c->in[s % REL_WINDOW];
+            if (slot->have && slot->seq == s) mask |= 1u << i;
+        }
+        n = ngm_encode_ack(buf, sizeof(buf), c->token, next, mask);
+        send_raw(c, buf, n);
+    }
+    while (c->state == NGM_CONN_CONNECTED) {
+        rel_in *slot = &c->in[c->in_next % REL_WINDOW];
+        ngm_message *m;
+        if (!slot->have || slot->seq != c->in_next) break;
+        slot->have = 0;
+        c->in_next++;
+        m = (ngm_message *)malloc(sizeof(*m));
+        if (!m) break;
+        if (ngm_decode_message(slot->msg, slot->len, m) == NGM_OK) handle_message(c, m, now_ms);
+        free(m);
+    }
+}
+
+int ngm_client_send_chat(ngm_client *c, const char *text) {
+    uint8_t buf[NGM_MAX_MESSAGE_LEN];
+    if (!c || !ngm_chat_is_valid(text)) return NGM_ERR_ARG;
+    return rel_send(c, buf, ngm_encode_msg_chat(buf, sizeof(buf), text));
+}
+
+int ngm_client_send_event(ngm_client *c, const char *name, const uint8_t *args, size_t args_len) {
+    uint8_t buf[NGM_MAX_MESSAGE_LEN];
+    if (!c || !name) return NGM_ERR_ARG;
+    return rel_send(c, buf, ngm_encode_msg_event(buf, sizeof(buf), name, args, args_len));
 }
 
 /* ------------------------------------------------------------ remotes */
@@ -157,12 +385,20 @@ static remote *find_remote(ngm_client *c, uint16_t id, int create, uint64_t now_
 
 static void sync_remote(ngm_client *c, remote *r) {
     if (!r->has_state || !r->has_name) return;
+    if (r->spawned && r->spawned_model != r->model) { /* a script changed the model */
+        if (c->game.remote_despawn) c->game.remote_despawn(c->game.user, r->id);
+        r->spawned = 0;
+    }
     if (!r->spawned) {
-        if (c->game.remote_spawn && c->game.remote_spawn(c->game.user, r->id, r->name, r->platform, &r->state) == 0) {
+        if (c->game.remote_spawn && c->game.remote_spawn(c->game.user, r->id, r->name, r->platform, r->model, &r->state) == 0) {
             char msg[80];
             r->spawned = 1;
-            snprintf(msg, sizeof(msg), "%s joined", r->name);
-            notify(c, msg);
+            r->spawned_model = r->model;
+            if (!r->announced) {
+                r->announced = 1;
+                snprintf(msg, sizeof(msg), "%s joined", r->name);
+                notify(c, msg);
+            }
         }
     } else if (c->game.remote_update) {
         c->game.remote_update(c->game.user, r->id, &r->state);
@@ -179,6 +415,322 @@ static void drop_remote(ngm_client *c, remote *r, const char *why) {
     memset(r, 0, sizeof(*r));
 }
 
+/* ------------------------------------------------------------ downloads */
+
+static void cache_path(const ngm_client *c, const dl_file *f, const char *suffix, char *out, size_t cap) {
+    char hex[65];
+    ngm_sha256_hex(f->sha, hex);
+    snprintf(out, cap, "%s/%s%s", c->cfg.cache_dir, hex, suffix);
+}
+
+static int file_sha(const char *path, uint32_t size, uint8_t out[32]) {
+    FILE *f = fopen(path, "rb");
+    ngm_sha256 s;
+    uint8_t buf[4096];
+    size_t n;
+    uint64_t total = 0;
+    if (!f) return NGM_ERR_IO;
+    ngm_sha256_init(&s);
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        ngm_sha256_update(&s, buf, n);
+        total += n;
+    }
+    fclose(f);
+    if (total != size) return NGM_ERR_IO;
+    ngm_sha256_final(&s, out);
+    return NGM_OK;
+}
+
+static void dl_finish_file(ngm_client *c, dl_file *f, int ok) {
+    char local[300];
+    f->state = ok ? DL_DONE : DL_FAILED;
+    if (ok) {
+        c->bytes_done += f->size;
+        cache_path(c, f, "", local, sizeof(local));
+        if (c->game.file_ready) c->game.file_ready(c->game.user, f->resource, f->path, local);
+    } else {
+        char msg[sizeof(f->resource) + sizeof(f->path) + 32];
+        snprintf(msg, sizeof(msg), "Could not download %s/%s", f->resource, f->path);
+        notify(c, msg);
+    }
+}
+
+static void dl_close_current(ngm_client *c) {
+    if (c->fp) fclose(c->fp);
+    c->fp = NULL;
+    free(c->have);
+    free(c->sent);
+    c->have = NULL;
+    c->sent = NULL;
+    c->cur = -1;
+}
+
+static void dl_fetch(ngm_client *c, uint32_t first, uint32_t count) {
+    uint8_t buf[64];
+    int n = ngm_encode_fetch(buf, sizeof(buf), c->token, c->files[c->cur].id, first * NGM_CHUNK_SIZE, (uint8_t)count, 0);
+    send_raw(c, buf, n);
+}
+
+/* Asks for every chunk in the window that was never asked for, or whose
+ * answer is overdue (lost on the way, or the server's speed limit dropped
+ * the request) – each missing chunk on its own, like TCP's selective acks.
+ * Neighbouring chunks go into one FETCH. */
+static void dl_request(ngm_client *c, uint64_t now_ms) {
+    uint32_t i, end = c->base + DL_WINDOW, run = 0, run_start = 0, now = (uint32_t)now_ms;
+    uint32_t rto = (uint32_t)(c->dl_rtt_ms * 1.5f) + 30u;
+    if (rto < 60u) rto = 60u;
+    if (rto > 2000u) rto = 2000u;
+    if (end > c->nchunks) end = c->nchunks;
+    for (i = c->base; i < end; i++) {
+        int due = c->have[i] == 0 || (c->have[i] == 1 && now - c->sent[i] >= rto);
+        if (due) {
+            if (!run) run_start = i;
+            c->have[i] = 1;
+            c->sent[i] = now;
+            if (++run == NGM_MAX_FETCH_COUNT) {
+                dl_fetch(c, run_start, run);
+                run = 0;
+            }
+        } else if (run) {
+            dl_fetch(c, run_start, run);
+            run = 0;
+        }
+    }
+    if (run) dl_fetch(c, run_start, run);
+}
+
+/* Starts the next file that is not done; files already in the cache are done at once. */
+static void dl_next(ngm_client *c, uint64_t now_ms) {
+    int i;
+    char path[300];
+    for (i = 0; i < c->nfiles; i++) {
+        dl_file *f = &c->files[i];
+        uint8_t sha[32];
+        if (f->state != DL_PENDING) continue;
+        if (!c->cfg.cache_dir[0]) {
+            dl_finish_file(c, f, 0);
+            continue;
+        }
+        cache_path(c, f, "", path, sizeof(path));
+        if (file_sha(path, f->size, sha) == NGM_OK && memcmp(sha, f->sha, 32) == 0) {
+            dl_finish_file(c, f, 1); /* cached */
+            continue;
+        }
+        cache_path(c, f, ".part", path, sizeof(path));
+        c->fp = fopen(path, "wb+");
+        c->nchunks = (f->size + NGM_CHUNK_SIZE - 1) / NGM_CHUNK_SIZE;
+        c->have = (uint8_t *)calloc(c->nchunks ? c->nchunks : 1, 1);
+        c->sent = (uint32_t *)calloc(c->nchunks ? c->nchunks : 1, sizeof(uint32_t));
+        if (!c->fp || !c->have || !c->sent) {
+            dl_close_current(c);
+            dl_finish_file(c, f, 0);
+            continue;
+        }
+        c->cur = i;
+        c->base = c->got_chunks = 0;
+        if (c->dl_rtt_ms <= 0.0f) c->dl_rtt_ms = c->ping_ms > 0 ? (float)c->ping_ms : 150.0f;
+        c->last_progress_ms = c->started_ms = now_ms;
+        if (f->size == 0) return; /* finished in dl_check_done */
+        dl_request(c, now_ms);
+        return;
+    }
+}
+
+static void dl_check_done(ngm_client *c) {
+    dl_file *f = &c->files[c->cur];
+    char part[300], final[300];
+    uint8_t sha[32];
+    int ok;
+    if (c->base < c->nchunks) return;
+    fclose(c->fp);
+    c->fp = NULL;
+    cache_path(c, f, ".part", part, sizeof(part));
+    cache_path(c, f, "", final, sizeof(final));
+    ok = file_sha(part, f->size, sha) == NGM_OK && memcmp(sha, f->sha, 32) == 0;
+    if (ok) {
+        remove(final);
+        ok = rename(part, final) == 0;
+    } else {
+        remove(part);
+    }
+    dl_close_current(c);
+    dl_finish_file(c, f, ok);
+}
+
+static void dl_on_chunk(ngm_client *c, uint32_t file_id, uint32_t offset, uint32_t total, const uint8_t *data, uint16_t len, uint64_t now_ms) {
+    dl_file *f;
+    uint32_t idx, want;
+    if (c->cur < 0) return;
+    f = &c->files[c->cur];
+    if (file_id != f->id || total != f->size || offset % NGM_CHUNK_SIZE) return;
+    idx = offset / NGM_CHUNK_SIZE;
+    if (idx >= c->nchunks) return;
+    want = f->size - offset < NGM_CHUNK_SIZE ? f->size - offset : NGM_CHUNK_SIZE;
+    if (len != want || c->have[idx] == 2) return;
+    if (fseek(c->fp, (long)offset, SEEK_SET) != 0 || fwrite(data, 1, len, c->fp) != len) {
+        dl_close_current(c);
+        dl_finish_file(c, f, 0);
+        return;
+    }
+    if (c->have[idx] == 1) { /* round trip of this chunk (asked again: from the last time) */
+        float ms = (float)((uint32_t)now_ms - c->sent[idx]);
+        c->dl_rtt_ms = c->dl_rtt_ms * 0.9f + ms * 0.1f;
+    }
+    c->have[idx] = 2;
+    c->got_chunks++;
+    c->last_progress_ms = now_ms;
+    while (c->base < c->nchunks && c->have[c->base] == 2) c->base++;
+    dl_check_done(c);
+    if (c->cur >= 0) dl_request(c, now_ms);
+}
+
+/* ---- client scripts: what the script host may use ---- */
+
+static int env_send_event(void *u, const char *name, const uint8_t *args, size_t len) {
+    return ngm_client_send_event((ngm_client *)u, name, args, len);
+}
+static int env_file_path(void *u, const char *res, const char *path, char *out, size_t cap) {
+    return ngm_client_file_path((ngm_client *)u, res, path, out, cap);
+}
+static uint16_t env_server_id(void *u) { return ((ngm_client *)u)->player_id; }
+static int env_players(void *u, uint16_t *ids, int max) {
+    ngm_client *c = (ngm_client *)u;
+    int i, n = 0;
+    for (i = 0; i < NGM_MAX_REMOTE_PLAYERS && n < max; i++)
+        if (c->remotes[i].used && c->remotes[i].has_name) ids[n++] = c->remotes[i].id;
+    return n;
+}
+static const char *env_player_name(void *u, uint16_t id) {
+    ngm_client *c = (ngm_client *)u;
+    int i;
+    if (id == c->player_id) return c->cfg.name;
+    for (i = 0; i < NGM_MAX_REMOTE_PLAYERS; i++)
+        if (c->remotes[i].used && c->remotes[i].has_name && c->remotes[i].id == id) return c->remotes[i].name;
+    return NULL;
+}
+
+/* All files are there: run the resources' client scripts, in manifest order. */
+static void scripts_start(ngm_client *c) {
+    ngm_script_env env;
+    int i, loaded = 0;
+    if (c->cfg.no_client_scripts || c->scripts) return;
+    for (i = 0; i < c->nfiles && !loaded; i++) loaded = c->files[i].kind == NGM_FILE_KIND_CLIENT_SCRIPT;
+    if (!loaded) return;
+    memset(&env, 0, sizeof(env));
+    env.user = c;
+    env.send_event = env_send_event;
+    env.file_path = env_file_path;
+    env.server_id = env_server_id;
+    env.players = env_players;
+    env.player_name = env_player_name;
+    c->scripts = ngm_script_create(&c->game, &env);
+    if (!c->scripts) return;
+    loaded = 0;
+    for (i = 0; i < c->nfiles; i++) {
+        const dl_file *f = &c->files[i];
+        char path[300];
+        FILE *fp;
+        char *code;
+        long size;
+        if (f->kind != NGM_FILE_KIND_CLIENT_SCRIPT || f->state != DL_DONE) continue;
+        cache_path(c, f, "", path, sizeof(path));
+        fp = fopen(path, "rb");
+        if (!fp) continue;
+        code = (char *)malloc(f->size + 1);
+        size = code ? (long)fread(code, 1, f->size, fp) : 0;
+        fclose(fp);
+        if (code && size == (long)f->size && ngm_script_load(c->scripts, f->resource, f->path, code, f->size) == NGM_OK) loaded++;
+        free(code);
+    }
+    ngm_script_started(c->scripts);
+    if (loaded) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Client scripts running: %d (%d resources)", loaded, ngm_script_resources(c->scripts));
+        notify(c, msg);
+    }
+}
+
+static void dl_update(ngm_client *c, uint64_t now_ms) {
+    int i, done = 0, failed = 0;
+    if (!c->manifest_done) return;
+    if (c->cur >= 0) {
+        if (c->files[c->cur].size == 0) {
+            dl_check_done(c);
+        } else if (now_ms - c->last_progress_ms >= DL_STALL_MS) {
+            dl_file *f = &c->files[c->cur];
+            char part[300];
+            cache_path(c, f, ".part", part, sizeof(part));
+            dl_close_current(c);
+            remove(part);
+            dl_finish_file(c, f, 0);
+        } else {
+            dl_request(c, now_ms); /* overdue chunks */
+        }
+    }
+    if (c->cur < 0) dl_next(c, now_ms);
+    for (i = 0; i < c->nfiles; i++) {
+        done += c->files[i].state == DL_DONE;
+        failed += c->files[i].state == DL_FAILED;
+    }
+    if (c->cur >= 0 && now_ms - c->last_notice_ms >= DL_NOTICE_MS) {
+        char msg[128];
+        c->last_notice_ms = now_ms;
+        snprintf(msg, sizeof(msg), "Downloading server files: %d/%d (%.1f/%.1f MB)", done + failed, c->nfiles,
+                 (double)(c->bytes_done + (uint64_t)c->got_chunks * NGM_CHUNK_SIZE) / 1048576.0, (double)c->total_bytes / 1048576.0);
+        notify(c, msg);
+    }
+    if (c->cur < 0 && done + failed == c->nfiles && !c->ready_sent) {
+        uint8_t buf[16];
+        if (rel_send(c, buf, ngm_encode_msg_files_ready(buf, sizeof(buf), (uint16_t)done, (uint16_t)failed)) == NGM_OK) {
+            c->ready_sent = 1;
+            scripts_start(c);
+            if (c->nfiles) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), failed ? "Server files: %d ready, %d failed" : "Server files ready (%d)", done, failed);
+                notify(c, msg);
+            }
+        }
+    }
+}
+
+static void dl_on_entry(ngm_client *c, const ngm_message *m) {
+    dl_file *f;
+    if (c->manifest_done || !c->manifest_open) { /* a new manifest (resource restarted) */
+        dl_reset(c);
+        c->manifest_open = 1;
+    }
+    if (c->nfiles >= NGM_MAX_DOWNLOAD_FILES) return;
+    if (!c->files) {
+        c->files = (dl_file *)calloc(NGM_MAX_DOWNLOAD_FILES, sizeof(dl_file));
+        if (!c->files) return;
+    }
+    f = &c->files[c->nfiles++];
+    memset(f, 0, sizeof(*f));
+    f->id = m->u.file_entry.file_id;
+    f->size = m->u.file_entry.size;
+    f->kind = m->u.file_entry.kind;
+    memcpy(f->sha, m->u.file_entry.sha256, NGM_SHA256_LEN);
+    copy_str(f->resource, sizeof(f->resource), m->u.file_entry.resource); /* resource names are short */
+    snprintf(f->path, sizeof(f->path), "%s", m->u.file_entry.path);
+    c->total_bytes += f->size;
+}
+
+static void dl_on_end(ngm_client *c, uint64_t now_ms) {
+    if (!c->manifest_open) dl_reset(c); /* empty manifest */
+    c->manifest_open = 0;
+    c->manifest_done = 1;
+    c->ready_sent = 0;
+    if (c->nfiles && c->cfg.cache_dir[0]) {
+        char msg[128];
+        ngm_mkdir(c->cfg.cache_dir);
+        snprintf(msg, sizeof(msg), "This server has %d files (%.1f MB)", c->nfiles, (double)c->total_bytes / 1048576.0);
+        notify(c, msg);
+    } else if (c->nfiles) {
+        notify(c, "This server offers files, but downloads are off on this client");
+    }
+    c->last_notice_ms = now_ms;
+}
+
 /* ------------------------------------------------------------ packets */
 
 static const char *reject_text(uint8_t reason) {
@@ -189,6 +741,73 @@ static const char *reject_text(uint8_t reason) {
     case NGM_REJECT_PLATFORM_NOT_ALLOWED: return "Your platform is not allowed on this server";
     case NGM_REJECT_INVALID_NAME: return "Invalid player name";
     default: return "The server refused the connection";
+    }
+}
+
+static void builtin_event(ngm_client *c, const ngm_message *m) {
+    ngm_args a;
+    const char *name = m->u.event.name;
+    if (ngm_args_open(&a, m->u.event.args, m->u.event.args_len) < 0) return;
+    if (!strcmp(name, "ngm:teleport")) {
+        double v[4] = {0, 0, 0, NAN};
+        float pos[3];
+        int i, n = a.count < 4 ? a.count : 4;
+        if (n < 3) return;
+        for (i = 0; i < n; i++)
+            if (ngm_args_number(&a, &v[i]) != 0) return;
+        for (i = 0; i < 3; i++) pos[i] = (float)v[i];
+        if (fabs(v[0]) >= 100000.0 || fabs(v[1]) >= 100000.0 || fabs(v[2]) >= 100000.0) return;
+        if (c->game.teleport) c->game.teleport(c->game.user, pos, (float)v[3]);
+    } else if (!strcmp(name, "ngm:spawnVehicle")) {
+        char hex[32];
+        char *end;
+        unsigned long long model;
+        if (ngm_args_string(&a, hex, sizeof(hex)) != 0) return;
+        model = strtoull(hex, &end, 16);
+        if (end == hex || *end || !model) return;
+        if (c->game.spawn_vehicle) c->game.spawn_vehicle(c->game.user, (uint64_t)model);
+    } else if (!strcmp(name, "ngm:notify")) {
+        char text[NGM_MAX_STR + 1];
+        if (ngm_args_string(&a, text, sizeof(text)) == 0) notify(c, text);
+    } else {
+        if (c->scripts) ngm_script_server_event(c->scripts, name, m->u.event.args, m->u.event.args_len);
+        if (c->game.server_event) c->game.server_event(c->game.user, name, m->u.event.args, m->u.event.args_len);
+    }
+}
+
+static void handle_message(ngm_client *c, const ngm_message *m, uint64_t now_ms) {
+    switch (m->kind) {
+    case NGM_MSG_PLAYER_LEFT: {
+        remote *r = find_remote(c, m->u.player_left.player_id, 0, now_ms);
+        if (r) drop_remote(c, r, m->u.player_left.reason == NGM_LEAVE_TIMEOUT ? "lost the connection" : "left the server");
+        break;
+    }
+    case NGM_MSG_CHAT:
+        if (c->game.chat) {
+            c->game.chat(c->game.user, m->u.chat.from, m->u.chat.author, m->u.chat.text);
+        } else {
+            char msg[2 * NGM_MAX_STR + 8];
+            snprintf(msg, sizeof(msg), "%s: %s", m->u.chat.author, m->u.chat.text);
+            notify(c, msg);
+        }
+        break;
+    case NGM_MSG_NOTICE:
+        notify(c, m->u.notice.text);
+        break;
+    case NGM_MSG_SERVER_INFO:
+        snprintf(c->server_description, sizeof(c->server_description), "%s", m->u.server_info.description);
+        break;
+    case NGM_MSG_EVENT:
+        builtin_event(c, m);
+        break;
+    case NGM_MSG_FILE_ENTRY:
+        dl_on_entry(c, m);
+        break;
+    case NGM_MSG_FILES_END:
+        dl_on_end(c, now_ms);
+        break;
+    default:
+        break;
     }
 }
 
@@ -221,6 +840,12 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
             if (e->player_id == c->player_id || !ngm_state_is_valid(&e->state)) continue;
             r = find_remote(c, e->player_id, 1, now_ms);
             if (!r) continue;
+            /* UDP may reorder: never go back to an older state */
+            if (r->has_tick && (uint32_t)(r->last_tick - p->u.snapshot.server_tick) < 0x80000000u &&
+                r->last_tick != p->u.snapshot.server_tick)
+                continue;
+            r->last_tick = p->u.snapshot.server_tick;
+            r->has_tick = 1;
             r->state = e->state;
             r->has_state = 1;
             r->last_seen_ms = now_ms;
@@ -237,15 +862,11 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
             if (!r) continue;
             snprintf(r->name, sizeof(r->name), "%s", e->name);
             r->platform = e->platform;
+            r->model = e->model;
             r->has_name = 1;
             sync_remote(c, r);
         }
         break;
-    case NGM_PKT_PLAYER_LEFT: {
-        remote *r = find_remote(c, p->u.player_left.player_id, 0, now_ms);
-        if (r) drop_remote(c, r, p->u.player_left.reason == NGM_LEAVE_TIMEOUT ? "lost the connection" : "left the server");
-        break;
-    }
     case NGM_PKT_PONG:
         if (p->u.pong.ping_id == c->ping_id && c->last_ping_sent_ms)
             c->ping_ms = (int)(now_ms - c->last_ping_sent_ms);
@@ -253,6 +874,18 @@ static void handle_packet(ngm_client *c, const ngm_packet *p, uint64_t now_ms) {
     case NGM_PKT_KICK:
         snprintf(msg, sizeof(msg), "Disconnected by the server: %s", p->u.kick.message);
         close_session(c, msg);
+        break;
+    case NGM_PKT_REL:
+        if (c->state == NGM_CONN_CONNECTED && p->u.rel.session_token == c->token)
+            rel_receive(c, p->u.rel.seq, p->u.rel.msg, p->u.rel.msg_len, now_ms);
+        break;
+    case NGM_PKT_ACK:
+        if (c->state == NGM_CONN_CONNECTED && p->u.ack.session_token == c->token)
+            rel_on_ack(c, p->u.ack.next, p->u.ack.mask, now_ms);
+        break;
+    case NGM_PKT_CHUNK:
+        if (c->state == NGM_CONN_CONNECTED)
+            dl_on_chunk(c, p->u.chunk.file_id, p->u.chunk.offset, p->u.chunk.total, p->u.chunk.data, p->u.chunk.len, now_ms);
         break;
     default:
         break;
@@ -268,7 +901,7 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
     int n, i;
     if (!c || c->state == NGM_CONN_DISCONNECTED) return;
 
-    pkt = (ngm_packet *)malloc(sizeof(ngm_packet)); /* ~1.6 KB, keep it off small payload stacks */
+    pkt = (ngm_packet *)malloc(sizeof(ngm_packet)); /* a few KB, keep it off small payload stacks */
     if (!pkt) return;
     /* Receive everything that is waiting. */
     while (c->state != NGM_CONN_DISCONNECTED && (n = ngm_net_recv(c->sock, buf, sizeof(buf), &from)) > 0) {
@@ -308,6 +941,10 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
         close_session(c, "Lost the connection to the server");
         return;
     }
+    if (c->out_count && c->out[0].sends && now_ms - c->out[0].first_ms >= REL_GIVE_UP_MS) {
+        close_session(c, "The server does not confirm our messages");
+        return;
+    }
     if (now_ms - c->last_state_ms >= 1000u / c->cfg.send_rate_hz) {
         ngm_player_state s;
         memset(&s, 0, sizeof(s));
@@ -322,6 +959,10 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
         send_raw(c, buf, n);
         c->last_ping_ms = c->last_ping_sent_ms = now_ms;
     }
+    dl_update(c, now_ms);
+    if (c->scripts) ngm_script_tick(c->scripts, now_ms);
+    if (c->state != NGM_CONN_CONNECTED) return; /* a script may have disconnected us */
+    rel_poll(c, now_ms);
     for (i = 0; i < NGM_MAX_REMOTE_PLAYERS; i++) {
         remote *r = &c->remotes[i];
         if (r->used && now_ms - r->last_seen_ms >= REMOTE_TIMEOUT_MS) drop_remote(c, r, "is no longer visible");
@@ -342,6 +983,7 @@ void ngm_client_keepalive(ngm_client *c, uint64_t now_ms) {
 ngm_conn_state ngm_client_state(const ngm_client *c) { return c ? c->state : NGM_CONN_DISCONNECTED; }
 const char *ngm_client_last_error(const ngm_client *c) { return c ? c->error : ""; }
 const char *ngm_client_server_name(const ngm_client *c) { return c ? c->server_name : ""; }
+const char *ngm_client_server_description(const ngm_client *c) { return c ? c->server_description : ""; }
 uint16_t ngm_client_player_id(const ngm_client *c) { return c ? c->player_id : 0; }
 int ngm_client_ping_ms(const ngm_client *c) { return c ? c->ping_ms : -1; }
 
@@ -361,9 +1003,39 @@ int ngm_client_remote(const ngm_client *c, int index, ngm_remote_info *out) {
         if (n++ == index) {
             out->id = r->id;
             out->platform = r->platform;
+            out->model = r->model;
             snprintf(out->name, sizeof(out->name), "%s", r->name);
             out->spawned = r->spawned;
             out->state = r->state;
+            return NGM_OK;
+        }
+    }
+    return NGM_ERR_ARG;
+}
+
+void ngm_client_downloads(const ngm_client *c, ngm_download_info *out) {
+    int i;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!c) return;
+    out->files_total = c->nfiles;
+    out->bytes_total = c->total_bytes;
+    out->bytes_done = c->bytes_done + (c->cur >= 0 ? (uint64_t)c->got_chunks * NGM_CHUNK_SIZE : 0);
+    if (out->bytes_done > out->bytes_total) out->bytes_done = out->bytes_total;
+    for (i = 0; i < c->nfiles; i++) {
+        out->files_done += c->files[i].state == DL_DONE;
+        out->files_failed += c->files[i].state == DL_FAILED;
+    }
+    out->ready = c->manifest_done && c->ready_sent;
+}
+
+int ngm_client_file_path(const ngm_client *c, const char *resource, const char *path, char *out, size_t cap) {
+    int i;
+    if (!c || !resource || !path || !out || !cap) return NGM_ERR_ARG;
+    for (i = 0; i < c->nfiles; i++) {
+        const dl_file *f = &c->files[i];
+        if (f->state == DL_DONE && !strcmp(f->resource, resource) && !strcmp(f->path, path)) {
+            cache_path(c, f, "", out, cap);
             return NGM_OK;
         }
     }

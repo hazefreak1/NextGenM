@@ -1,17 +1,20 @@
 use ngm_server::config::Config;
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use tokio::net::UdpSocket;
 
 const USAGE: &str = "NextGenM Server
 
 Usage:
   ngm-server [--config <file.toml>]
-  ngm-server --print-config      print an example config
+  ngm-server --print-config          example config of a standard server
+  ngm-server --print-config-modded   example config of a modded server
   ngm-server --version
 
 Without --config ./server.toml is used if it exists, else the defaults.
-Log level via RUST_LOG, e.g. RUST_LOG=debug.";
+Log level via RUST_LOG, e.g. RUST_LOG=debug.
+
+Server console (when started in a terminal): type help.";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -32,6 +35,10 @@ fn main() -> ExitCode {
             },
             "--print-config" => {
                 print!("{}", include_str!("../../deploy/server.toml"));
+                return ExitCode::SUCCESS;
+            }
+            "--print-config-modded" => {
+                print!("{}", include_str!("../../deploy/server-modded.toml"));
                 return ExitCode::SUCCESS;
             }
             "--version" | "-V" => {
@@ -70,17 +77,51 @@ fn main() -> ExitCode {
         Err(e) => return fail(&format!("Runtime: {e}")),
     };
     rt.block_on(async move {
-        let addr = format!("{}:{}", cfg.bind, cfg.port);
-        let socket = match UdpSocket::bind(&addr).await {
+        let addr = match resolve_bind(&cfg.bind, cfg.port) {
+            Ok(a) => a,
+            Err(e) => return fail(&e),
+        };
+        let socket = match ngm_server::bind_udp(addr) {
             Ok(s) => s,
             Err(e) => return fail(&format!("cannot open {addr}: {e}")),
         };
-        tracing::info!(%addr, name = %cfg.name, max_players = cfg.max_players, "NextGenM server running (UDP)");
-        match ngm_server::run(cfg, socket, shutdown_signal()).await {
+        tracing::info!(
+            %addr,
+            name = %cfg.name,
+            mode = %cfg.mode,
+            max_players = cfg.max_players,
+            tick_rate = cfg.tick_rate,
+            "NextGenM server running (UDP)"
+        );
+        let console = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines() {
+                    let Ok(l) = line else { break };
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(rx)
+        } else {
+            None
+        };
+        match ngm_server::run_with_console(cfg, socket, shutdown_signal(), console).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&format!("{e}")),
         }
     })
+}
+
+fn resolve_bind(bind: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    let host = bind.trim_start_matches('[').trim_end_matches(']');
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("bind address '{bind}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("bind address '{bind}' not found"))
 }
 
 fn fail(msg: &str) -> ExitCode {

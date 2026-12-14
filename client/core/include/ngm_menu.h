@@ -35,7 +35,8 @@ typedef enum ngm_menu_screen {
     NGM_SCREEN_SERVERS,
     NGM_SCREEN_ADD,        /* waiting for keyboard input */
     NGM_SCREEN_CONNECTING,
-    NGM_SCREEN_SESSION     /* connected; menu opened again from the pause menu */
+    NGM_SCREEN_SESSION,    /* connected; menu opened again from the pause menu */
+    NGM_SCREEN_CHAT        /* connected, waiting for keyboard input (chat line or /command) */
 } ngm_menu_screen;
 
 typedef struct ngm_menu_view {
@@ -47,6 +48,10 @@ typedef struct ngm_menu_view {
     const char *status;      /* hint/error line, may be "" */
     int wants_text;          /* platform should open the keyboard */
     const char *text_prompt;
+    /* SERVERS screen: the selected server's details ("" / NULL if none) */
+    const char *detail;             /* kind, description, downloads */
+    const uint8_t *logo;            /* PNG or JPEG bytes, NULL while not loaded */
+    uint32_t logo_len;
 } ngm_menu_view;
 
 typedef struct ngm_menu ngm_menu;

@@ -28,7 +28,7 @@ async fn send(sock: &UdpSocket, p: Packet) {
 
 #[tokio::test]
 async fn two_clients_see_each_other_over_udp() {
-    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = ngm_server::bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = server.local_addr().unwrap();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(ngm_server::run(Config::default(), server, async {
@@ -118,14 +118,43 @@ async fn two_clients_see_each_other_over_udp() {
         },
     )
     .await;
-    let left = recv_until(&lucia.0, |p| matches!(p, Packet::PlayerLeft { .. })).await;
+    let left = recv_until(&lucia.0, |p| {
+        matches!(
+            p,
+            Packet::Rel {
+                message: Message::PlayerLeft { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    let Packet::Rel {
+        message,
+        seq,
+        session_token,
+        ..
+    } = left
+    else {
+        unreachable!()
+    };
     assert_eq!(
-        left,
-        Packet::PlayerLeft {
+        message,
+        Message::PlayerLeft {
             player_id: jason.1,
             reason: LeaveReason::Quit as u8
         }
     );
+    assert_eq!(session_token, lucia.2);
+    // acknowledge it, so the server stops repeating it
+    send(
+        &lucia.0,
+        Packet::Ack {
+            session_token: lucia.2,
+            next: seq.wrapping_add(1),
+            mask: 0,
+        },
+    )
+    .await;
 
     // Shutdown kicks the remaining player
     stop_tx.send(()).unwrap();

@@ -38,7 +38,7 @@ jobs:
         run: gcc -std=c99 -D_DEFAULT_SOURCE -Wall -Werror -fsyntax-only -Iclient/core/include client/platforms/ps5/*.c
 
       - name: Check install script
-        run: shellcheck deploy/install.sh scripts/interop-test.sh
+        run: shellcheck deploy/install.sh deploy/install-standard.sh deploy/install-modded.sh scripts/interop-test.sh
 
   ps5-payloads:
     runs-on: ubuntu-24.04

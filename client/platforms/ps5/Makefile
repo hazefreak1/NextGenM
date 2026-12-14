@@ -22,18 +22,27 @@ CORE := ../../core
 SRCS := main.c game_ps5.c gta6_ped.c \
         $(CORE)/src/ngm_protocol.c $(CORE)/src/ngm_net.c $(CORE)/src/ngm_client.c \
         $(CORE)/src/ngm_serverlist.c $(CORE)/src/ngm_menu.c $(CORE)/src/ngm_loco.c \
-        $(CORE)/src/ngm_drive.c
+        $(CORE)/src/ngm_drive.c $(CORE)/src/ngm_sha256.c $(CORE)/src/ngm_value.c $(CORE)/src/ngm_script.c
+LUA := $(wildcard ../../vendor/lua/*.c)
+LUA_OBJS := $(patsubst ../../vendor/lua/%.c,lua/%.o,$(LUA))
 
-CFLAGS := -std=gnu99 -O2 -Wall -Wno-unreachable-code-generic-assoc -I$(CORE)/include -D_DEFAULT_SOURCE -DNGM_PS5=1
+CFLAGS := -std=gnu99 -O2 -Wall -Wno-unreachable-code-generic-assoc -I$(CORE)/include -I../../vendor/lua -D_DEFAULT_SOURCE -DNGM_PS5=1
+# Lua 5.4.7 (client scripts): unchanged sources, built quietly
+LUA_CFLAGS := -std=gnu99 -O2 -w -I../../vendor/lua -include ../../vendor/lua_ngm.h
 LDLIBS :=
 
 all: $(ELF)
 
-$(ELF): $(SRCS)
-	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDLIBS)
+lua/%.o: ../../vendor/lua/%.c
+	@mkdir -p lua
+	$(CC) $(LUA_CFLAGS) -c -o $@ $<
+
+$(ELF): $(SRCS) $(LUA_OBJS)
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LUA_OBJS) $(LDLIBS)
 
 clean:
 	rm -f $(ELF)
+	rm -rf lua
 
 test: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $^

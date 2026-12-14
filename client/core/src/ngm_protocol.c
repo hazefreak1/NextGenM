@@ -4,6 +4,7 @@
 #include <string.h>
 
 /* ------------------------------------------------------------ writer */
+/* Protocol v3, see docs/PROTOCOL.md. */
 
 typedef struct { uint8_t *buf; size_t cap, pos; int err; } wr;
 
@@ -14,6 +15,7 @@ static void w_bytes(wr *w, const void *p, size_t n) {
     w->pos += n;
 }
 static void w_u8(wr *w, uint8_t v) { w_bytes(w, &v, 1); }
+static void w_u16(wr *w, uint16_t v) { w_u8(w, (uint8_t)v); w_u8(w, (uint8_t)(v >> 8)); }
 static void w_u32(wr *w, uint32_t v) {
     uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
     w_bytes(w, b, 4);
@@ -33,7 +35,7 @@ static void w_state(wr *w, const ngm_player_state *s) {
     for (i = 0; i < 3; i++) w_f32(w, s->vel[i]);
     w_u8(w, s->flags);
     w_u64(w, s->vehicle_model);
-    w_u8(w, (uint8_t)s->vehicle_owner); w_u8(w, (uint8_t)(s->vehicle_owner >> 8));
+    w_u16(w, s->vehicle_owner);
     w_u8(w, (uint8_t)s->seat);
     w_f32(w, s->pitch);
     w_f32(w, s->roll);
@@ -89,6 +91,68 @@ int ngm_encode_query(uint8_t *buf, size_t cap, uint32_t nonce) {
     return w_done(&w);
 }
 
+int ngm_encode_fetch(uint8_t *buf, size_t cap, uint32_t token, uint32_t file_id, uint32_t offset, uint8_t count, size_t pad_to) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || count == 0 || count > NGM_MAX_FETCH_COUNT || pad_to > NGM_MAX_PACKET) return NGM_ERR_ARG;
+    w_header(&w, NGM_PKT_FETCH);
+    w_u32(&w, token);
+    w_u32(&w, file_id);
+    w_u32(&w, offset);
+    w_u8(&w, count);
+    while (!w.err && w.pos < pad_to) w_u8(&w, 0);
+    return w_done(&w);
+}
+
+int ngm_encode_rel(uint8_t *buf, size_t cap, uint32_t token, uint16_t seq, const uint8_t *msg, size_t msg_len) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !msg || msg_len == 0 || msg_len > NGM_MAX_MESSAGE_LEN) return NGM_ERR_ARG;
+    w_header(&w, NGM_PKT_REL);
+    w_u32(&w, token);
+    w_u16(&w, seq);
+    w_bytes(&w, msg, msg_len);
+    if (!w.err && w.pos > NGM_MAX_PACKET) return NGM_ERR_SPACE;
+    return w_done(&w);
+}
+
+int ngm_encode_ack(uint8_t *buf, size_t cap, uint32_t token, uint16_t next, uint32_t mask) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf) return NGM_ERR_ARG;
+    w_header(&w, NGM_PKT_ACK);
+    w_u32(&w, token);
+    w_u16(&w, next);
+    w_u32(&w, mask);
+    return w_done(&w);
+}
+
+int ngm_encode_msg_chat(uint8_t *buf, size_t cap, const char *text) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !text) return NGM_ERR_ARG;
+    w_u8(&w, NGM_MSG_CHAT);
+    w_u16(&w, 0);
+    w_str(&w, "");
+    w_str(&w, text);
+    return w_done(&w);
+}
+
+int ngm_encode_msg_event(uint8_t *buf, size_t cap, const char *name, const uint8_t *args, size_t args_len) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !name || !*name || args_len > NGM_MAX_EVENT_ARGS || (args_len && !args)) return NGM_ERR_ARG;
+    w_u8(&w, NGM_MSG_EVENT);
+    w_str(&w, name);
+    w_u16(&w, (uint16_t)args_len);
+    if (args_len) w_bytes(&w, args, args_len);
+    return w_done(&w);
+}
+
+int ngm_encode_msg_files_ready(uint8_t *buf, size_t cap, uint16_t ok, uint16_t failed) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf) return NGM_ERR_ARG;
+    w_u8(&w, NGM_MSG_FILES_READY);
+    w_u16(&w, ok);
+    w_u16(&w, failed);
+    return w_done(&w);
+}
+
 /* ------------------------------------------------------------ reader */
 
 typedef struct { const uint8_t *buf; size_t len, pos; int err; } rd;
@@ -108,6 +172,8 @@ static uint32_t r_u32(rd *r) {
     return p ? (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24) : 0;
 }
 static float r_f32(rd *r) { uint32_t v = r_u32(r); float f; memcpy(&f, &v, 4); return f; }
+static uint64_t r_u64(rd *r) { uint64_t lo = r_u32(r); return lo | ((uint64_t)r_u32(r) << 32); }
+static void r_copy(rd *r, void *dst, size_t n) { const uint8_t *p = r_take(r, n); if (p) memcpy(dst, p, n); }
 /* Reads a str into dst (cap includes NUL). Longer strings than cap-1 are an error. */
 static void r_str(rd *r, char *dst, size_t cap) {
     size_t n = r_u8(r);
@@ -124,8 +190,7 @@ static void r_state(rd *r, ngm_player_state *s) {
     s->heading = r_f32(r);
     for (i = 0; i < 3; i++) s->vel[i] = r_f32(r);
     s->flags = r_u8(r);
-    s->vehicle_model = r_u32(r);
-    s->vehicle_model |= (uint64_t)r_u32(r) << 32;
+    s->vehicle_model = r_u64(r);
     s->vehicle_owner = r_u16(r);
     s->seat = (int8_t)r_u8(r);
     s->pitch = r_f32(r);
@@ -176,12 +241,9 @@ int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_ve
             ngm_roster_entry *e = &out->u.roster.entries[i];
             e->player_id = r_u16(&r);
             e->platform = r_u8(&r);
+            e->model = r_u64(&r);
             r_str(&r, e->name, sizeof(e->name));
         }
-        break;
-    case NGM_PKT_PLAYER_LEFT:
-        out->u.player_left.player_id = r_u16(&r);
-        out->u.player_left.reason = r_u8(&r);
         break;
     case NGM_PKT_PONG:
         out->u.pong.ping_id = r_u32(&r);
@@ -198,6 +260,85 @@ int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_ve
         out->u.info.platform_mask = r_u8(&r);
         r_str(&r, out->u.info.name, sizeof(out->u.info.name));
         r_str(&r, out->u.info.description, sizeof(out->u.info.description));
+        out->u.info.logo_size = r_u32(&r);
+        r_copy(&r, out->u.info.logo_sha256, NGM_SHA256_LEN);
+        out->u.info.resource_files = r_u16(&r);
+        out->u.info.download_size = r_u32(&r);
+        out->u.info.flags = r_u8(&r);
+        break;
+    case NGM_PKT_CHUNK:
+        out->u.chunk.file_id = r_u32(&r);
+        out->u.chunk.offset = r_u32(&r);
+        out->u.chunk.total = r_u32(&r);
+        out->u.chunk.len = r_u16(&r);
+        if (out->u.chunk.len > NGM_CHUNK_SIZE) return NGM_ERR_COUNT;
+        r_copy(&r, out->u.chunk.data, out->u.chunk.len);
+        break;
+    case NGM_PKT_REL:
+        out->u.rel.session_token = r_u32(&r);
+        out->u.rel.seq = r_u16(&r);
+        if (r.err) return r.err;
+        if (len - r.pos == 0 || len - r.pos > NGM_MAX_MESSAGE_LEN) return NGM_ERR_SHORT;
+        out->u.rel.msg_len = (uint16_t)(len - r.pos);
+        r_copy(&r, out->u.rel.msg, out->u.rel.msg_len);
+        break;
+    case NGM_PKT_ACK:
+        out->u.ack.session_token = r_u32(&r);
+        out->u.ack.next = r_u16(&r);
+        out->u.ack.mask = r_u32(&r);
+        break;
+    default:
+        return NGM_ERR_TYPE;
+    }
+    if (r.err) return r.err;
+    if (r.pos != len) return NGM_ERR_TRAILING;
+    return NGM_OK;
+}
+
+int ngm_decode_message(const uint8_t *buf, size_t len, ngm_message *out) {
+    rd r = {buf, len, 0, 0};
+    if (!buf || !out) return NGM_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    out->kind = r_u8(&r);
+    switch (out->kind) {
+    case NGM_MSG_PLAYER_LEFT:
+        out->u.player_left.player_id = r_u16(&r);
+        out->u.player_left.reason = r_u8(&r);
+        break;
+    case NGM_MSG_CHAT:
+        out->u.chat.from = r_u16(&r);
+        r_str(&r, out->u.chat.author, sizeof(out->u.chat.author));
+        r_str(&r, out->u.chat.text, sizeof(out->u.chat.text));
+        break;
+    case NGM_MSG_EVENT:
+        r_str(&r, out->u.event.name, sizeof(out->u.event.name));
+        out->u.event.args_len = r_u16(&r);
+        if (out->u.event.args_len > NGM_MAX_EVENT_ARGS) return NGM_ERR_COUNT;
+        r_copy(&r, out->u.event.args, out->u.event.args_len);
+        break;
+    case NGM_MSG_SERVER_INFO:
+        r_str(&r, out->u.server_info.description, sizeof(out->u.server_info.description));
+        out->u.server_info.logo_size = r_u32(&r);
+        r_copy(&r, out->u.server_info.logo_sha256, NGM_SHA256_LEN);
+        break;
+    case NGM_MSG_FILE_ENTRY:
+        out->u.file_entry.file_id = r_u32(&r);
+        out->u.file_entry.size = r_u32(&r);
+        r_copy(&r, out->u.file_entry.sha256, NGM_SHA256_LEN);
+        out->u.file_entry.kind = r_u8(&r);
+        r_str(&r, out->u.file_entry.resource, sizeof(out->u.file_entry.resource));
+        r_str(&r, out->u.file_entry.path, sizeof(out->u.file_entry.path));
+        break;
+    case NGM_MSG_FILES_END:
+        out->u.files_end.count = r_u16(&r);
+        out->u.files_end.total_size = r_u32(&r);
+        break;
+    case NGM_MSG_FILES_READY:
+        out->u.files_ready.ok = r_u16(&r);
+        out->u.files_ready.failed = r_u16(&r);
+        break;
+    case NGM_MSG_NOTICE:
+        r_str(&r, out->u.notice.text, sizeof(out->u.notice.text));
         break;
     default:
         return NGM_ERR_TYPE;
@@ -217,6 +358,20 @@ int ngm_name_is_valid(const char *name) {
     if (n == 0 || n > NGM_MAX_NAME_LEN) return 0;
     for (i = 0; i < n; i++) {
         unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7f) return 0;
+        if (c != ' ') non_space = 1;
+    }
+    return non_space;
+}
+
+int ngm_chat_is_valid(const char *text) {
+    size_t i, n;
+    int non_space = 0;
+    if (!text) return 0;
+    n = strlen(text);
+    if (n == 0 || n > NGM_MAX_STR) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)text[i];
         if (c < 0x20 || c == 0x7f) return 0;
         if (c != ' ') non_space = 1;
     }
@@ -258,6 +413,8 @@ const char *ngm_strerror(int err) {
     case NGM_ERR_RESOLVE: return "address not found";
     case NGM_ERR_STATE: return "wrong state";
     case NGM_ERR_UNIMPLEMENTED: return "not implemented yet";
+    case NGM_ERR_FULL: return "queue full";
+    case NGM_ERR_IO: return "file error";
     default: return "unknown error";
     }
 }

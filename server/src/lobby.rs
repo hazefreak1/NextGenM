@@ -1,23 +1,36 @@
 //! Network-free server logic: who is connected, what everyone sees.
 //!
 //! `Lobby` takes incoming datagrams and the current time and returns the
-//! packets to send. The UDP loop in `main.rs` only moves bytes, so all rules
+//! packets to send. The UDP loop in `lib.rs` only moves bytes, so all rules
 //! here are unit-testable.
 
-use crate::config::Config;
+use crate::config::{Config, ServerMode};
+use crate::script::{Action, PlayerView, ScriptHost, World};
+use ngm_protocol::reliable::{ReliableIn, ReliableOut};
+use ngm_protocol::value::{decode_args, encode_args, Value};
 use ngm_protocol::*;
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Outgoing = Vec<(SocketAddr, Packet)>;
 
 const ROSTER_INTERVAL: Duration = Duration::from_secs(2);
+/// Every player gets all other players at least this often, changed or not
+/// (in between only changed states are sent).
+const FULL_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 /// Unauthenticated packets (HELLO/QUERY) allowed per IP and second.
 /// Limits abuse of the server as a UDP reflector.
 const UNAUTH_PER_IP_PER_SEC: u32 = 10;
+/// Unauthenticated logo FETCHes per IP and second (padded, so no amplification).
+const UNAUTH_FETCH_PER_IP_PER_SEC: u32 = 200;
+/// Chunk requests a player may have waiting (over the speed limit).
+const MAX_FETCH_QUEUE: usize = 1024;
+/// Script events queued at most per round (TriggerEvent loops).
+const MAX_EVENTS_PER_ROUND: usize = 1000;
 
-#[derive(Debug)]
 pub struct Player {
     pub id: u16,
     pub addr: SocketAddr,
@@ -28,6 +41,53 @@ pub struct Player {
     pub state: Option<PlayerState>,
     pub last_seq: Option<u32>,
     pub last_seen: Instant,
+    /// Character model chosen by a script (0 = client default).
+    pub model: u64,
+    /// The client reported that it has all resource files.
+    pub ready: bool,
+    rel_out: ReliableOut,
+    rel_in: ReliableIn,
+    /// Last state of every other player sent to this one (delta snapshots).
+    sent: HashMap<u16, PlayerState>,
+    last_full: Instant,
+    /// Download budget in bytes (refilled every tick).
+    dl_budget: f64,
+    /// Requested chunks waiting for budget: (file id, offset).
+    fetch_queue: VecDeque<(u32, u32)>,
+    chat_times: VecDeque<Instant>,
+    overflow: bool,
+}
+
+impl std::fmt::Debug for Player {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Player")
+            .field("id", &self.id)
+            .field("addr", &self.addr)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// A file clients can fetch (logo = id 0, resource files = 1..).
+#[derive(Clone)]
+pub struct ServedFile {
+    pub id: u32,
+    pub script: bool,
+    pub resource: String,
+    pub path: String,
+    pub data: Arc<Vec<u8>>,
+    pub sha256: [u8; SHA256_LEN],
+}
+
+fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
+    Sha256::digest(data).into()
+}
+
+struct QueuedEvent {
+    name: String,
+    source: u16,
+    args: Vec<Value>,
+    from_net: bool,
 }
 
 pub struct Lobby {
@@ -38,7 +98,17 @@ pub struct Lobby {
     tick: u32,
     last_roster: Instant,
     rate: HashMap<IpAddr, (Instant, u32)>,
+    fetch_rate: HashMap<IpAddr, (Instant, u32)>,
     token_source: Box<dyn FnMut() -> u32 + Send>,
+    logo: Option<ServedFile>,
+    files: Vec<ServedFile>,
+    next_file_id: u32,
+    scripts: Option<ScriptHost>,
+    events: VecDeque<QueuedEvent>,
+    /// Players who just left, still visible to scripts in playerDropped.
+    departed: Vec<(u16, PlayerView)>,
+    /// Players with new reliable messages to send.
+    dirty: HashSet<SocketAddr>,
 }
 
 impl Lobby {
@@ -52,7 +122,45 @@ impl Lobby {
         now: Instant,
         token_source: Box<dyn FnMut() -> u32 + Send>,
     ) -> Lobby {
-        Lobby {
+        let logo = match cfg.load_logo() {
+            Ok(Some(data)) => {
+                tracing::info!(bytes = data.len(), "server logo loaded");
+                if data.len() > 64 * 1024 {
+                    tracing::warn!(
+                        "the logo is larger than 64 KiB: the server list loads it slowly"
+                    );
+                }
+                Some(ServedFile {
+                    id: LOGO_FILE_ID,
+                    script: false,
+                    resource: String::new(),
+                    path: cfg.logo.clone(),
+                    sha256: sha256(&data),
+                    data: Arc::new(data),
+                })
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!("no logo: {e}");
+                None
+            }
+        };
+        let scripts = match cfg.mode {
+            ServerMode::Modded => Some(ScriptHost::new(
+                cfg.path(&cfg.resources_dir),
+                &cfg.resources,
+                cfg.convar_strings(),
+            )),
+            ServerMode::Standard => {
+                if !cfg.resources.is_empty() {
+                    tracing::warn!(
+                        "mode = \"standard\": resources are not started (set mode = \"modded\")"
+                    );
+                }
+                None
+            }
+        };
+        let mut l = Lobby {
             platform_mask: cfg.platform_mask(),
             cfg,
             players: HashMap::new(),
@@ -60,8 +168,22 @@ impl Lobby {
             tick: 0,
             last_roster: now,
             rate: HashMap::new(),
+            fetch_rate: HashMap::new(),
             token_source,
-        }
+            logo,
+            files: vec![],
+            next_file_id: 1,
+            scripts,
+            events: VecDeque::new(),
+            departed: vec![],
+            dirty: HashSet::new(),
+        };
+        l.rebuild_files();
+        l
+    }
+
+    pub fn mode(&self) -> ServerMode {
+        self.cfg.mode
     }
 
     pub fn player_count(&self) -> usize {
@@ -72,8 +194,59 @@ impl Lobby {
         self.players.values()
     }
 
+    pub fn files(&self) -> &[ServedFile] {
+        &self.files
+    }
+
     pub fn tick_interval(&self) -> Duration {
         Duration::from_secs(1) / u32::from(self.cfg.tick_rate)
+    }
+
+    /// Download bytes a player may get per tick.
+    fn dl_per_tick(&self) -> f64 {
+        (f64::from(self.cfg.download_rate_kb) * 1024.0 / f64::from(self.cfg.tick_rate))
+            .max(CHUNK_SIZE as f64)
+    }
+
+    fn download_size(&self) -> u64 {
+        self.files.iter().map(|f| f.data.len() as u64).sum()
+    }
+
+    /// Takes the client files of the running resources (new ids every time,
+    /// so a client never mixes old and new contents).
+    fn rebuild_files(&mut self) {
+        let Some(scripts) = &self.scripts else {
+            self.files.clear();
+            return;
+        };
+        let limit = u64::from(self.cfg.max_download_mb) << 20;
+        let mut total = 0u64;
+        let mut files = vec![];
+        for f in scripts.client_files() {
+            total += f.data.len() as u64;
+            if total > limit {
+                tracing::error!(
+                    resource = %f.resource,
+                    "client files exceed max_download_mb = {}: {} and the rest are not offered",
+                    self.cfg.max_download_mb,
+                    f.path
+                );
+                break;
+            }
+            files.push(ServedFile {
+                id: self.next_file_id,
+                script: f.script,
+                sha256: sha256(&f.data),
+                resource: f.resource,
+                path: f.path,
+                data: f.data,
+            });
+            self.next_file_id = self.next_file_id.wrapping_add(1).max(1);
+        }
+        if files.len() > usize::from(u16::MAX) {
+            files.truncate(usize::from(u16::MAX));
+        }
+        self.files = files;
     }
 
     /// Handles one datagram from `from`.
@@ -122,18 +295,7 @@ impl Lobby {
             }
             Packet::Query { nonce } => {
                 if self.allow_unauth(from.ip(), now) {
-                    out.push((
-                        from,
-                        Packet::Info {
-                            nonce,
-                            players: self.players.len() as u16,
-                            max_players: self.cfg.max_players,
-                            game_version: self.cfg.game_version,
-                            platform_mask: self.platform_mask,
-                            name: self.cfg.name.clone(),
-                            description: self.cfg.description.clone(),
-                        },
-                    ));
+                    out.push((from, self.info(nonce)));
                 }
             }
             Packet::State {
@@ -162,13 +324,66 @@ impl Lobby {
             Packet::Bye { session_token } if self.session(from, session_token).is_some() => {
                 self.remove(from, LeaveReason::Quit, &mut out);
             }
+            Packet::Fetch {
+                session_token,
+                file_id,
+                offset,
+                count,
+                padding,
+            } => self.on_fetch(
+                from,
+                session_token,
+                file_id,
+                offset,
+                count,
+                data.len(),
+                padding,
+                now,
+                &mut out,
+            ),
+            Packet::Rel {
+                session_token,
+                seq,
+                message,
+            } => {
+                let Some(p) = self.session(from, session_token) else {
+                    return out;
+                };
+                p.last_seen = now;
+                let delivered = p.rel_in.receive(seq, message);
+                let (next, mask) = p.rel_in.ack();
+                out.push((
+                    from,
+                    Packet::Ack {
+                        session_token,
+                        next,
+                        mask,
+                    },
+                ));
+                for m in delivered {
+                    self.on_message(from, m, now, &mut out);
+                }
+            }
+            Packet::Ack {
+                session_token,
+                next,
+                mask,
+            } => {
+                if let Some(p) = self.session(from, session_token) {
+                    p.last_seen = now;
+                    p.rel_out.on_ack(next, mask, now);
+                }
+            }
             // Server-to-client packets coming from a client are ignored.
             _ => {}
         }
+        self.process_events(now, &mut out);
+        self.flush(now, &mut out);
         out
     }
 
-    /// Called every `tick_interval()`: timeouts, snapshots, roster.
+    /// Called every `tick_interval()`: timeouts, scripts, snapshots, roster,
+    /// repeats of unacknowledged messages.
     pub fn tick(&mut self, now: Instant) -> Outgoing {
         let mut out = Vec::new();
         self.tick = self.tick.wrapping_add(1);
@@ -177,71 +392,180 @@ impl Lobby {
         let expired: Vec<SocketAddr> = self
             .players
             .values()
-            .filter(|p| now.saturating_duration_since(p.last_seen) >= timeout)
+            .filter(|p| {
+                now.saturating_duration_since(p.last_seen) >= timeout
+                    || p.rel_out.is_stuck(now)
+                    || p.overflow
+            })
             .map(|p| p.addr)
             .collect();
         for addr in expired {
             self.remove(addr, LeaveReason::Timeout, &mut out);
         }
 
-        let states: Vec<SnapshotEntry> = self
-            .players
-            .values()
-            .filter_map(|p| {
-                p.state.map(|state| SnapshotEntry {
-                    player_id: p.id,
-                    state,
-                })
-            })
-            .collect();
-        for p in self.players.values() {
-            let others: Vec<SnapshotEntry> = states
-                .iter()
-                .filter(|e| e.player_id != p.id)
-                .cloned()
-                .collect();
-            for chunk in others.chunks(MAX_SNAPSHOT_ENTRIES) {
-                out.push((
-                    p.addr,
-                    Packet::Snapshot {
-                        server_tick: self.tick,
-                        entries: chunk.to_vec(),
-                    },
-                ));
-            }
+        if self.scripts.is_some() {
+            let world = self.world();
+            let scripts = self.scripts.as_mut().unwrap();
+            scripts.set_world(world);
+            scripts.tick();
+            self.apply_actions(now, &mut out);
         }
+        self.process_events(now, &mut out);
+
+        self.snapshots(now, &mut out);
 
         if now.saturating_duration_since(self.last_roster) >= ROSTER_INTERVAL {
             self.broadcast_roster(&mut out);
             self.last_roster = now;
         }
 
+        let per_tick = self.dl_per_tick();
+        let addrs: Vec<SocketAddr> = self.players.keys().copied().collect();
+        for addr in addrs {
+            let p = self.players.get_mut(&addr).unwrap();
+            p.dl_budget = (p.dl_budget + per_tick).min(per_tick * 2.0);
+            self.serve_fetches(addr, &mut out);
+        }
+
+        let all: Vec<SocketAddr> = self.players.keys().copied().collect();
+        self.dirty.extend(all);
+        self.flush(now, &mut out);
+
+        let second = Duration::from_secs(1);
         self.rate
-            .retain(|_, (start, _)| now.saturating_duration_since(*start) < Duration::from_secs(1));
+            .retain(|_, (start, _)| now.saturating_duration_since(*start) < second);
+        self.fetch_rate
+            .retain(|_, (start, _)| now.saturating_duration_since(*start) < second);
         out
     }
 
     /// Kicks everyone (server shutdown).
     pub fn shutdown(&mut self) -> Outgoing {
-        let out = self
-            .players
-            .values()
-            .map(|p| {
-                (
-                    p.addr,
-                    Packet::Kick {
-                        reason: LeaveReason::ServerShutdown as u8,
-                        message: "Server is shutting down".into(),
-                    },
-                )
-            })
-            .collect();
+        let mut out = vec![];
+        for p in self.players.values() {
+            let kick = Packet::Kick {
+                reason: LeaveReason::ServerShutdown as u8,
+                message: "Server is shutting down".into(),
+            };
+            out.push((p.addr, kick.clone()));
+            out.push((p.addr, kick));
+        }
         self.players.clear();
         self.used_ids.clear();
         out
     }
 
+    /// A line typed into the server console. Returns the packets to send and
+    /// the text to print.
+    pub fn console(&mut self, line: &str, now: Instant) -> (Outgoing, String) {
+        let mut out = vec![];
+        let line = line.trim();
+        let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        let reply = match cmd.to_ascii_lowercase().as_str() {
+            "" => String::new(),
+            "help" => "Commands: players, say <text>, kick <id> [reason], resources, \
+                       start|stop|restart <resource>, and every command a resource registered"
+                .into(),
+            "players" | "status" => {
+                let mut v: Vec<&Player> = self.players.values().collect();
+                v.sort_by_key(|p| p.id);
+                let mut s = format!("{} / {} players", v.len(), self.cfg.max_players);
+                for p in v {
+                    s.push_str(&format!(
+                        "\n  #{:<4} {:<32} {:<5} {}",
+                        p.id, p.name, p.platform, p.addr
+                    ));
+                }
+                s
+            }
+            "say" if !rest.is_empty() => {
+                let text = truncate_utf8(rest, 255).to_string();
+                self.chat_to(-1, 0, "Server", &text);
+                format!("[Server] {text}")
+            }
+            "kick" => {
+                let (id, reason) = rest.split_once(' ').unwrap_or((rest, "Kicked by an admin"));
+                match id.parse::<u16>().ok().and_then(|id| self.addr_of(id)) {
+                    Some(addr) => {
+                        self.kick(addr, reason.trim(), &mut out);
+                        format!("kicked #{id}")
+                    }
+                    None => format!("no player #{id}"),
+                }
+            }
+            "resources" => match &self.scripts {
+                Some(s) => format!("running: {}", s.resource_names().join(", ")),
+                None => "standard server: no resources (mode = \"standard\")".into(),
+            },
+            c @ ("start" | "stop" | "restart" | "ensure") => {
+                let res = match self.scripts.as_mut() {
+                    None => Err("standard server: no resources (mode = \"standard\")".to_string()),
+                    Some(s) => match c {
+                        "start" => s.start(rest),
+                        "stop" => s.stop(rest),
+                        _ => s.restart(rest),
+                    },
+                };
+                match res {
+                    Ok(()) => {
+                        self.rebuild_files();
+                        self.send_manifest_to_all();
+                        self.apply_actions(now, &mut out);
+                        format!("{c} {rest}: ok")
+                    }
+                    Err(e) => format!("{c} {rest}: {e}"),
+                }
+            }
+            other => {
+                let args: Vec<String> = rest.split_whitespace().map(String::from).collect();
+                let world = self.world();
+                let found = match self.scripts.as_mut() {
+                    Some(s) => {
+                        s.set_world(world);
+                        s.command(other, 0, &args, line)
+                    }
+                    None => false,
+                };
+                self.apply_actions(now, &mut out);
+                if found {
+                    String::new()
+                } else {
+                    format!("unknown command '{other}' (help)")
+                }
+            }
+        };
+        self.process_events(now, &mut out);
+        self.flush(now, &mut out);
+        (out, reply)
+    }
+
     // ------------------------------------------------------------ internals
+
+    fn info(&self, nonce: u32) -> Packet {
+        let (logo_size, logo_sha256) = self
+            .logo
+            .as_ref()
+            .map_or((0, [0; SHA256_LEN]), |l| (l.data.len() as u32, l.sha256));
+        Packet::Info {
+            nonce,
+            players: self.players.len() as u16,
+            max_players: self.cfg.max_players,
+            game_version: self.cfg.game_version,
+            platform_mask: self.platform_mask,
+            name: self.cfg.name.clone(),
+            description: self.cfg.description.clone(),
+            logo_size,
+            logo_sha256,
+            resource_files: self.files.len() as u16,
+            download_size: self.download_size().min(u64::from(u32::MAX)) as u32,
+            flags: if self.cfg.mode == ServerMode::Modded {
+                SERVER_FLAG_MODDED
+            } else {
+                0
+            },
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn on_hello(
@@ -330,17 +654,77 @@ impl Lobby {
             addr: from,
             token: (self.token_source)(),
             nonce,
-            name: name.trim().to_string(),
+            name: trimmed.to_string(),
             platform,
             state: None,
             last_seq: None,
             last_seen: now,
+            model: 0,
+            ready: false,
+            rel_out: ReliableOut::default(),
+            rel_in: ReliableIn::default(),
+            sent: HashMap::new(),
+            last_full: now,
+            dl_budget: self.dl_per_tick(),
+            fetch_queue: VecDeque::new(),
+            chat_times: VecDeque::new(),
+            overflow: false,
         };
         tracing::info!(id, name = %player.name, %platform, %from, "player joined");
         out.push((from, self.welcome(&player)));
+        let name = player.name.clone();
         self.used_ids.insert(id);
         self.players.insert(from, player);
         self.broadcast_roster(out);
+
+        // reliable: what the server list shows, then the files to download
+        let (logo_size, logo_sha256) = self
+            .logo
+            .as_ref()
+            .map_or((0, [0; SHA256_LEN]), |l| (l.data.len() as u32, l.sha256));
+        self.send_rel(
+            from,
+            Message::ServerInfo {
+                description: self.cfg.description.clone(),
+                logo_size,
+                logo_sha256,
+            },
+        );
+        self.send_manifest(from);
+        self.queue_event("playerConnecting", id, vec![Value::Str(name)], false);
+    }
+
+    fn send_manifest(&mut self, to: SocketAddr) {
+        let msgs: Vec<Message> = self
+            .files
+            .iter()
+            .map(|f| Message::FileEntry {
+                file_id: f.id,
+                size: f.data.len() as u32,
+                sha256: f.sha256,
+                kind: if f.script {
+                    FILE_KIND_CLIENT_SCRIPT
+                } else {
+                    FILE_KIND_DATA
+                },
+                resource: f.resource.clone(),
+                path: f.path.clone(),
+            })
+            .chain(std::iter::once(Message::FilesEnd {
+                count: self.files.len() as u16,
+                total_size: self.download_size().min(u64::from(u32::MAX)) as u32,
+            }))
+            .collect();
+        for m in msgs {
+            self.send_rel(to, m);
+        }
+    }
+
+    fn send_manifest_to_all(&mut self) {
+        let all: Vec<SocketAddr> = self.players.keys().copied().collect();
+        for a in all {
+            self.send_manifest(a);
+        }
     }
 
     fn welcome(&self, p: &Player) -> Packet {
@@ -355,19 +739,441 @@ impl Lobby {
     }
 
     fn session(&mut self, from: SocketAddr, token: u32) -> Option<&mut Player> {
-        self.players.get_mut(&from).filter(|p| p.token == token)
+        self.players
+            .get_mut(&from)
+            .filter(|p| token != 0 && p.token == token)
     }
 
-    fn remove(&mut self, addr: SocketAddr, reason: LeaveReason, out: &mut Outgoing) {
-        if let Some(p) = self.players.remove(&addr) {
-            self.used_ids.remove(&p.id);
-            tracing::info!(id = p.id, name = %p.name, ?reason, "player left the server");
-            for other in self.players.values() {
+    fn addr_of(&self, id: u16) -> Option<SocketAddr> {
+        self.players.values().find(|p| p.id == id).map(|p| p.addr)
+    }
+
+    fn send_rel(&mut self, to: SocketAddr, m: Message) {
+        if let Some(p) = self.players.get_mut(&to) {
+            if !p.rel_out.push(m) {
+                p.overflow = true; // the client does not keep up: dropped next tick
+            }
+            self.dirty.insert(to);
+        }
+    }
+
+    /// Sends reliable messages (new and due repeats) of the dirty players.
+    fn flush(&mut self, now: Instant, out: &mut Outgoing) {
+        for addr in self.dirty.drain() {
+            if let Some(p) = self.players.get_mut(&addr) {
+                for (seq, message) in p.rel_out.poll(now) {
+                    out.push((
+                        addr,
+                        Packet::Rel {
+                            session_token: p.token,
+                            seq,
+                            message,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    fn targets(&self, target: i64) -> Vec<SocketAddr> {
+        if target < 0 {
+            self.players.keys().copied().collect()
+        } else {
+            u16::try_from(target)
+                .ok()
+                .and_then(|id| self.addr_of(id))
+                .into_iter()
+                .collect()
+        }
+    }
+
+    fn chat_to(&mut self, target: i64, from: u16, author: &str, text: &str) {
+        for a in self.targets(target) {
+            self.send_rel(
+                a,
+                Message::Chat {
+                    from,
+                    author: truncate_utf8(author, 255).to_string(),
+                    text: text.to_string(),
+                },
+            );
+        }
+    }
+
+    fn kick(&mut self, addr: SocketAddr, reason: &str, out: &mut Outgoing) {
+        let kick = Packet::Kick {
+            reason: LeaveReason::Kicked as u8,
+            message: truncate_utf8(reason, 255).to_string(),
+        };
+        out.push((addr, kick.clone()));
+        out.push((addr, kick));
+        self.remove(addr, LeaveReason::Kicked, out);
+    }
+
+    fn remove(&mut self, addr: SocketAddr, reason: LeaveReason, _out: &mut Outgoing) {
+        let Some(p) = self.players.remove(&addr) else {
+            return;
+        };
+        self.used_ids.remove(&p.id);
+        tracing::info!(id = p.id, name = %p.name, ?reason, "player left the server");
+        let others: Vec<SocketAddr> = self.players.keys().copied().collect();
+        for other in others {
+            if let Some(o) = self.players.get_mut(&other) {
+                o.sent.remove(&p.id);
+            }
+            self.send_rel(
+                other,
+                Message::PlayerLeft {
+                    player_id: p.id,
+                    reason: reason as u8,
+                },
+            );
+        }
+        if self.scripts.is_some() {
+            let text = match reason {
+                LeaveReason::Quit => "Exiting",
+                LeaveReason::Timeout => "Timed out",
+                LeaveReason::Kicked => "Kicked",
+                LeaveReason::ServerShutdown => "Server shutting down",
+            };
+            self.departed.push((p.id, view_of(&p)));
+            self.queue_event("playerDropped", p.id, vec![Value::Str(text.into())], false);
+        }
+    }
+
+    fn on_message(&mut self, from: SocketAddr, m: Message, now: Instant, out: &mut Outgoing) {
+        let Some(p) = self.players.get(&from) else {
+            return;
+        };
+        let (id, name) = (p.id, p.name.clone());
+        match m {
+            Message::Chat { text, .. } => {
+                if !is_valid_chat(&text) {
+                    return;
+                }
+                let limit = self.cfg.chat_per_10s as usize;
+                let p = self.players.get_mut(&from).unwrap();
+                while p
+                    .chat_times
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(10))
+                {
+                    p.chat_times.pop_front();
+                }
+                if p.chat_times.len() >= limit {
+                    self.send_rel(
+                        from,
+                        Message::Notice {
+                            text: "You are sending messages too fast".into(),
+                        },
+                    );
+                    return;
+                }
+                p.chat_times.push_back(now);
+                self.on_chat(from, id, &name, text.trim(), now, out);
+            }
+            Message::Event { name: ev, args } => {
+                if self.scripts.is_none() || ev.is_empty() {
+                    return;
+                }
+                match decode_args(&args) {
+                    Ok(args) => self.queue_event(&ev, id, args, true),
+                    Err(e) => tracing::debug!(id, event = %ev, error = %e, "bad event arguments"),
+                }
+            }
+            Message::FilesReady { ok, failed } => {
+                let p = self.players.get_mut(&from).unwrap();
+                let first = !p.ready;
+                p.ready = true;
+                if failed > 0 {
+                    tracing::warn!(id, ok, failed, "player could not load every resource file");
+                }
+                if first {
+                    self.queue_event("playerJoining", id, vec![Value::Str(name)], false);
+                }
+            }
+            _ => {} // server-to-client messages
+        }
+    }
+
+    fn on_chat(
+        &mut self,
+        from: SocketAddr,
+        id: u16,
+        name: &str,
+        text: &str,
+        now: Instant,
+        out: &mut Outgoing,
+    ) {
+        self.process_events(now, out);
+        if let Some(cmdline) = text.strip_prefix('/') {
+            let mut parts = cmdline.split_whitespace();
+            let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+            let args: Vec<String> = parts.map(String::from).collect();
+            let world = self.world();
+            let found = match self.scripts.as_mut() {
+                Some(s) if !cmd.is_empty() => {
+                    s.set_world(world);
+                    s.command(&cmd, id, &args, cmdline)
+                }
+                _ => false,
+            };
+            self.apply_actions(now, out);
+            if !found {
+                self.send_rel(
+                    from,
+                    Message::Notice {
+                        text: format!("Unknown command /{cmd}"),
+                    },
+                );
+            }
+            return;
+        }
+        let cancelled = self.fire(
+            "chatMessage",
+            id,
+            &[Value::Str(name.into()), Value::Str(text.into())],
+            false,
+            now,
+            out,
+        );
+        if !cancelled {
+            tracing::info!(target: "chat", "{name}: {text}");
+            self.chat_to(-1, id, name, text);
+        }
+    }
+
+    fn queue_event(&mut self, name: &str, source: u16, args: Vec<Value>, from_net: bool) {
+        if self.scripts.is_some() && self.events.len() < MAX_EVENTS_PER_ROUND * 10 {
+            self.events.push_back(QueuedEvent {
+                name: name.to_string(),
+                source,
+                args,
+                from_net,
+            });
+        }
+    }
+
+    fn world(&self) -> World {
+        let mut w = World {
+            server_name: self.cfg.name.clone(),
+            max_players: self.cfg.max_players,
+            ..Default::default()
+        };
+        for (id, v) in &self.departed {
+            w.players.insert(*id, v.clone());
+        }
+        for p in self.players.values() {
+            w.players.insert(p.id, view_of(p));
+        }
+        w
+    }
+
+    /// Runs one script event now; returns whether a handler cancelled it.
+    fn fire(
+        &mut self,
+        name: &str,
+        source: u16,
+        args: &[Value],
+        from_net: bool,
+        now: Instant,
+        out: &mut Outgoing,
+    ) -> bool {
+        if self.scripts.is_none() {
+            return false;
+        }
+        let world = self.world();
+        let s = self.scripts.as_mut().unwrap();
+        s.set_world(world);
+        let cancelled = s.dispatch(name, source, args, from_net);
+        self.apply_actions(now, out);
+        cancelled
+    }
+
+    fn process_events(&mut self, now: Instant, out: &mut Outgoing) {
+        let mut n = 0;
+        while let Some(ev) = self.events.pop_front() {
+            n += 1;
+            if n > MAX_EVENTS_PER_ROUND {
+                tracing::warn!(
+                    "more than {MAX_EVENTS_PER_ROUND} script events in one round: the rest waits"
+                );
+                self.events.push_front(ev);
+                break;
+            }
+            self.fire(&ev.name, ev.source, &ev.args, ev.from_net, now, out);
+        }
+        if self.events.is_empty() {
+            self.departed.clear();
+        }
+    }
+
+    /// Carries out what scripts asked for.
+    fn apply_actions(&mut self, _now: Instant, out: &mut Outgoing) {
+        let Some(s) = &self.scripts else { return };
+        let actions = s.take_actions();
+        let mut roster = false;
+        for a in actions {
+            match a {
+                Action::Notice { target, text } => {
+                    for to in self.targets(target) {
+                        self.send_rel(to, Message::Notice { text: text.clone() });
+                    }
+                }
+                Action::Chat {
+                    target,
+                    author,
+                    text,
+                } => self.chat_to(target, 0, &author, &text),
+                Action::ClientEvent { target, name, args } => {
+                    let Ok(args) = encode_args(&args) else {
+                        continue;
+                    };
+                    for to in self.targets(target) {
+                        self.send_rel(
+                            to,
+                            Message::Event {
+                                name: name.clone(),
+                                args: args.clone(),
+                            },
+                        );
+                    }
+                }
+                Action::LocalEvent { name, source, args } => {
+                    self.queue_event(&name, source, args, false)
+                }
+                Action::Drop { player, reason } => {
+                    if let Some(addr) = self.addr_of(player) {
+                        self.kick(addr, &reason, out);
+                    }
+                }
+                Action::SetModel { player, model } => {
+                    if let Some(addr) = self.addr_of(player) {
+                        self.players.get_mut(&addr).unwrap().model = model;
+                        roster = true;
+                    }
+                }
+            }
+        }
+        if roster {
+            self.broadcast_roster(out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_fetch(
+        &mut self,
+        from: SocketAddr,
+        token: u32,
+        file_id: u32,
+        offset: u32,
+        count: u8,
+        packet_len: usize,
+        _padding: usize,
+        now: Instant,
+        out: &mut Outgoing,
+    ) {
+        if count == 0 || count > MAX_FETCH_COUNT {
+            return;
+        }
+        if token == 0 {
+            // No session: only the logo, one chunk, and the request must be
+            // as big as the answer (no amplification).
+            if file_id != LOGO_FILE_ID || count != 1 || packet_len < UNAUTH_FETCH_MIN_LEN {
+                return;
+            }
+            if !allow(
+                &mut self.fetch_rate,
+                from.ip(),
+                now,
+                UNAUTH_FETCH_PER_IP_PER_SEC,
+            ) {
+                return;
+            }
+            if let Some(logo) = &self.logo {
+                if let Some(c) = chunk(logo, offset) {
+                    out.push((from, c));
+                }
+            }
+            return;
+        }
+        let Some(p) = self.players.get_mut(&from).filter(|p| p.token == token) else {
+            return;
+        };
+        p.last_seen = now;
+        // Over the speed limit the requests wait for the next ticks instead
+        // of being dropped (the client would only ask again after a timeout).
+        let mut off = offset;
+        for _ in 0..count {
+            if p.fetch_queue.len() >= MAX_FETCH_QUEUE {
+                break;
+            }
+            if !p.fetch_queue.contains(&(file_id, off)) {
+                p.fetch_queue.push_back((file_id, off)); // a repeat while it waits counts once
+            }
+            off = off.saturating_add(CHUNK_SIZE as u32);
+        }
+        self.serve_fetches(from, out);
+    }
+
+    /// Sends queued chunks while the player's budget lasts.
+    fn serve_fetches(&mut self, addr: SocketAddr, out: &mut Outgoing) {
+        let Some(p) = self.players.get_mut(&addr) else {
+            return;
+        };
+        while p.dl_budget >= CHUNK_SIZE as f64 {
+            let Some((file_id, off)) = p.fetch_queue.pop_front() else {
+                break;
+            };
+            let file = if file_id == LOGO_FILE_ID {
+                self.logo.as_ref()
+            } else {
+                self.files.iter().find(|f| f.id == file_id)
+            };
+            let Some(c) = file.and_then(|f| chunk(f, off)) else {
+                continue;
+            };
+            if let Packet::Chunk { data, .. } = &c {
+                p.dl_budget -= data.len() as f64;
+            }
+            out.push((addr, c));
+        }
+    }
+
+    /// Snapshots: every player gets the other players' states; between full
+    /// rounds (every second) only those that changed since the last one sent.
+    fn snapshots(&mut self, now: Instant, out: &mut Outgoing) {
+        let states: Vec<SnapshotEntry> = self
+            .players
+            .values()
+            .filter_map(|p| {
+                p.state.map(|state| SnapshotEntry {
+                    player_id: p.id,
+                    state,
+                })
+            })
+            .collect();
+        let tick = self.tick;
+        for p in self.players.values_mut() {
+            let full = now.saturating_duration_since(p.last_full) >= FULL_SNAPSHOT_INTERVAL;
+            if full {
+                p.last_full = now;
+            }
+            let entries: Vec<SnapshotEntry> = states
+                .iter()
+                .filter(|e| e.player_id != p.id)
+                .filter(|e| full || p.sent.get(&e.player_id) != Some(&e.state))
+                .cloned()
+                .collect();
+            for e in &entries {
+                p.sent.insert(e.player_id, e.state);
+            }
+            for c in entries.chunks(MAX_SNAPSHOT_ENTRIES) {
                 out.push((
-                    other.addr,
-                    Packet::PlayerLeft {
-                        player_id: p.id,
-                        reason: reason as u8,
+                    p.addr,
+                    Packet::Snapshot {
+                        server_tick: tick,
+                        entries: c.to_vec(),
                     },
                 ));
             }
@@ -381,6 +1187,7 @@ impl Lobby {
             .map(|p| RosterEntry {
                 player_id: p.id,
                 platform: p.platform,
+                model: p.model,
                 name: p.name.clone(),
             })
             .collect();
@@ -397,13 +1204,46 @@ impl Lobby {
     }
 
     fn allow_unauth(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let entry = self.rate.entry(ip).or_insert((now, 0));
-        if now.saturating_duration_since(entry.0) >= Duration::from_secs(1) {
-            *entry = (now, 0);
-        }
-        entry.1 += 1;
-        entry.1 <= UNAUTH_PER_IP_PER_SEC
+        allow(&mut self.rate, ip, now, UNAUTH_PER_IP_PER_SEC)
     }
+}
+
+fn view_of(p: &Player) -> PlayerView {
+    PlayerView {
+        name: p.name.clone(),
+        platform: p.platform.to_string(),
+        ip: p.addr.ip().to_string(),
+        state: p.state,
+        model: p.model,
+    }
+}
+
+fn allow(
+    table: &mut HashMap<IpAddr, (Instant, u32)>,
+    ip: IpAddr,
+    now: Instant,
+    limit: u32,
+) -> bool {
+    let entry = table.entry(ip).or_insert((now, 0));
+    if now.saturating_duration_since(entry.0) >= Duration::from_secs(1) {
+        *entry = (now, 0);
+    }
+    entry.1 += 1;
+    entry.1 <= limit
+}
+
+fn chunk(file: &ServedFile, offset: u32) -> Option<Packet> {
+    let start = offset as usize;
+    if start >= file.data.len() && !(start == 0 && file.data.is_empty()) {
+        return None;
+    }
+    let end = (start + CHUNK_SIZE).min(file.data.len());
+    Some(Packet::Chunk {
+        file_id: file.id,
+        offset,
+        total: file.data.len() as u32,
+        data: file.data[start..end].to_vec(),
+    })
 }
 
 fn reject(nonce: u32, reason: RejectReason, msg: &str) -> Packet {
@@ -415,329 +1255,5 @@ fn reject(nonce: u32, reason: RejectReason, msg: &str) -> Packet {
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)]
-mod tests {
-    use super::*;
-
-    fn lobby(cfg: Config) -> (Lobby, Instant) {
-        let now = Instant::now();
-        let mut n = 100;
-        (
-            Lobby::with_tokens(
-                cfg,
-                now,
-                Box::new(move || {
-                    n += 1;
-                    n
-                }),
-            ),
-            now,
-        )
-    }
-
-    fn addr(port: u16) -> SocketAddr {
-        SocketAddr::from(([10, 0, 0, (port % 250) as u8 + 1], port))
-    }
-
-    fn hello(name: &str, nonce: u32) -> Vec<u8> {
-        Packet::Hello {
-            platform: Platform::Ps5,
-            game_version: 1,
-            client_nonce: nonce,
-            name: name.into(),
-        }
-        .encode()
-        .unwrap()
-    }
-
-    fn join(l: &mut Lobby, a: SocketAddr, name: &str, now: Instant) -> (u16, u32) {
-        let out = l.handle_datagram(a, &hello(name, 7), now);
-        match &out[0] {
-            (
-                to,
-                Packet::Welcome {
-                    player_id,
-                    session_token,
-                    ..
-                },
-            ) if *to == a => (*player_id, *session_token),
-            other => panic!("expected welcome, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejoin_from_new_port_replaces_old_session() {
-        let (mut l, now) = lobby(Config::default());
-        let old: SocketAddr = "10.0.0.5:4000".parse().unwrap();
-        let new: SocketAddr = "10.0.0.5:4001".parse().unwrap();
-        let other: SocketAddr = "10.0.0.6:4000".parse().unwrap();
-        join(&mut l, old, "Benni", now);
-        join(&mut l, other, "Benni", now); // another machine keeps its session
-        let out = l.handle_datagram(new, &hello("Benni", 8), now);
-        assert!(out
-            .iter()
-            .any(|(to, p)| *to == new && matches!(p, Packet::Welcome { .. })));
-        assert_eq!(l.players.len(), 2);
-        assert!(!l.players.contains_key(&old));
-        assert!(l.players.contains_key(&new) && l.players.contains_key(&other));
-    }
-
-    fn state_pkt(token: u32, seq: u32, x: f32) -> Vec<u8> {
-        Packet::State {
-            session_token: token,
-            seq,
-            state: PlayerState {
-                pos: [x, 0.0, 0.0],
-                ..Default::default()
-            },
-        }
-        .encode()
-        .unwrap()
-    }
-
-    #[test]
-    fn two_players_see_each_other() {
-        let (mut l, now) = lobby(Config::default());
-        let (a, b) = (addr(1), addr(2));
-        let (ida, ta) = join(&mut l, a, "Lucia", now);
-        let (idb, tb) = join(&mut l, b, "Jason", now);
-        assert_ne!(ida, idb);
-        l.handle_datagram(a, &state_pkt(ta, 1, 10.0), now);
-        l.handle_datagram(b, &state_pkt(tb, 1, 20.0), now);
-
-        let out = l.tick(now);
-        let snap_for = |who: SocketAddr| -> Vec<SnapshotEntry> {
-            out.iter()
-                .filter(|(to, _)| *to == who)
-                .flat_map(|(_, p)| match p {
-                    Packet::Snapshot { entries, .. } => entries.clone(),
-                    _ => vec![],
-                })
-                .collect()
-        };
-        let sa = snap_for(a);
-        assert_eq!(sa.len(), 1);
-        assert_eq!((sa[0].player_id, sa[0].state.pos[0]), (idb, 20.0));
-        let sb = snap_for(b);
-        assert_eq!((sb[0].player_id, sb[0].state.pos[0]), (ida, 10.0));
-    }
-
-    #[test]
-    fn join_broadcasts_roster_to_everyone() {
-        let (mut l, now) = lobby(Config::default());
-        join(&mut l, addr(1), "A", now);
-        let out = l.handle_datagram(addr(2), &hello("B", 1), now);
-        let rosters: Vec<_> = out
-            .iter()
-            .filter(|(_, p)| matches!(p, Packet::Roster { .. }))
-            .collect();
-        assert_eq!(rosters.len(), 2);
-        for (_, p) in rosters {
-            if let Packet::Roster { entries } = p {
-                assert_eq!(entries.len(), 2);
-            }
-        }
-    }
-
-    #[test]
-    fn duplicate_hello_resends_same_welcome() {
-        let (mut l, now) = lobby(Config::default());
-        let first = join(&mut l, addr(1), "A", now);
-        let again = join(&mut l, addr(1), "A", now);
-        assert_eq!(first, again);
-        assert_eq!(l.player_count(), 1);
-    }
-
-    #[test]
-    fn rejects() {
-        let mut cfg = Config::default();
-        cfg.max_players = 1;
-        cfg.game_version = 5;
-        cfg.allowed_platforms = vec!["ps5".into()];
-        let (mut l, now) = lobby(cfg);
-        let reason = |out: Outgoing| match &out[0].1 {
-            Packet::Reject { reason, .. } => *reason,
-            p => panic!("{p:?}"),
-        };
-
-        let wrong_ver = Packet::Hello {
-            platform: Platform::Ps5,
-            game_version: 4,
-            client_nonce: 1,
-            name: "A".into(),
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            reason(l.handle_datagram(addr(1), &wrong_ver, now)),
-            RejectReason::GameVersionMismatch as u8
-        );
-
-        let pc = Packet::Hello {
-            platform: Platform::Pc,
-            game_version: 5,
-            client_nonce: 1,
-            name: "A".into(),
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            reason(l.handle_datagram(addr(2), &pc, now)),
-            RejectReason::PlatformNotAllowed as u8
-        );
-
-        let bad_name = Packet::Hello {
-            platform: Platform::Ps5,
-            game_version: 5,
-            client_nonce: 1,
-            name: " ".into(),
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            reason(l.handle_datagram(addr(3), &bad_name, now)),
-            RejectReason::InvalidName as u8
-        );
-
-        let ok = Packet::Hello {
-            platform: Platform::Ps5,
-            game_version: 5,
-            client_nonce: 1,
-            name: "A".into(),
-        }
-        .encode()
-        .unwrap();
-        assert!(matches!(
-            l.handle_datagram(addr(4), &ok, now)[0].1,
-            Packet::Welcome { .. }
-        ));
-        assert_eq!(
-            reason(l.handle_datagram(addr(5), &ok, now)),
-            RejectReason::ServerFull as u8
-        );
-
-        let mut old = hello("A", 1);
-        old[2] = 0; // other protocol version
-        assert_eq!(
-            reason(l.handle_datagram(addr(6), &old, now)),
-            RejectReason::ProtocolMismatch as u8
-        );
-    }
-
-    #[test]
-    fn ignores_wrong_token_old_seq_and_invalid_state() {
-        let (mut l, now) = lobby(Config::default());
-        let (_, t) = join(&mut l, addr(1), "A", now);
-        l.handle_datagram(addr(1), &state_pkt(t, 5, 1.0), now);
-        l.handle_datagram(addr(1), &state_pkt(t, 4, 2.0), now); // older
-        l.handle_datagram(addr(1), &state_pkt(t ^ 1, 6, 3.0), now); // wrong token
-        l.handle_datagram(addr(2), &state_pkt(t, 7, 4.0), now); // spoofed address
-        l.handle_datagram(addr(1), &state_pkt(t, 8, f32::INFINITY), now); // invalid
-        let p = l.players().next().unwrap();
-        assert_eq!(p.state.unwrap().pos[0], 1.0);
-        assert_eq!(p.last_seq, Some(5));
-    }
-
-    #[test]
-    fn timeout_and_bye_notify_others() {
-        let (mut l, now) = lobby(Config::default());
-        let (ida, _) = join(&mut l, addr(1), "A", now);
-        let (idb, tb) = join(&mut l, addr(2), "B", now);
-
-        let out = l.handle_datagram(
-            addr(2),
-            &Packet::Bye { session_token: tb }.encode().unwrap(),
-            now,
-        );
-        assert!(out.iter().any(|(to, p)| *to == addr(1)
-            && *p
-                == Packet::PlayerLeft {
-                    player_id: idb,
-                    reason: 0
-                }));
-
-        let later = now + Duration::from_secs(11);
-        l.tick(later);
-        assert_eq!(l.player_count(), 0);
-        // id is free again
-        let (id_again, _) = join(&mut l, addr(3), "C", later);
-        assert_eq!(id_again, ida);
-    }
-
-    #[test]
-    fn query_and_ping() {
-        let (mut l, now) = lobby(Config::default());
-        let out = l.handle_datagram(addr(1), &Packet::Query { nonce: 9 }.encode().unwrap(), now);
-        assert!(matches!(
-            &out[0].1,
-            Packet::Info {
-                nonce: 9,
-                players: 0,
-                max_players: 32,
-                ..
-            }
-        ));
-        let (_, t) = join(&mut l, addr(1), "A", now);
-        let out = l.handle_datagram(
-            addr(1),
-            &Packet::Ping {
-                session_token: t,
-                ping_id: 3,
-            }
-            .encode()
-            .unwrap(),
-            now,
-        );
-        assert_eq!(out[0].1, Packet::Pong { ping_id: 3 });
-    }
-
-    #[test]
-    fn unauthenticated_rate_limit() {
-        let (mut l, now) = lobby(Config::default());
-        let q = Packet::Query { nonce: 1 }.encode().unwrap();
-        let answered = (0..50)
-            .filter(|_| !l.handle_datagram(addr(1), &q, now).is_empty())
-            .count();
-        assert_eq!(answered, UNAUTH_PER_IP_PER_SEC as usize);
-        assert!(!l
-            .handle_datagram(addr(1), &q, now + Duration::from_secs(1))
-            .is_empty());
-    }
-
-    #[test]
-    fn snapshots_are_chunked() {
-        let mut cfg = Config::default();
-        cfg.max_players = 100;
-        let (mut l, now) = lobby(cfg);
-        let mut tokens = vec![];
-        for i in 0..40u16 {
-            let a = SocketAddr::from(([10, 1, (i / 200) as u8, (i % 200) as u8], 1000 + i));
-            let (_, t) = join(&mut l, a, &format!("P{i}"), now);
-            l.handle_datagram(a, &state_pkt(t, 1, i as f32), now);
-            tokens.push(a);
-        }
-        let out = l.tick(now);
-        let first = tokens[0];
-        let total: usize = out
-            .iter()
-            .filter(|(to, _)| *to == first)
-            .map(|(_, p)| match p {
-                Packet::Snapshot { entries, .. } => entries.len(),
-                _ => 0,
-            })
-            .sum();
-        assert_eq!(total, 39);
-        for (_, p) in &out {
-            assert!(p.encode().is_ok());
-        }
-    }
-
-    #[test]
-    fn shutdown_kicks_all() {
-        let (mut l, now) = lobby(Config::default());
-        join(&mut l, addr(1), "A", now);
-        let out = l.shutdown();
-        assert!(matches!(out[0].1, Packet::Kick { reason: 3, .. }));
-        assert_eq!(l.player_count(), 0);
-    }
-}
+#[path = "lobby_tests.rs"]
+mod tests;

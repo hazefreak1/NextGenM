@@ -3,6 +3,13 @@
 **An open multiplayer platform for GTA VI, in the spirit of FiveM.**
 Anyone can run their own server (for example on an Ubuntu VPS). Players join through **Online Mode** in the game's main menu and share one world.
 
+Two kinds of server:
+
+- **Standard** – everyone in one world. Nothing to script, nothing to download.
+- **Modded** – plus Lua resources like on a FiveM server (events, commands, threads, `fxmanifest.lua`) and files that clients download, checked and cached; client scripts run on every client, also on the PS5. Guide: [docs/SCRIPTING.md](docs/SCRIPTING.md).
+
+Both show a name, a description and a logo in the server list.
+
 > [!CAUTION]
 > ## ⚠️ Unofficial fan project – not made by Rockstar Games
 > - **NextGenM is not affiliated with, endorsed, sponsored or approved by Rockstar Games, Take-Two Interactive or their partners in any way.** "Grand Theft Auto", "GTA" and "GTA VI" are trademarks of Take-Two Interactive.
@@ -17,10 +24,14 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 
 | Part | Status |
 |---|---|
-| Network protocol v1 (UDP, platform neutral) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
-| Server `ngm-server` (Rust): lobby, position relay, server list, timeouts | ✅ done, tested |
-| Install on Ubuntu (systemd), Docker | ✅ |
-| Client core (C): connect, player sync, server list by IP/domain, Online Mode menu logic, movement logic | ✅ done, tested |
+| Network protocol v3 (UDP, platform neutral, reliable messages, file transfer) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
+| Server `ngm-server` (Rust): lobby, position relay, server list, timeouts, chat, console | ✅ done, tested |
+| Server: **standard** and **modded** mode, name, description, **logo** | ✅ done, tested |
+| Server: **Lua resources** like FiveM (fxmanifest, events, commands, threads, convars, files) | ✅ done, tested ([docs/SCRIPTING.md](docs/SCRIPTING.md)) |
+| **Downloads** of resource files: SHA-256 checked, cached, speed limit, works with packet loss | ✅ done, tested (20 % loss in CI) |
+| **Client scripts** (Lua 5.4, sandboxed) run on every client, use downloaded files (`LoadResourceFile`) | ✅ done, tested (desktop + CI), built into the PS5 payload |
+| Install on Ubuntu (systemd) – one script per server kind, Docker | ✅ |
+| Client core (C): connect, player sync, server list with logo, Online Mode menu logic (with chat), movement logic, downloads | ✅ done, tested |
 | Desktop simulator (test client without the game) | ✅ |
 | PS5 payload: network, config, autoconnect, log file | ✅ tested on the console |
 | PS5: read the local player (position, facing) | ✅ |
@@ -29,27 +40,39 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | PS5: characters are deleted when a player leaves | ✅ tested on the console |
 | PS5: survives a game restart (finds the new game, makes the characters again) | ✅ tested on the console |
 | PS5: vehicles (see others drive, ride along, they ride with you) | ✅ tested on the console (creating a vehicle can still fail now and then, see research notes) |
-| PS5: **Online Mode** entry in the main menu | 🔜 planned (until then: `autoconnect.txt`) |
+| PS5: teleport, vehicles and character models from scripts, chat (log + `chat.txt`), file cache | ✅ written, not yet tested on the console |
+| PS5: **Online Mode** entry in the main menu, chat box, notifications on screen | 🔜 planned (until then: `autoconnect.txt`, log) |
+| PS5: new 3D models/textures in the game | 🔜 research needed (see [docs/SCRIPTING.md](docs/SCRIPTING.md#what-the-console-can-do-with-downloaded-files--honestly)) |
 | Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
-What works in game today: join a server, see the other players walk, run and drive, and ride along in each other's cars. Nothing else yet, on purpose (see the roadmap in [CHANGELOG.md](CHANGELOG.md)).
+What works in game today: join a server, see the other players walk, run and drive, and ride along in each other's cars. Version 2.0 adds the server side for modding (scripts, commands, downloads) and its first uses on the console (teleport, vehicles, character models) – see the roadmap in [CHANGELOG.md](CHANGELOG.md).
 
 ## Try it on a PS5
 
 1. Run a server (below) and note its address.
 2. On the console, put the address into `/data/nextgenm/autoconnect.txt` (for example over FTP), e.g. `192.168.1.10:27450`. Optional: your name in `/data/nextgenm/name.txt`.
 3. Start GTA VI, load into the world, then send `nextgenm.elf` (from the CI artifacts) to your ELF loader (port 9021).
-4. The payload logs to `/data/nextgenm/client.log`.
+4. The payload logs to `/data/nextgenm/client.log` (chat lines too). To chat or send a `/command`, put a line into `/data/nextgenm/chat.txt`.
 
 Details: [client/platforms/ps5/README.md](client/platforms/ps5/README.md).
 
 ## Install a server (Ubuntu / Debian)
 
+**Standard server** (everyone in one world):
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install-standard.sh | sudo bash
 ```
 
-The script installs `ngm-server` to `/opt/nextgenm`, creates `/etc/nextgenm/server.toml`, sets up the systemd service `nextgenm` and opens UDP port **27450** in `ufw` (if active). Without a release it builds from source.
+**Modded server** (scripts and downloads, with two example resources):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/install-modded.sh | sudo bash
+```
+
+The scripts install `ngm-server` to `/opt/nextgenm`, create `/etc/nextgenm/server.toml`, set up the systemd service `nextgenm` and open UDP port **27450** in `ufw` (if active). The modded one puts the resources into `/var/lib/nextgenm/resources`. Running the other script later switches the server over (the config is kept). Without a release they build from source.
+
+Name, description and logo: `name`, `description` and `logo = "logo.png"` (a PNG or JPEG next to the config, at most 256 KiB) in `server.toml`.
 
 ```sh
 sudo nano /etc/nextgenm/server.toml     # name, description, max players ...
@@ -62,7 +85,8 @@ Server at home behind a router: forward **UDP 27450**.
 **Docker:**
 
 ```sh
-docker build -t nextgenm .
+docker build -t nextgenm .                                          # standard
+docker build -t nextgenm-modded --build-arg NGM_MODE=modded .       # modded
 docker run -d --name nextgenm -p 27450:27450/udp nextgenm
 ```
 
@@ -70,16 +94,16 @@ docker run -d --name nextgenm -p 27450:27450/udp nextgenm
 
 ```sh
 cargo build --release -p ngm-server
-./target/release/ngm-server --print-config > server.toml
-./target/release/ngm-server --config server.toml
+./target/release/ngm-server --print-config > server.toml          # or --print-config-modded
+./target/release/ngm-server --config server.toml                  # console: type help
 ```
 
 ## In game (target flow)
 
 1. Main menu → **Online Mode**
 2. **+ Add server** → enter an IP or domain (`203.0.113.5`, `play.example.com:27450`, `[2001:db8::1]:27450`)
-3. The list shows each server's name, players and ping → pick one → join
-4. Pause menu → **Online Mode**: player count, ping, **Leave server**
+3. The list shows each server's logo, name, kind (Standard/Modded), description, players, ping and downloads → pick one → join (a modded server's files are downloaded first)
+4. Pause menu → **Online Mode**: player count, ping, **Chat**, **Leave server**
 
 The menu logic is done (`client/core/src/ngm_menu.c`) and can be tried without a console:
 
@@ -88,7 +112,8 @@ cmake -S client -B client/build && cmake --build client/build
 ./client/build/ngm-sim menu 127.0.0.1 Tester            # walk through the menu
 ./client/build/ngm-sim join 127.0.0.1 Lucia --platform ps5
 ./client/build/ngm-sim join 127.0.0.1 Lucia --at -2270 -5709 4.5 --radius 3   # walk in a circle there
-./client/build/ngm-sim query play.example.com
+./client/build/ngm-sim query play.example.com --logo logo.png
+./client/build/ngm-sim join 127.0.0.1 Lucia --cache ./cache --chat "/players" --event assets-demo:hello "Hi"
 ```
 
 ## Layout
@@ -96,12 +121,13 @@ cmake -S client -B client/build && cmake --build client/build
 ```
 protocol/            Rust: protocol (encode/decode)                 ─┐ same format,
 client/core/         C: protocol, client, server list, menu, movement ─┘ tested against each other in CI
-server/              Rust: ngm-server
+server/              Rust: ngm-server (lobby, Lua scripting in server/src/script)
 client/platforms/
   ps5/               PS5 payload (ps5-payload-sdk)
   desktop-sim/       test client and reference implementation of the game interface
-deploy/              install.sh, systemd service, example config
-docs/                protocol, architecture, research notes, console automation
+deploy/              install-standard.sh, install-modded.sh, systemd service, example configs,
+                     example resources (deploy/resources)
+docs/                protocol, scripting, architecture, research notes, console automation
 tools/               PC helpers for the PS5 (probe, redeploy, watchdog)
 ```
 
@@ -113,7 +139,7 @@ How the game was researched (with evidence for every claim): [docs/research/PPSA
 ```sh
 cargo test --all                                   # protocol + server
 cmake -S client -B client/build && cmake --build client/build && ctest --test-dir client/build
-scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim   # server + C clients
+scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim   # server + C clients, both modes, 20 % loss
 ```
 
 PS5 payloads are built in CI (GitHub Actions). Every change is listed in [CHANGELOG.md](CHANGELOG.md).
@@ -133,3 +159,5 @@ MIT, see [LICENSE](LICENSE). Some parts carry extra conditions from their source
 - **How other players' characters are walked** (one "go straight" order aimed ahead, pace from speed, snap only when far): learned from the analysis of LeonidaMenu v0.6 in [GotTwoApples](https://github.com/TideOPL/GotTwoApples) (`docs/research/leonida/NOTES.md`) by TideOPL and contributors. Our code is written from scratch; no GotTwoApples code is used.
 - **Native call context, game addresses and the vehicle route** (creation request, vehicle pool, delete) learned from [OpenLeonidaLoader](https://github.com/bizkut/OpenLeonidaLoader) by bizkut; every address re-checked against our own dump and tested on the console. No code is copied.
 - Console automation: [PS5 DevLoop](https://github.com/griches/PS5_DevLoop).
+- [Lua](https://www.lua.org/) 5.4.7 (MIT), bundled unchanged in `client/vendor/lua` for client scripts.
+- Server scripting: Lua 5.4 through [mlua](https://github.com/mlua-rs/mlua); the resource format (`fxmanifest.lua`) and the script API names follow [FiveM](https://docs.fivem.net/) so FiveM scripters feel at home. No FiveM code is used.

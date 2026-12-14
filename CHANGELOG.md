@@ -5,8 +5,44 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
-### Added
-- **Vehicles (protocol v2).** `PlayerState` carries the vehicle: model key, owner (0 = own vehicle), seat, pitch and roll; a SNAPSHOT holds at most 22 entries now. **Protocol version 2: v1 clients and servers cannot join each other.**
+## [2.0.0] – 2026-12-14
+
+Everything since 0.1.0: vehicles and the game integration on the PS5, and the
+server side for modding. **Protocol version 3: 0.x/1.x clients and servers
+cannot join 2.0 ones – update server and payload together.**
+
+### Added – servers
+- **Two kinds of server.** `mode = "standard"`: everyone in one world, nothing to script or download. `mode = "modded"`: everything of standard plus scripts and downloads. The server list shows the kind. **One install script per kind**: `deploy/install-standard.sh` and `deploy/install-modded.sh` (running the other one switches an installed server over); Docker: `--build-arg NGM_MODE=modded`; example configs `deploy/server.toml` and `deploy/server-modded.toml` (`ngm-server --print-config-modded`).
+- **Server name, description (up to 255 bytes) and logo** (PNG/JPEG up to 256 KiB, `logo = "logo.png"`) in the server list. Clients load the logo without a session, check its SHA-256 and cache it; logo requests are padded, so the server is no amplifier.
+- **Lua resources like on a FiveM server** (modded servers, Lua 5.4): a folder with an `fxmanifest.lua` (`server_script(s)`, `client_script(s)`, `shared_script(s)`, `files` with `*`/`**` patterns). Events (`AddEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerClientEvent`, `CancelEvent`), built-in events (`playerConnecting`, `playerJoining`, `playerDropped`, `chatMessage`, `onResourceStart/Stop`), `RegisterCommand` (chat `/commands` and the console, console-only commands), `CreateThread`/`Wait`/`SetTimeout`, player functions (`GetPlayers`, `GetPlayerName`, `GetPlayerCoords`, `GetPlayerVehicle`, `DropPlayer`, `SetPlayerModel`, `TeleportPlayer`, `SpawnVehicle`, `SendNotice`, `SendChatMessage`, …), `GetConvar`/`GetConvarInt` from `[convars]`, `LoadResourceFile`/`SaveResourceFile`, `json`. Every resource has its own Lua state; a call longer than 2 s is stopped; a broken resource is skipped. Guide: `docs/SCRIPTING.md`.
+- **Example resources** `basic` (`/help`, `/players`, `/tp`, `/car`, `/me`, welcome message, join/leave messages) and `assets-demo` (files for clients, client and net events).
+- **Downloads of resource files**: on joining a client gets the list (size, SHA-256), downloads what is not in its cache, checks every file and reports back; then `playerJoining` runs. Speed limit per player (`download_rate_kb`), total limit (`max_download_mb`), 64 MiB per file. Restarting a resource sends the new files to everyone online.
+- **Chat**: reliable, in order, rate limited (`chat_per_10s`); scripts can hide messages.
+- **Server console** (when run in a terminal): `players`, `say`, `kick`, `resources`, `start`/`stop`/`restart <resource>`, and every command a resource registered.
+
+### Added – connection (protocol v3)
+- **Reliable messages** (`REL`/`ACK`): numbered, acknowledged with a selective 32-bit mask, repeated with a timeout from the measured round trip, delivered in order. Used for chat, script events, notices, players leaving (was an unreliable packet) and the file list.
+- **File transfer** (`FETCH`/`CHUNK`): 1 KiB chunks, up to 256 in flight, each missing chunk asked for again on its own when overdue; the server paces with a queue instead of dropping requests. Tested in CI through a proxy that loses 20 % of all packets (5 MB in ~6–9 s there, a few seconds without loss).
+- **Faster**: default tick rate 30 (was 20), clients send 30 states per second; between full rounds (every second) snapshots carry only players whose state changed; bigger socket buffers (server 4 MiB, client 1 MiB); the server takes every waiting datagram before answering; clients ignore snapshots older than the last one (UDP reordering).
+- `INFO` carries the logo, the downloads and the server kind; `ROSTER` the character model chosen by a script.
+
+### Added – client core and simulator
+- `ngm_client_send_chat`, `ngm_client_send_event`, `ngm_client_downloads`, `ngm_client_file_path`, `ngm_client_server_description`; a cache directory in the client config.
+- `ngm_game_api`: `remote_spawn` gets the character model; new optional `chat`, `teleport`, `spawn_vehicle`, `server_event`, `file_ready`. Built-in client events `ngm:teleport`, `ngm:spawnVehicle`, `ngm:notify`.
+- `ngm_sha256` (SHA-256) and `ngm_value` (script values) in C, tested against the Rust side.
+- Server list: kind, description, downloads and the logo (`ngm_serverlist_set_cache`); menu: details and logo of the selected server, **Chat** in the pause menu, download progress.
+- Simulator: `query --logo FILE`, `join --cache DIR --expect-files N --chat TEXT --event NAME [ARG]`.
+
+### Added – client scripts
+- **Client Lua on every client, the PS5 payload included**: `client_script`/`shared_script` files of a modded server are run once all files are downloaded, in manifest order, one Lua 5.4 state per resource (bundled, unchanged, `client/vendor/lua`). FiveM-like API: events (`RegisterNetEvent`, `TriggerServerEvent`, `onClientResourceStart`), threads, `PlayerPedId`, `GetEntityCoords`, `SetEntityCoords`, `SpawnVehicle`, `GetPlayers`, `ShowNotification`, `LoadResourceFile` (**downloaded assets**), `json`. Sandbox: no io/os/file loading, no precompiled chunks, 2 s per call, 64 MiB per resource; clients can turn it off.
+- `FILE_ENTRY` says which files are client scripts (`kind`).
+- The example `assets-demo` now runs a client script that reads the downloaded spawn points, moves the player and answers the server – checked in CI.
+
+### Added – PS5
+- Server features in the payload (written against the proven game functions, **not yet tested on the console**): teleport (also in a vehicle), a vehicle for the local player (`/car`), character models from `SetPlayerModel` (unknown ones fall back to Jason), chat and server events in the log, resource files in `/data/nextgenm/cache`, chat lines and `/commands` from `/data/nextgenm/chat.txt`.
+
+### Added – earlier work since 0.1.0
+- **Vehicles (protocol v2).** `PlayerState` carries the vehicle: model key, owner (0 = own vehicle), seat, pitch and roll; a SNAPSHOT holds at most 22 entries.
 - Client core: `ngm_drive` (unit tested) moves another player's vehicle copy: the sender's velocity plus a pull toward the reported position, direct placement when more than 6 m off.
 - **PS5: vehicles.** The local player's vehicle is sent (own vehicle: its position and rotation; someone's copy: their id). Other players' vehicles appear as copies of the right model, driven by `ngm_drive`; their peds are seated (driver or passenger), also in our own car; a copy whose driver seat we take becomes ours. Vehicle functions are checked at run time like the natives (ids, call chain, byte signature). Creation request, vehicle pool and delete as used by OpenLeonidaLoader's menu.
 - **PS5: steering between snapshots.** The newest state of every other player is kept and its ped or vehicle is steered every 100 ms from it, dead-reckoned by its real age (before, every step used age 0 and ran only when a snapshot arrived).
@@ -32,6 +68,11 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 - **CI** builds the PS5 payloads with the ps5-payload-sdk, and the third-party automation tool [PS5 DevLoop](https://github.com/griches/PS5_DevLoop) (GPL-3.0, unchanged, pinned commit) as artifact `ps5-devloop`.
 
 ### Changed
+- **Protocol version 3** (was 1 in 0.1.0, 2 during development): update server and payload together.
+- Default `tick_rate` 30, clients send 30 states per second.
+- `description` may be 255 bytes (was 128).
+- The systemd service gets `StateDirectory=nextgenm` (`/var/lib/nextgenm`, where a modded server keeps its resources).
+- Releases contain the example resources, both install scripts and the PS5 payload.
 - **The whole repository is now in English** (README, docs, changelog, payload messages).
 - README: prominent notice that NextGenM is not affiliated with Rockstar Games or Take-Two Interactive and that we do not encourage obtaining the game illegally; credits for all third-party work.
 - PS5 payload messages in English; the default player name is `PS5-Player`.
@@ -45,8 +86,9 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ### Known limitations
 - Only GTA VI 01.002.001 on PS5.
-- Every other player appears as Jason; vehicles are not synced yet.
-- No **Online Mode** entry in the game menu yet; connect with `autoconnect.txt`.
+- No **Online Mode** entry, chat box or on-screen notices in the game yet; connect with `autoconnect.txt`, chat with `chat.txt`, read `client.log`.
+- New 3D models/textures/sounds are downloaded but cannot be loaded into the game yet (needs research into GTA VI's asset streaming); scripts use what the game has.
+- The PS5 parts of the v2.0 server features are not yet tested on the console.
 - `ngm-probe`'s `pwatch` (data watchpoint) never hit on the PS5 and is not reliable.
 
 ## [0.1.0] – 2026-12-13

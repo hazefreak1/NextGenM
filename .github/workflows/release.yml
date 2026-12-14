@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  server:
     strategy:
       matrix:
         include:
@@ -23,17 +23,52 @@ jobs:
       - name: Build
         run: cargo build --release -p ngm-server
       - name: Package
+        # ngm-server, example resources and configs, install scripts
+        # (deploy/install.sh expects ngm-server and resources/ at the top)
         run: |
           name=ngm-server-${{ matrix.target }}.tar.gz
-          tar -czf "$name" -C target/release ngm-server
+          mkdir -p pkg
+          cp target/release/ngm-server pkg/
+          cp -r deploy/resources pkg/resources
+          cp deploy/server.toml deploy/server-modded.toml deploy/nextgenm.service \
+             deploy/install.sh deploy/install-standard.sh deploy/install-modded.sh LICENSE pkg/
+          cp docs/SCRIPTING.md pkg/
+          tar -czf "$name" -C pkg .
           sha256sum "$name" > "$name.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: server-${{ matrix.target }}
           path: ngm-server-*
 
+  ps5:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -q && sudo apt-get install -yq clang-18 lld-18
+      - name: Get ps5-payload-sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.50 -R ps5-payload-dev/sdk -p ps5-payload-sdk.zip -D /tmp
+          unzip -q /tmp/ps5-payload-sdk.zip -d /opt
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> "$GITHUB_ENV"
+      - name: Build payloads
+        run: |
+          make -C client/platforms/ps5
+          make -C client/platforms/ps5/probe
+          mkdir -p out
+          cp client/platforms/ps5/nextgenm.elf client/platforms/ps5/probe/ngm-probe.elf out/
+          (cd out && sha256sum nextgenm.elf > nextgenm.elf.sha256 && sha256sum ngm-probe.elf > ngm-probe.elf.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5
+          path: out/*
+
   publish:
-    needs: build
+    needs: [server, ps5]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,5 +80,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cp deploy/install.sh deploy/install-standard.sh deploy/install-modded.sh dist/
           notes=$(awk -v v="${GITHUB_REF_NAME#v}" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md)
-          gh release create "$GITHUB_REF_NAME" dist/* --title "NextGenM $GITHUB_REF_NAME" --notes "${notes:-Siehe CHANGELOG.md}"
+          {
+            echo "## Install a server"
+            echo
+            echo "Standard (everyone in one world): \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/deploy/install-standard.sh | sudo bash\`"
+            echo
+            echo "Modded (scripts and downloads): \`curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/deploy/install-modded.sh | sudo bash\`"
+            echo
+            echo "PS5: send \`nextgenm.elf\` to your ELF loader (port 9021) while GTA VI runs (build PPSA38500 01.002.001)."
+            echo
+            echo "${notes:-See CHANGELOG.md}"
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "NextGenM $GITHUB_REF_NAME" --notes-file notes.md
