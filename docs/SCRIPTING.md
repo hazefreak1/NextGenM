@@ -1,0 +1,178 @@
+# Scripting – modded servers
+
+A NextGenM server runs in one of two modes (`mode` in `server.toml`):
+
+| | **standard** | **modded** |
+|---|---|---|
+| What | everyone in one world | everything of standard, plus scripts and downloads |
+| Scripts (Lua resources) | – | ✅ like on a FiveM server |
+| Files clients download | – | ✅ checked (SHA-256) and cached |
+| Install | `deploy/install-standard.sh` | `deploy/install-modded.sh` |
+| Docker | `docker build -t nextgenm .` | `docker build -t nextgenm-modded --build-arg NGM_MODE=modded .` |
+
+Both show a name, a description and a logo in the in-game server list.
+
+## Resources
+
+A resource is a folder in `resources_dir` (default `resources/` next to the config; the modded installer uses `/var/lib/nextgenm/resources`). It needs an `fxmanifest.lua` – the same format as FiveM:
+
+```lua
+fx_version 'cerulean'
+game 'gta6'
+author 'You'
+description 'What it does'
+version '1.0.0'
+
+shared_script 'config.lua'        -- runs on the server AND is downloaded by clients
+server_scripts { 'server/*.lua' } -- runs on the server
+client_script 'client.lua'        -- downloaded by clients
+files {                           -- downloaded by clients
+    'data/*.json',
+    'stream/**',                  -- ** = any sub folders
+}
+```
+
+Unknown manifest entries (`ui_page`, `data_file`, `lua54`, …) are accepted and ignored. The older `__resource.lua` name works too.
+
+`resources = ["basic", "cars"]` in the config starts these in this order; an empty list starts every folder (alphabetically). A resource with an error is logged and skipped; the others run.
+
+Two example resources come with the server (`deploy/resources/`):
+
+- **basic** – `/help`, `/players`, `/tp x y z`, `/car <model key>`, `/me`, a welcome message (`motd` convar), join/leave messages, `announce` (console only).
+- **assets-demo** – files for clients (a client script, a JSON file), reading the same file on the server, a client event, a net event from clients.
+
+## Server console
+
+When the server runs in a terminal (not under systemd), type:
+
+| Command | |
+|---|---|
+| `help` | the list |
+| `players` | who is online (id, name, platform, address) |
+| `say <text>` | chat message from "Server" |
+| `kick <id> [reason]` | remove a player |
+| `resources` | running resources |
+| `start` / `stop` / `restart <name>` | (re)load a resource; clients get the new files |
+| any other word | a command a resource registered (`source` = 0) |
+
+## The script API
+
+Every resource runs in its own Lua 5.4 state (standard libraries `string`, `table`, `math`, `os`, `io`, `coroutine`, `utf8`, `package`, plus `debug.traceback` and `json`). Scripts run with the rights of the server process – install only resources you trust (as on FiveM). A handler that runs longer than 2 seconds is stopped (endless loops cannot freeze the server); a resource may use up to 256 MiB.
+
+### Events
+
+```lua
+AddEventHandler('playerJoining', function(name)
+    print(name .. ' is in the world, id ' .. source)
+end)
+```
+
+`source` is the player id the event is about (0 = the server). Built-in events:
+
+| Event | Arguments | When |
+|---|---|---|
+| `playerConnecting` | name | the server accepted the player |
+| `playerJoining` | name | the player has all resource files (is in the world) |
+| `playerDropped` | reason | the player left (`GetPlayerName(source)` still works here) |
+| `chatMessage` | author, text | someone wrote in the chat – `CancelEvent()` hides it |
+| `onResourceStart` / `onResourceStop` | resource name | a resource (re)started / stops |
+
+| Function | |
+|---|---|
+| `AddEventHandler(name, fn)` → handle | handle an event |
+| `RemoveEventHandler(handle)` | |
+| `RegisterNetEvent(name [, fn])` | allow clients to send this event (others are refused) |
+| `TriggerEvent(name, ...)` | run handlers in all resources (right after the current handler) |
+| `TriggerClientEvent(name, target, ...)` | send to a player (`target` = id) or everyone (-1); arguments ≤ 900 bytes |
+| `CancelEvent()`, `WasEventCanceled()` | |
+
+### Commands
+
+```lua
+RegisterCommand('heal', function(source, args, raw)
+    SendChatMessage(source, 'Server', 'You typed: ' .. raw)
+end)
+RegisterCommand('restartall', function() ... end, true) -- true = server console only
+```
+
+Players type `/heal 50` in the chat. `source` is 0 when typed in the server console.
+
+### Threads and timers
+
+```lua
+CreateThread(function()
+    while true do
+        Wait(60000)
+        SendNotice(-1, 'One more minute passed')
+    end
+end)
+SetTimeout(5000, function() print('5 s later') end)
+```
+
+`Wait(ms)` only works inside `CreateThread`/`SetTimeout` (as in FiveM); the server resumes threads every tick (1/`tick_rate` s). `GetGameTimer()` = milliseconds since the scripts started. `Citizen.CreateThread`, `Citizen.Wait`, `Citizen.SetTimeout` work too.
+
+### Players
+
+| Function | Returns |
+|---|---|
+| `GetPlayers()` | list of ids |
+| `GetNumPlayerIndices()`, `GetMaxPlayers()` | |
+| `DoesPlayerExist(id)` | true / nil |
+| `GetPlayerName(id)`, `GetPlayerPlatform(id)` (`ps5`, `xbox`, `pc`), `GetPlayerEndpoint(id)` (IP) | |
+| `GetPlayerCoords(id)` | `{x=, y=, z=}` or nil before the first position |
+| `GetPlayerHeading(id)` (radians), `GetPlayerSpeed(id)` (m/s) | |
+| `GetPlayerVehicle(id)` | model key (`"0x…"`) of the vehicle, nil on foot |
+| `GetPlayerModel(id)` | the model set with `SetPlayerModel`, nil = default |
+| `DropPlayer(id, reason)` | kicks the player |
+| `SetPlayerModel(id, model)` | how the player looks for everyone else (64-bit ped model key as hex text; nil = default). Unknown models fall back to the default on the console |
+| `SendNotice(target, text)` | on-screen notice (-1 = everyone) |
+| `SendChatMessage(target, author, text)` | chat line (-1 = everyone) |
+| `TeleportPlayer(target, x, y, z [, heading])` | moves the player (or the car it drives) |
+| `SpawnVehicle(target, model)` | a vehicle next to the player, the player at the wheel |
+
+### Server, settings, files
+
+| Function | |
+|---|---|
+| `GetServerName()`, `GetCurrentResourceName()` | |
+| `GetConvar(name, default)`, `GetConvarInt(name, default)` | values from `[convars]` in `server.toml` |
+| `LoadResourceFile(resource, path)` → text or nil | read a file of a resource |
+| `SaveResourceFile(resource, path, data)` → true/false | write one (e.g. a small database as JSON); paths cannot leave the resource |
+| `json.encode(value)`, `json.decode(text)` | |
+| `print(...)` | to the server log, with the resource name (`^1` color codes are removed) |
+
+## Files for clients (assets)
+
+Everything in `client_script(s)`, `shared_script(s)` and `files` is offered to every client of a modded server:
+
+1. On joining the client gets the list (name, size, SHA-256) and downloads what is not in its cache yet – unchanged files are never downloaded twice, also not on other servers.
+2. Each file is checked against its SHA-256 before it is used.
+3. When everything is there, the server runs `playerJoining`.
+
+Limits: 64 MiB per file, `max_download_mb` (default 512 MiB) in all, `download_rate_kb` per player (default 4 MiB/s). The server list shows how much a server makes you download.
+
+On the PS5 the files land in `/data/nextgenm/cache/` (name = SHA-256).
+
+### What the console can do with downloaded files – honestly
+
+| | today | |
+|---|---|---|
+| Data files (JSON, text, configs) | ✅ downloaded, checked, cached | a port can read them (`ngm_client_file_path`) |
+| Server logo in the server list | ✅ | shown once the menu is drawn in game |
+| Character models that **exist in the game** | ✅ `SetPlayerModel` | any ped model key the game knows |
+| Vehicles that exist in the game | ✅ `SpawnVehicle` | |
+| **Client Lua** (`client_script`) | ⏳ downloaded, **not run yet** | needs a Lua runtime in the payload – planned |
+| **New 3D models, textures, sounds** (`stream/`) | ❌ not yet | GTA VI's asset formats and streaming are not researched; injecting own models needs that research first |
+
+So: resources, scripts, commands, events and file downloads work today on the server and in every client. The console uses what the game already has (models, vehicles, positions). Truly new content inside the game needs further reverse engineering of GTA VI and is on the roadmap.
+
+## Client side (for ports)
+
+Server events reach a port through `ngm_game_api.server_event` (arguments: `ngm_args_open` in `ngm_value.h`). A port sends events with `ngm_client_send_event` and chat lines or `/commands` with `ngm_client_send_chat`. The built-in client events (`ngm:teleport`, `ngm:spawnVehicle`, `ngm:notify`) are handled by the client core.
+
+Try everything without a console:
+
+```sh
+ngm-sim query  127.0.0.1 --logo logo.png
+ngm-sim join   127.0.0.1 Lucia --cache ./cache --chat "/players" --chat "Hi" --event assets-demo:hello "Hallo"
+```

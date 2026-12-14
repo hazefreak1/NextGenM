@@ -15,8 +15,9 @@ Supported game build: **PPSA38500 01.002.001**. Any other build is detected (ver
 | Local player: position, facing, velocity | tested on the console |
 | Other players: Jason character, walks/runs with game animation, deleted on leave | tested on the console |
 | Game restart while running: found again, characters made again | tested on the console |
-| Vehicles | next |
-| **Online Mode** entry in the main menu, on-screen notifications | planned |
+| Vehicles: see others drive, ride along | tested on the console |
+| Server features (v2.0): teleport, vehicle for the player, character model from scripts, chat in the log, resource files in the cache | written against the proven functions, **not yet tested on the console** |
+| **Online Mode** entry in the main menu, chat box, on-screen notifications | planned |
 
 ## How it works
 
@@ -51,12 +52,14 @@ In `/data/nextgenm/`:
 | `autoconnect.txt` | optional: connect to this address at start (until the menu entry exists) |
 | `client.log` | the payload's log, new at each start |
 | `client.pid` | the payload's process id (used by `tools/ps5_redeploy.py`) |
+| `chat.txt` | put lines here (e.g. over FTP): each is sent as chat or `/command`, then the file is removed |
+| `cache/` | files of modded servers and server logos, named by their SHA-256 (safe to delete) |
 
 ## Still missing
 
-1. **Menu**: an **Online Mode** entry in the main menu, drawing `ngm_menu_view`, forwarding buttons, the system keyboard for the address.
-2. **Vehicles**: show other players' cars, ride along.
-3. **Notifications**: `ps5_notify` → system toast.
-4. **Skins**: other models than Jason (any ped model hash works with `gta6_ped_spawn`).
+1. **Menu**: an **Online Mode** entry in the main menu, drawing `ngm_menu_view` (with the server logo and details), forwarding buttons, the system keyboard for the address and the chat.
+2. **Notifications and chat box**: `ps5_notify` / `ps5_chat` → on screen.
+3. **Console tests** of the v2.0 features: `/tp`, `/car <key>`, `SetPlayerModel`.
+4. **Client Lua** and new game assets: see [docs/SCRIPTING.md](../../../docs/SCRIPTING.md).
 
 The desktop simulator (`client/platforms/desktop-sim`) is a complete reference implementation of the game interface.

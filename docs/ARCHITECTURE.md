@@ -12,11 +12,14 @@
             │  │  protocol · UDP (ngm_net)          │            │
             │  └──────────────┬────────────────────┘            │
             └─────────────────┼─────────────────────────────────┘
-                              │ UDP, protocol v1
-                    ┌─────────┴─────────┐
-                    │ ngm-server (Rust) │  ← runs on any Linux server
-                    │  lobby · sync     │
-                    └───────────────────┘
+                              │ UDP, protocol v3
+                              │ (unreliable state + reliable messages + file chunks)
+                    ┌─────────┴──────────────────┐
+                    │ ngm-server (Rust)          │  ← runs on any Linux server
+                    │  lobby · sync · chat       │
+                    │  files (logo, resources)   │
+                    │  Lua resources (modded)    │
+                    └────────────────────────────┘
 ```
 
 ## Principles
@@ -26,6 +29,15 @@
 3. **Everything game-specific sits behind a narrow interface** (`client/core/include/ngm_game.h`): read the local player, create/move/delete other players' characters, show a notice. The menu only provides a view model (`ngm_menu_view`); the platform draws it. Game-independent decisions (when to give a walk order, at what pace, when to snap) live in the core (`ngm_loco`) and are unit tested.
 4. **One versioned protocol.** Every packet carries the protocol version. Mismatched clients get a clear error instead of a broken game.
 5. **Same world = same game build.** `game_version` in HELLO and in the server config keeps players with different patches apart.
+6. **Two server kinds, one program.** `mode = "standard"` (one world, nothing else) or `mode = "modded"` (Lua resources, downloads). The server list shows which one a server is; each kind has its own install script.
+7. **Scripts never touch the network directly.** Each resource has its own Lua state. Natives read a copy of the world and queue actions; the lobby carries them out after the script returns (`server/src/script/`). A call longer than 2 s is stopped.
+
+## Connection
+
+- **State is unreliable on purpose**: STATE/SNAPSHOT are sent 30 times a second; a lost one is replaced by the next. Between full rounds (every second) the server sends only players whose state changed. Clients never go back to an older snapshot.
+- **Everything that must arrive is reliable**: chat, script events, players leaving, the file list. Numbered messages, acknowledgements with a 32-bit selective mask, repeats with a timeout from the measured round trip, in-order delivery (`protocol/src/reliable.rs`, the same logic in `ngm_client.c`).
+- **Files** are pulled in 1 KiB chunks, up to 256 in flight; each missing chunk is asked for again on its own once overdue. The server paces each player (`download_rate_kb`) with a queue instead of dropping. CI downloads through a proxy that loses 20 % of all packets.
+- **Bigger socket buffers** (server 4 MiB, client 1 MiB) and the server takes every waiting datagram before it answers, so bursts are queued, not dropped.
 
 ## Crossplay – what is left to do
 
@@ -49,14 +61,18 @@ For real crossplay all platforms must run **the same game content** (same coordi
 - The server checks every packet: length, magic, version, token (session bound to IP:port), sequence number, finite values in the allowed range, names.
 - Unauthenticated packets (QUERY/HELLO) are rate limited per IP (10/s), so the server cannot be abused as a UDP amplifier.
 - The client drops packets that do not come from the connected server, and all invalid packets.
-- Session tokens protect against forged senders but are no encryption. Later features (chat, accounts, economy) are planned with an encrypted session (protocol v2).
+- Logo downloads without a session must be padded to 1100 bytes: the answer is never bigger than the request (no amplification).
+- Files are checked with SHA-256 on the client; resource paths cannot leave the resource folder.
+- Chat is rate limited (`chat_per_10s`); clients can only trigger script events registered with `RegisterNetEvent`.
+- Session tokens protect against forged senders but are no encryption. Accounts and an economy are planned with an encrypted session.
 
 ## Roadmap
 
 1. ✅ Join, see each other (v0.1).
 2. ✅ PS5 hooks for one game build; other players walk with the game's animation; delete; game restart.
-3. Vehicles (see others drive, ride along), more states (jump, aim, enter/leave cars).
-4. **Online Mode** menu entry in game.
-5. Server scripts (Lua resources as in FiveM), chat, admin commands (kick/ban).
-6. Xbox and PC ports → crossplay.
-7. Encrypted sessions, accounts, server browser (master server).
+3. ✅ Vehicles (see others drive, ride along).
+4. ✅ Server scripts (Lua resources as in FiveM), chat, console commands, downloads, logo, standard/modded servers (v2.0).
+5. **Online Mode** menu entry in game, chat box, on-screen notices; more states (jump, aim).
+6. Client Lua on the console; research into GTA VI's asset streaming for new models/textures.
+7. Xbox and PC ports → crossplay.
+8. Encrypted sessions, accounts, bans, server browser (master server).
