@@ -36,6 +36,9 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 ### Changed (protocol 4)
 - The release workflow attaches its files to a release that was made by hand, and can be started by hand.
 
+### Fixed
+- PS5: other players' cars no longer jerk along without steering. The copy's driver now gets a drive order from the game's own driver AI every 0.5 s (`TASK_VEHICLE_DRIVE_TO_COORD`, a point 1.5 s ahead on the sender's track), so wheels and steering animate; our velocity still keeps it on the track, and the rotation is only forced when the copy points more than about 35° off. Without the native (another game build) the old way is used.
+
 ## [2.0.0] – 2026-12-14
 
 Everything since 0.1.0: vehicles and the game integration on the PS5, and the

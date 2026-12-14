@@ -64,6 +64,7 @@ typedef struct gta6_offsets {
         uint64_t set_velocity;    /* SET_ENTITY_VELOCITY */
         uint64_t request_model;   /* REQUEST_MODEL */
         uint64_t model_unneeded;  /* SET_MODEL_AS_NO_LONGER_NEEDED */
+        uint64_t drive_to;        /* TASK_VEHICLE_DRIVE_TO_COORD (optional: steering animation of copies) */
         uint8_t create_sig[16];   /* first bytes of `create` in this build */
     } veh;
 } gta6_offsets;
@@ -84,6 +85,7 @@ typedef struct gta6_offsets {
 #define GTA6_NAT_SET_ENTITY_VELOCITY 0x91692E90E3664484ull
 #define GTA6_NAT_REQUEST_MODEL 0x9DB903CF05D701C5ull
 #define GTA6_NAT_SET_MODEL_AS_NO_LONGER_NEEDED 0xD742B065B5269106ull
+#define GTA6_NAT_TASK_VEHICLE_DRIVE_TO_COORD 0x9A6288581D5D55D0ull
 
 /* The executable is loaded at a fixed base (0x400000), so static data
  * addresses are stable for a given game version. */
@@ -95,7 +97,7 @@ static const gta6_offsets GTA6_OFFSETS[] = {
      {0x00C962F0ull, 0x02CD2150ull, 0x071308A0ull, 0x07129CD0ull, 0x06F69AE0ull, 0x06F5FA60ull, 0x06F5D230ull,
       0x07033B20ull},
      {0x0DC27180ull, 0x071DD370ull, 0x02CCA6B0ull, 0x00ACCC70ull, 0x00422430ull, 0x07192340ull, 0x06EEEB50ull,
-      0x06EECD00ull, 0x06EED140ull, 0x06F61090ull, 0x06F61490ull, 0x070D1E10ull, 0x070D6590ull,
+      0x06EECD00ull, 0x06EED140ull, 0x06F61090ull, 0x06F61490ull, 0x070D1E10ull, 0x070D6590ull, 0x07135920ull,
       {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xEC}}},
 };
 

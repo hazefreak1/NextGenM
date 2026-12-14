@@ -576,6 +576,7 @@ int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
  * in radians, and `remove` deletes it. Method from OpenLeonidaLoader's menu. */
 
 static int g_veh_pid = -1;
+static int g_drive_pid = -1; /* TASK_VEHICLE_DRIVE_TO_COORD checked for this game process */
 static int g_vbuf_pid = -1;
 static uint64_t g_vbuf; /* 0x200 bytes of game memory for the creation request */
 
@@ -613,7 +614,34 @@ int gta6_vehicles_ready(int pid, const gta6_offsets *o) {
     pool = rd64(pid, o->veh.pool);
     if (!pool) return set_err("no vehicle pool"), -1;
     g_veh_pid = pid;
+    /* optional: without it copies are only pushed (no steering animation) */
+    g_drive_pid = native_has_id(pid, o->veh.drive_to, GTA6_NAT_TASK_VEHICLE_DRIVE_TO_COORD) ? pid : -1;
     return 0;
+}
+
+int gta6_veh_can_drive(int pid) { return g_veh_pid == pid && g_drive_pid == pid; }
+
+int gta6_veh_drive(int pid, const gta6_offsets *o, const gta6_ref *driver, const gta6_ref *veh, const float target[3],
+                   float speed) {
+    /* TASK_VEHICLE_DRIVE_TO_COORD args (from its handler 0x07135920): ped +0,
+     * vehicle +0x10, target +0x20, speed +0x30, style +0x38, mode +0x48,
+     * stop range +0x50, straight-line distance +0x58 */
+    uint8_t a[0x60] = {0};
+    float v[4] = {target[0], target[1], target[2], 0}, f;
+    int32_t style = 1, mode = 786603; /* values as in GTA V scripts [hypothesis: same meaning] */
+    if (!gta6_veh_can_drive(pid)) return set_err("drive task not available"), -1;
+    memcpy(a, driver->b, 16);
+    memcpy(a + 0x10, veh->b, 16);
+    memcpy(a + 0x20, v, 16);
+    f = speed < 0.0f ? 0.0f : speed > 80.0f ? 80.0f : speed;
+    memcpy(a + 0x30, &f, 4);
+    memcpy(a + 0x38, &style, 4);
+    memcpy(a + 0x48, &mode, 4);
+    f = 1.0f;
+    memcpy(a + 0x50, &f, 4);
+    f = 1000.0f; /* straight at the point, not along roads */
+    memcpy(a + 0x58, &f, 4);
+    return native_call(pid, o, o->veh.drive_to, a, sizeof(a), 12, NULL, 0);
 }
 
 /* Used slots of the vehicle pool as a bitmap (up to 4096 slots). */
@@ -803,6 +831,7 @@ int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const flo
         if (native_call(pid, o, o->nat.coords_no_offset, a, sizeof(a), 8, NULL, 0) != 0) return -1;
         memset(a, 0, sizeof(a));
     }
+    if (!isfinite(heading)) goto velocity;
     /* SET_ENTITY_ROTATION: ref +0, (pitch, roll, yaw) radians +0x10, order +0x20, bool +0x28 */
     memcpy(a, veh->b, 16);
     v[0] = pitch;
@@ -813,6 +842,7 @@ int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const flo
     memcpy(a + 0x20, &order, 8);
     memcpy(a + 0x28, &yes, 8);
     if (native_call(pid, o, o->veh.set_rotation, a, 0x30, 6, NULL, 0) != 0) return -1;
+velocity:
     /* SET_ENTITY_VELOCITY: ref +0, vector +0x10 */
     memset(a, 0, sizeof(a));
     memcpy(a, veh->b, 16);
@@ -889,6 +919,12 @@ int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta
 int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
                   float heading, const float vel[3]) {
     (void)pid; (void)o; (void)veh; (void)pos; (void)pitch; (void)roll; (void)heading; (void)vel;
+    return -1;
+}
+int gta6_veh_can_drive(int pid) { (void)pid; return 0; }
+int gta6_veh_drive(int pid, const gta6_offsets *o, const gta6_ref *driver, const gta6_ref *veh, const float target[3],
+                   float speed) {
+    (void)pid; (void)o; (void)driver; (void)veh; (void)target; (void)speed;
     return -1;
 }
 

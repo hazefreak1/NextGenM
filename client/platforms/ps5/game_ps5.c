@@ -205,6 +205,7 @@ typedef struct remote_ped {
     uint64_t car, car_model;
     gta6_ref car_ref;
     uint64_t car_try_ms; /* last creation attempt */
+    uint64_t drive_ms;   /* last drive order to the driver AI */
     int car_fails;
     /* the vehicle we seated the ped in (0 = on foot) */
     uint64_t seated;
@@ -451,6 +452,14 @@ static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], flo
     }
 }
 
+/* Vehicle copies that move: the driver AI gets a point this far ahead on the
+ * sender's track, renewed this often; below this speed (m/s) or turned more
+ * than DRIVE_AI_MAX_TURN (radians) off, the copy is set directly. */
+#define DRIVE_AI_MIN_SPEED 1.5f
+#define DRIVE_AI_EVERY_MS 500
+#define DRIVE_AI_LEAD_S 1.5f
+#define DRIVE_AI_MAX_TURN 0.6f
+
 /* Handles a remote player who is in a vehicle. Returns 1 when the ped is (or
  * is being) seated, 0 to let it walk instead. */
 static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age_ms) {
@@ -504,8 +513,25 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
         }
         if (gta6_veh_read(pid, r->car, cpos, &h, &pitch, &roll, NULL) == 0) {
             int a = ngm_drive_step(cpos, s, (float)age_ms / 1000.0f, &c);
+            float speed = sqrtf(s->vel[0] * s->vel[0] + s->vel[1] * s->vel[1]), turn = c.heading - h;
+            /* moving: the game's driver AI steers (wheels and steering animate),
+               our velocity keeps the copy on the sender's track; the rotation
+               is only forced when the copy points far off */
+            int drive = a == NGM_DRIVE_PUSH && speed >= DRIVE_AI_MIN_SPEED && r->seated == r->car &&
+                        gta6_veh_can_drive(pid);
+            while (turn > 3.14159265f) turn -= 6.2831853f;
+            while (turn < -3.14159265f) turn += 6.2831853f;
+            if (drive && now - r->drive_ms >= DRIVE_AI_EVERY_MS) {
+                float goal[3];
+                int i;
+                for (i = 0; i < 3; i++) goal[i] = s->pos[i] + s->vel[i] * DRIVE_AI_LEAD_S;
+                r->drive_ms = now;
+                if (gta6_veh_drive(pid, o, &r->ref, &r->car_ref, goal, speed) != 0 && r->fails++ == 0)
+                    printf("[NextGenM] #%u: drive order failed: %s\n", r->id, gta6_ped_error());
+            }
             if (a != NGM_DRIVE_NONE &&
-                gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll, c.heading, c.vel) != 0 &&
+                gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll,
+                              drive && fabsf(turn) < DRIVE_AI_MAX_TURN ? NAN : c.heading, c.vel) != 0 &&
                 r->fails++ == 0)
                 printf("[NextGenM] #%u: vehicle order failed: %s\n", r->id, gta6_ped_error());
         }
