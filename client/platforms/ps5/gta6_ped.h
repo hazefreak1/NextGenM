@@ -71,7 +71,8 @@ uint64_t gta6_veh_find(int pid, const gta6_offsets *o, uint64_t model, const flo
                        const uint64_t *skip, int nskip);
 
 /* Reads a vehicle's position, heading (atan2 convention), pitch and roll
- * (radians) and model key from its memory. 0 on success. */
+ * (radians) and model key from its memory; heading, pitch, roll and model
+ * may be NULL. 0 on success. */
 int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pitch, float *roll, uint64_t *model);
 
 /* The vehicle a ped is in (0 when on foot) and its seat (-1 = driver). */

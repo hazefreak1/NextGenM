@@ -292,9 +292,10 @@ static void leftovers_remove(void) {
             uint64_t m = 0;
             float p[3], h;
             /* only if that slot still holds our model, and never the one we sit in */
-            if (a && a != player_veh && gta6_veh_read(g_game.pid, a, p, &h, NULL, NULL, &m) == 0 && m == model &&
-                gta6_veh_delete(g_game.pid, g_game.off, a) == 0)
-                vehs++;
+            if (a && a != player_veh && gta6_veh_read(g_game.pid, a, p, &h, NULL, NULL, &m) == 0 && m == model) {
+                printf("[NextGenM] leftover vehicle 0x%llx at %.0f %.0f: deleting\n", a, p[0], p[1]);
+                if (gta6_veh_delete(g_game.pid, g_game.off, a) == 0) vehs++;
+            }
         }
     }
     fclose(f);

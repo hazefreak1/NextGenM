@@ -756,11 +756,15 @@ int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pi
     pos[0] += 32.0f * sec[0];
     pos[1] += 32.0f * sec[1];
     /* matches GET_ENTITY_ROTATION to 4 digits (checked on the console) */
-    *heading = atan2f(f[1], f[0]);
-    *pitch = asinf(f[2] > 1.0f ? 1.0f : f[2] < -1.0f ? -1.0f : f[2]);
-    *roll = atan2f(-r[2], u[2]);
-    if (model) *model = veh_model(pid, veh);
-    return isfinite(*heading) && isfinite(*pitch) && isfinite(*roll) ? 0 : -1;
+    {
+        float hd = atan2f(f[1], f[0]), pt = asinf(f[2] > 1.0f ? 1.0f : f[2] < -1.0f ? -1.0f : f[2]),
+              rl = atan2f(-r[2], u[2]);
+        if (heading) *heading = hd; /* any of these may be NULL */
+        if (pitch) *pitch = pt;
+        if (roll) *roll = rl;
+        if (model) *model = veh_model(pid, veh);
+        return isfinite(hd) && isfinite(pt) && isfinite(rl) ? 0 : -1;
+    }
 }
 
 int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64_t *veh, int *seat) {
