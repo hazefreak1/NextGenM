@@ -1,18 +1,25 @@
-# NextGenM server – configuration
+# NextGenM server – configuration of a STANDARD server
+# Everyone plays in one world: no scripts, nothing to download.
+# (For scripts and downloads see server-modded.toml / install-modded.sh.)
 # Every field is optional; missing fields use the defaults shown here.
 
-# Address and UDP port. "0.0.0.0" = all IPv4 addresses, "::" = IPv6 (on some systems IPv4 too).
+mode = "standard"
+
+# Address and UDP port. "0.0.0.0" = all IPv4 addresses, "::" = IPv6 and IPv4.
 bind = "0.0.0.0"
 port = 27450
 
 # Shown in the in-game server list.
 name = "NextGenM Server"
-description = "A NextGenM server"
+description = "A NextGenM server"   # at most 255 bytes
+# Logo in the server list: PNG or JPEG, at most 256 KiB (256x256, under 64 KiB
+# recommended). Relative to this file. "" = no logo.
+logo = ""
 
 max_players = 32
 
 # Position updates per second to each player (1–60).
-tick_rate = 20
+tick_rate = 30
 
 # Seconds without a sign of life before a player is removed.
 timeout_secs = 10
@@ -23,3 +30,6 @@ game_version = 0
 
 # Platforms allowed to join: "ps5", "xbox", "pc".
 allowed_platforms = ["ps5", "xbox", "pc"]
+
+# Chat messages a player may send per 10 seconds.
+chat_per_10s = 10

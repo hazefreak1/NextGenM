@@ -1,0 +1,703 @@
+#![allow(clippy::field_reassign_with_default)]
+use super::*;
+use std::fs;
+use std::path::PathBuf;
+
+fn lobby(cfg: Config) -> (Lobby, Instant) {
+    let now = Instant::now();
+    let mut n = 100;
+    (
+        Lobby::with_tokens(
+            cfg,
+            now,
+            Box::new(move || {
+                n += 1;
+                n
+            }),
+        ),
+        now,
+    )
+}
+
+fn addr(port: u16) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, (port % 250) as u8 + 1], port))
+}
+
+fn hello(name: &str, nonce: u32) -> Vec<u8> {
+    Packet::Hello {
+        platform: Platform::Ps5,
+        game_version: 1,
+        client_nonce: nonce,
+        name: name.into(),
+    }
+    .encode()
+    .unwrap()
+}
+
+fn join(l: &mut Lobby, a: SocketAddr, name: &str, now: Instant) -> (u16, u32) {
+    let out = l.handle_datagram(a, &hello(name, 7), now);
+    match &out[0] {
+        (
+            to,
+            Packet::Welcome {
+                player_id,
+                session_token,
+                ..
+            },
+        ) if *to == a => (*player_id, *session_token),
+        other => panic!("expected welcome, got {other:?}"),
+    }
+}
+
+/// Reliable messages for `who` in `out`.
+fn msgs(out: &Outgoing, who: SocketAddr) -> Vec<Message> {
+    out.iter()
+        .filter(|(to, _)| *to == who)
+        .filter_map(|(_, p)| match p {
+            Packet::Rel { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rel(token: u32, seq: u16, message: Message) -> Vec<u8> {
+    Packet::Rel {
+        session_token: token,
+        seq,
+        message,
+    }
+    .encode()
+    .unwrap()
+}
+
+fn chat(token: u32, seq: u16, text: &str) -> Vec<u8> {
+    rel(
+        token,
+        seq,
+        Message::Chat {
+            from: 0,
+            author: String::new(),
+            text: text.into(),
+        },
+    )
+}
+
+struct Dir(PathBuf);
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn tmp(tag: &str) -> Dir {
+    let d = std::env::temp_dir().join(format!("ngm-lobby-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    Dir(d)
+}
+
+#[test]
+fn rejoin_from_new_port_replaces_old_session() {
+    let (mut l, now) = lobby(Config::default());
+    let old: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+    let new: SocketAddr = "10.0.0.5:4001".parse().unwrap();
+    let other: SocketAddr = "10.0.0.6:4000".parse().unwrap();
+    join(&mut l, old, "Benni", now);
+    join(&mut l, other, "Benni", now); // another machine keeps its session
+    let out = l.handle_datagram(new, &hello("Benni", 8), now);
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == new && matches!(p, Packet::Welcome { .. })));
+    assert_eq!(l.players.len(), 2);
+    assert!(!l.players.contains_key(&old));
+    assert!(l.players.contains_key(&new) && l.players.contains_key(&other));
+}
+
+fn state_pkt(token: u32, seq: u32, x: f32) -> Vec<u8> {
+    Packet::State {
+        session_token: token,
+        seq,
+        state: PlayerState {
+            pos: [x, 0.0, 0.0],
+            ..Default::default()
+        },
+    }
+    .encode()
+    .unwrap()
+}
+
+fn snap_for(out: &Outgoing, who: SocketAddr) -> Vec<SnapshotEntry> {
+    out.iter()
+        .filter(|(to, _)| *to == who)
+        .flat_map(|(_, p)| match p {
+            Packet::Snapshot { entries, .. } => entries.clone(),
+            _ => vec![],
+        })
+        .collect()
+}
+
+#[test]
+fn two_players_see_each_other() {
+    let (mut l, now) = lobby(Config::default());
+    let (a, b) = (addr(1), addr(2));
+    let (ida, ta) = join(&mut l, a, "Lucia", now);
+    let (idb, tb) = join(&mut l, b, "Jason", now);
+    assert_ne!(ida, idb);
+    l.handle_datagram(a, &state_pkt(ta, 1, 10.0), now);
+    l.handle_datagram(b, &state_pkt(tb, 1, 20.0), now);
+
+    let out = l.tick(now);
+    let sa = snap_for(&out, a);
+    assert_eq!(sa.len(), 1);
+    assert_eq!((sa[0].player_id, sa[0].state.pos[0]), (idb, 20.0));
+    let sb = snap_for(&out, b);
+    assert_eq!((sb[0].player_id, sb[0].state.pos[0]), (ida, 10.0));
+}
+
+#[test]
+fn snapshots_send_only_changes_between_full_rounds() {
+    let (mut l, now) = lobby(Config::default());
+    let (a, b) = (addr(1), addr(2));
+    let (_, ta) = join(&mut l, a, "Lucia", now);
+    join(&mut l, b, "Jason", now);
+    l.handle_datagram(a, &state_pkt(ta, 1, 10.0), now);
+    assert_eq!(snap_for(&l.tick(now), b).len(), 1);
+    let t1 = now + Duration::from_millis(33);
+    assert_eq!(snap_for(&l.tick(t1), b).len(), 0, "unchanged: nothing sent");
+    l.handle_datagram(a, &state_pkt(ta, 2, 11.0), t1);
+    let t2 = t1 + Duration::from_millis(33);
+    assert_eq!(snap_for(&l.tick(t2), b).len(), 1, "changed: sent");
+    let t3 = now + FULL_SNAPSHOT_INTERVAL + Duration::from_millis(1);
+    assert_eq!(snap_for(&l.tick(t3), b).len(), 1, "full round: sent again");
+}
+
+#[test]
+fn join_broadcasts_roster_and_sends_info_and_manifest() {
+    let (mut l, now) = lobby(Config::default());
+    join(&mut l, addr(1), "A", now);
+    let out = l.handle_datagram(addr(2), &hello("B", 1), now);
+    let rosters: Vec<_> = out
+        .iter()
+        .filter(|(_, p)| matches!(p, Packet::Roster { .. }))
+        .collect();
+    assert_eq!(rosters.len(), 2);
+    for (_, p) in rosters {
+        if let Packet::Roster { entries } = p {
+            assert_eq!(entries.len(), 2);
+        }
+    }
+    let m = msgs(&out, addr(2));
+    assert!(matches!(m[0], Message::ServerInfo { .. }));
+    assert_eq!(
+        m[1],
+        Message::FilesEnd {
+            count: 0,
+            total_size: 0
+        }
+    );
+}
+
+#[test]
+fn duplicate_hello_resends_same_welcome() {
+    let (mut l, now) = lobby(Config::default());
+    let first = join(&mut l, addr(1), "A", now);
+    let again = join(&mut l, addr(1), "A", now);
+    assert_eq!(first, again);
+    assert_eq!(l.player_count(), 1);
+}
+
+#[test]
+fn rejects() {
+    let mut cfg = Config::default();
+    cfg.max_players = 1;
+    cfg.game_version = 5;
+    cfg.allowed_platforms = vec!["ps5".into()];
+    let (mut l, now) = lobby(cfg);
+    let reason = |out: Outgoing| match &out[0].1 {
+        Packet::Reject { reason, .. } => *reason,
+        p => panic!("{p:?}"),
+    };
+    let h = |platform, game_version, name: &str| {
+        Packet::Hello {
+            platform,
+            game_version,
+            client_nonce: 1,
+            name: name.into(),
+        }
+        .encode()
+        .unwrap()
+    };
+    assert_eq!(
+        reason(l.handle_datagram(addr(1), &h(Platform::Ps5, 4, "A"), now)),
+        RejectReason::GameVersionMismatch as u8
+    );
+    assert_eq!(
+        reason(l.handle_datagram(addr(2), &h(Platform::Pc, 5, "A"), now)),
+        RejectReason::PlatformNotAllowed as u8
+    );
+    assert_eq!(
+        reason(l.handle_datagram(addr(3), &h(Platform::Ps5, 5, " "), now)),
+        RejectReason::InvalidName as u8
+    );
+    let ok = h(Platform::Ps5, 5, "A");
+    assert!(matches!(
+        l.handle_datagram(addr(4), &ok, now)[0].1,
+        Packet::Welcome { .. }
+    ));
+    assert_eq!(
+        reason(l.handle_datagram(addr(5), &ok, now)),
+        RejectReason::ServerFull as u8
+    );
+    let mut old = hello("A", 1);
+    old[2] = 0; // other protocol version
+    assert_eq!(
+        reason(l.handle_datagram(addr(6), &old, now)),
+        RejectReason::ProtocolMismatch as u8
+    );
+}
+
+#[test]
+fn ignores_wrong_token_old_seq_and_invalid_state() {
+    let (mut l, now) = lobby(Config::default());
+    let (_, t) = join(&mut l, addr(1), "A", now);
+    l.handle_datagram(addr(1), &state_pkt(t, 5, 1.0), now);
+    l.handle_datagram(addr(1), &state_pkt(t, 4, 2.0), now); // older
+    l.handle_datagram(addr(1), &state_pkt(t ^ 1, 6, 3.0), now); // wrong token
+    l.handle_datagram(addr(2), &state_pkt(t, 7, 4.0), now); // spoofed address
+    l.handle_datagram(addr(1), &state_pkt(t, 8, f32::INFINITY), now); // invalid
+    let p = l.players().next().unwrap();
+    assert_eq!(p.state.unwrap().pos[0], 1.0);
+    assert_eq!(p.last_seq, Some(5));
+}
+
+#[test]
+fn timeout_and_bye_notify_others_reliably() {
+    let (mut l, now) = lobby(Config::default());
+    let (ida, _) = join(&mut l, addr(1), "A", now);
+    let (idb, tb) = join(&mut l, addr(2), "B", now);
+
+    let out = l.handle_datagram(
+        addr(2),
+        &Packet::Bye { session_token: tb }.encode().unwrap(),
+        now,
+    );
+    assert!(msgs(&out, addr(1)).contains(&Message::PlayerLeft {
+        player_id: idb,
+        reason: 0
+    }));
+
+    let later = now + Duration::from_secs(11);
+    l.tick(later);
+    assert_eq!(l.player_count(), 0);
+    // id is free again
+    let (id_again, _) = join(&mut l, addr(3), "C", later);
+    assert_eq!(id_again, ida);
+}
+
+#[test]
+fn reliable_messages_are_repeated_until_acked() {
+    let (mut l, now) = lobby(Config::default());
+    let (_, ta) = join(&mut l, addr(1), "A", now);
+    // ServerInfo (seq 0) and FilesEnd (seq 1) went out with the join
+    let t = now + Duration::from_secs(1);
+    let again = msgs(&l.tick(t), addr(1));
+    assert_eq!(again.len(), 2, "not acknowledged: sent again");
+    let ack = Packet::Ack {
+        session_token: ta,
+        next: 2,
+        mask: 0,
+    }
+    .encode()
+    .unwrap();
+    l.handle_datagram(addr(1), &ack, t);
+    assert!(msgs(&l.tick(t + Duration::from_secs(5)), addr(1)).is_empty());
+}
+
+#[test]
+fn chat_reaches_everyone_with_ack_and_rate_limit() {
+    let mut cfg = Config::default();
+    cfg.chat_per_10s = 2;
+    let (mut l, now) = lobby(cfg);
+    let (ida, ta) = join(&mut l, addr(1), "Lucia", now);
+    join(&mut l, addr(2), "Jason", now);
+    let out = l.handle_datagram(addr(1), &chat(ta, 0, " Hallo! "), now);
+    assert!(out.iter().any(|(to, p)| *to == addr(1)
+        && *p
+            == Packet::Ack {
+                session_token: ta,
+                next: 1,
+                mask: 0
+            }));
+    let expected = Message::Chat {
+        from: ida,
+        author: "Lucia".into(),
+        text: "Hallo!".into(),
+    };
+    assert!(msgs(&out, addr(2)).contains(&expected));
+    assert!(msgs(&out, addr(1)).contains(&expected));
+    // a repeat of the same message is not delivered twice
+    let out = l.handle_datagram(addr(1), &chat(ta, 0, " Hallo! "), now);
+    assert!(!msgs(&out, addr(2)).contains(&expected));
+    l.handle_datagram(addr(1), &chat(ta, 1, "zwei"), now);
+    let out = l.handle_datagram(addr(1), &chat(ta, 2, "drei"), now);
+    assert!(msgs(&out, addr(1))
+        .iter()
+        .any(|m| matches!(m, Message::Notice { text } if text.contains("too fast"))));
+    // commands on a standard server
+    let out = l.handle_datagram(addr(1), &chat(ta, 3, "/car"), now + Duration::from_secs(11));
+    assert!(msgs(&out, addr(1))
+        .iter()
+        .any(|m| matches!(m, Message::Notice { text } if text == "Unknown command /car")));
+}
+
+#[test]
+fn query_and_ping() {
+    let (mut l, now) = lobby(Config::default());
+    let out = l.handle_datagram(addr(1), &Packet::Query { nonce: 9 }.encode().unwrap(), now);
+    assert!(matches!(
+        &out[0].1,
+        Packet::Info {
+            nonce: 9,
+            players: 0,
+            max_players: 32,
+            logo_size: 0,
+            flags: 0,
+            ..
+        }
+    ));
+    let (_, t) = join(&mut l, addr(1), "A", now);
+    let out = l.handle_datagram(
+        addr(1),
+        &Packet::Ping {
+            session_token: t,
+            ping_id: 3,
+        }
+        .encode()
+        .unwrap(),
+        now,
+    );
+    assert_eq!(out[0].1, Packet::Pong { ping_id: 3 });
+}
+
+#[test]
+fn unauthenticated_rate_limit() {
+    let (mut l, now) = lobby(Config::default());
+    let q = Packet::Query { nonce: 1 }.encode().unwrap();
+    let answered = (0..50)
+        .filter(|_| !l.handle_datagram(addr(1), &q, now).is_empty())
+        .count();
+    assert_eq!(answered, UNAUTH_PER_IP_PER_SEC as usize);
+    assert!(!l
+        .handle_datagram(addr(1), &q, now + Duration::from_secs(1))
+        .is_empty());
+}
+
+#[test]
+fn snapshots_are_chunked() {
+    let mut cfg = Config::default();
+    cfg.max_players = 100;
+    let (mut l, now) = lobby(cfg);
+    let mut addrs = vec![];
+    for i in 0..40u16 {
+        let a = SocketAddr::from(([10, 1, (i / 200) as u8, (i % 200) as u8], 1000 + i));
+        let (_, t) = join(&mut l, a, &format!("P{i}"), now);
+        l.handle_datagram(a, &state_pkt(t, 1, i as f32), now);
+        addrs.push(a);
+    }
+    let out = l.tick(now);
+    assert_eq!(snap_for(&out, addrs[0]).len(), 39);
+    for (_, p) in &out {
+        assert!(p.encode().is_ok());
+    }
+}
+
+#[test]
+fn shutdown_kicks_all() {
+    let (mut l, now) = lobby(Config::default());
+    join(&mut l, addr(1), "A", now);
+    let out = l.shutdown();
+    assert!(matches!(out[0].1, Packet::Kick { reason: 3, .. }));
+    assert_eq!(l.player_count(), 0);
+}
+
+fn png(len: usize) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+    v.extend((0..len).map(|i| (i % 251) as u8));
+    v
+}
+
+fn fetch(token: u32, file_id: u32, offset: u32, count: u8, padding: usize) -> Vec<u8> {
+    Packet::Fetch {
+        session_token: token,
+        file_id,
+        offset,
+        count,
+        padding,
+    }
+    .encode()
+    .unwrap()
+}
+
+fn chunks(out: &Outgoing) -> Vec<(u32, u32, u32, usize)> {
+    out.iter()
+        .filter_map(|(_, p)| match p {
+            Packet::Chunk {
+                file_id,
+                offset,
+                total,
+                data,
+            } => Some((*file_id, *offset, *total, data.len())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn logo_in_server_list_without_amplification() {
+    let d = tmp("logo");
+    let logo = png(3000);
+    fs::write(d.0.join("logo.png"), &logo).unwrap();
+    let mut cfg = Config::default();
+    cfg.base_dir = d.0.clone();
+    cfg.logo = "logo.png".into();
+    cfg.description = "Beschreibung".into();
+    let (mut l, now) = lobby(cfg);
+    let out = l.handle_datagram(addr(1), &Packet::Query { nonce: 1 }.encode().unwrap(), now);
+    let Packet::Info {
+        logo_size,
+        logo_sha256,
+        description,
+        ..
+    } = &out[0].1
+    else {
+        panic!()
+    };
+    assert_eq!(*logo_size as usize, logo.len());
+    assert_eq!(*logo_sha256, sha256(&logo));
+    assert_eq!(description, "Beschreibung");
+
+    // unpadded, several chunks or other files: no answer
+    assert!(l
+        .handle_datagram(addr(1), &fetch(0, 0, 0, 1, 0), now)
+        .is_empty());
+    assert!(l
+        .handle_datagram(addr(1), &fetch(0, 0, 0, 2, 1100), now)
+        .is_empty());
+    assert!(l
+        .handle_datagram(addr(1), &fetch(0, 1, 0, 1, 1100), now)
+        .is_empty());
+    let req = fetch(0, 0, 2048, 1, UNAUTH_FETCH_MIN_LEN);
+    let out = l.handle_datagram(addr(1), &req, now);
+    assert_eq!(
+        chunks(&out),
+        [(0, 2048, logo.len() as u32, logo.len() - 2048)]
+    );
+    assert!(out[0].1.encode().unwrap().len() <= req.len());
+    // past the end: nothing
+    assert!(l
+        .handle_datagram(addr(1), &fetch(0, 0, 4096, 1, 1100), now)
+        .is_empty());
+}
+
+fn modded(dir: &Path) -> Config {
+    let res = dir.join("resources").join("hello");
+    fs::create_dir_all(res.join("data")).unwrap();
+    fs::write(
+        res.join("fxmanifest.lua"),
+        "fx_version 'cerulean'\nserver_script 'server.lua'\nfiles { 'data/*' }\n",
+    )
+    .unwrap();
+    fs::write(res.join("data").join("big.bin"), vec![7u8; 40_000]).unwrap();
+    fs::write(
+        res.join("server.lua"),
+        r#"
+        AddEventHandler('playerJoining', function(name)
+            SendNotice(source, 'Welcome ' .. name)
+            TriggerClientEvent('hello:spawned', source, 1, 'two')
+        end)
+        AddEventHandler('playerDropped', function(reason)
+            SendChatMessage(-1, 'Server', GetPlayerName(source) .. ' left: ' .. reason)
+        end)
+        AddEventHandler('chatMessage', function(author, text)
+            if text == 'secret' then CancelEvent() end
+        end)
+        RegisterCommand('kickme', function(src) DropPlayer(src, 'bye') end)
+        RegisterCommand('model', function(src) SetPlayerModel(src, '0x1234') end)
+        RegisterNetEvent('hello:ping', function(n) TriggerClientEvent('hello:pong', source, n + 1) end)
+        "#,
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.mode = ServerMode::Modded;
+    cfg.base_dir = dir.to_path_buf();
+    cfg.download_rate_kb = 64; // ~2 KiB per tick at 30 Hz
+    cfg
+}
+
+use std::path::Path;
+
+#[test]
+fn modded_server_scripts_and_downloads() {
+    let d = tmp("modded");
+    let (mut l, now) = lobby(modded(&d.0));
+    assert_eq!(l.mode(), ServerMode::Modded);
+    assert_eq!(l.files().len(), 1);
+    let out = l.handle_datagram(addr(9), &Packet::Query { nonce: 1 }.encode().unwrap(), now);
+    assert!(matches!(
+        out[0].1,
+        Packet::Info {
+            resource_files: 1,
+            download_size: 40_000,
+            flags: SERVER_FLAG_MODDED,
+            ..
+        }
+    ));
+
+    let out = l.handle_datagram(addr(1), &hello("Lucia", 1), now);
+    let Packet::Welcome {
+        player_id: id,
+        session_token: t,
+        ..
+    } = out[0].1
+    else {
+        panic!()
+    };
+    let m = msgs(&out, addr(1));
+    let Message::FileEntry {
+        file_id,
+        size,
+        sha256: sha,
+        resource,
+        path,
+        ..
+    } = &m[1]
+    else {
+        panic!("{m:?}")
+    };
+    assert_eq!(
+        (resource.as_str(), path.as_str(), *size),
+        ("hello", "data/big.bin", 40_000)
+    );
+    assert_eq!(*sha, sha256(&[7u8; 40_000]));
+    assert_eq!(
+        m[2],
+        Message::FilesEnd {
+            count: 1,
+            total_size: 40_000
+        }
+    );
+
+    // download: limited by the per-player budget, refilled every tick
+    let out = l.handle_datagram(addr(1), &fetch(t, *file_id, 0, 16, 0), now);
+    let first = chunks(&out);
+    assert_eq!(first.len(), 16, "a first burst of 16 KiB");
+    let mut got = first.iter().map(|c| c.3).sum::<usize>();
+    let out = l.handle_datagram(addr(1), &fetch(t, *file_id, got as u32, 16, 0), now);
+    assert!(
+        chunks(&out).is_empty(),
+        "budget used up until the next tick"
+    );
+    let mut tnow = now;
+    for _ in 0..400 {
+        if got >= 40_000 {
+            break;
+        }
+        tnow += Duration::from_millis(33);
+        l.tick(tnow);
+        let out = l.handle_datagram(addr(1), &fetch(t, *file_id, got as u32, 16, 0), tnow);
+        got += chunks(&out).iter().map(|c| c.3).sum::<usize>();
+    }
+    assert_eq!(got, 40_000);
+
+    // ready: playerJoining runs
+    let out = l.handle_datagram(
+        addr(1),
+        &rel(t, 0, Message::FilesReady { ok: 1, failed: 0 }),
+        tnow,
+    );
+    let m = msgs(&out, addr(1));
+    assert!(
+        m.contains(&Message::Notice {
+            text: "Welcome Lucia".into()
+        }),
+        "{m:?}"
+    );
+    assert!(m.iter().any(|m| matches!(m, Message::Event { name, args }
+        if name == "hello:spawned" && decode_args(args).unwrap() == [Value::Int(1), Value::Str("two".into())])));
+
+    // client event to a registered net event, and an unregistered one
+    let ev = |seq, name: &str| {
+        rel(
+            t,
+            seq,
+            Message::Event {
+                name: name.into(),
+                args: encode_args(&[Value::Int(41)]).unwrap(),
+            },
+        )
+    };
+    let out = l.handle_datagram(addr(1), &ev(1, "hello:ping"), tnow);
+    assert!(msgs(&out, addr(1))
+        .iter()
+        .any(|m| matches!(m, Message::Event { name, args }
+        if name == "hello:pong" && decode_args(args).unwrap() == [Value::Int(42)])));
+    let out = l.handle_datagram(addr(1), &ev(2, "playerJoining"), tnow);
+    assert!(msgs(&out, addr(1)).is_empty(), "not a net event");
+
+    // chat: cancelled by a script
+    let (_, tb) = join(&mut l, addr(2), "Jason", tnow);
+    let out = l.handle_datagram(addr(1), &chat(t, 3, "secret"), tnow);
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .all(|m| !matches!(m, Message::Chat { .. })));
+    let out = l.handle_datagram(addr(1), &chat(t, 4, "public"), tnow);
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .any(|m| matches!(m, Message::Chat { text, from, .. } if text == "public" && *from == id)));
+
+    // command → model in the roster
+    let out = l.handle_datagram(addr(1), &chat(t, 5, "/model"), tnow);
+    assert!(out.iter().any(|(_, p)| matches!(p, Packet::Roster { entries } if entries.iter().any(|e| e.player_id == id && e.model == 0x1234))));
+
+    // command → drop → playerDropped still knows the name
+    let out = l.handle_datagram(addr(1), &chat(t, 6, "/kickme"), tnow);
+    assert!(out
+        .iter()
+        .any(|(to, p)| *to == addr(1) && matches!(p, Packet::Kick { reason: 2, .. })));
+    assert_eq!(l.player_count(), 1);
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .any(|m| matches!(m, Message::Chat { text, .. } if text == "Lucia left: Kicked")));
+    let _ = tb;
+
+    // console
+    let (_, reply) = l.console("resources", tnow);
+    assert!(reply.contains("hello"));
+    let (out, reply) = l.console("restart hello", tnow);
+    assert!(reply.ends_with("ok"), "{reply}");
+    let m = msgs(&out, addr(2));
+    assert!(
+        m.iter()
+            .any(|m| matches!(m, Message::FileEntry { file_id: f, .. } if *f != *file_id)),
+        "new ids after a restart"
+    );
+    let (out, _) = l.console("say Hallo", tnow);
+    assert!(msgs(&out, addr(2))
+        .iter()
+        .any(|m| matches!(m, Message::Chat { from: 0, text, .. } if text == "Hallo")));
+    assert!(l.console("unknowncmd", tnow).1.contains("unknown"));
+}
+
+#[test]
+fn standard_server_ignores_resources() {
+    let d = tmp("standard");
+    let mut cfg = modded(&d.0);
+    cfg.mode = ServerMode::Standard;
+    let (mut l, now) = lobby(cfg);
+    assert!(l.files().is_empty());
+    let out = l.handle_datagram(addr(1), &hello("A", 1), now);
+    assert!(msgs(&out, addr(1)).contains(&Message::FilesEnd {
+        count: 0,
+        total_size: 0
+    }));
+    assert!(l.console("restart hello", now).1.contains("standard"));
+}

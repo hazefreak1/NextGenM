@@ -1,12 +1,26 @@
-//! NextGenM network protocol, version 2. See `docs/PROTOCOL.md`.
+//! NextGenM network protocol, version 3. See `docs/PROTOCOL.md`.
 //!
 //! The C client (`client/core/src/ngm_protocol.c`) implements the same format;
 //! CI tests both against each other.
+//!
+//! Two kinds of traffic share one UDP socket:
+//! - **unreliable** packets that are sent again and again anyway (STATE,
+//!   SNAPSHOT, ROSTER, PING), where only the newest one matters;
+//! - **reliable** messages (`Packet::Rel` + `Packet::Ack`): chat, script
+//!   events, players leaving, the resource manifest. They are numbered,
+//!   acknowledged, sent again until acknowledged and delivered in order
+//!   (see [`reliable`]).
+//!
+//! Files (server logo, resource files) are pulled by the client in 1 KiB
+//! chunks with `Fetch`/`Chunk`.
+
+pub mod reliable;
+pub mod value;
 
 use std::fmt;
 
 pub const MAGIC: [u8; 2] = *b"NG";
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 pub const DEFAULT_PORT: u16 = 27450;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_PACKET: usize = 1200;
@@ -15,6 +29,24 @@ pub const MAX_SNAPSHOT_ENTRIES: usize = 22;
 pub const MAX_ROSTER_ENTRIES: usize = 16;
 pub const MAX_COORD: f32 = 100_000.0;
 pub const MAX_SPEED: f32 = 1_000.0;
+/// Bytes of file data in one `Chunk`.
+pub const CHUNK_SIZE: usize = 1024;
+/// At most this many chunks per `Fetch`.
+pub const MAX_FETCH_COUNT: u8 = 16;
+/// A `Fetch` without a session (only the logo, file id 0) must be at least
+/// this long, so the server is never an amplifier: the answer is not bigger
+/// than the question.
+pub const UNAUTH_FETCH_MIN_LEN: usize = 1100;
+/// File id of the server logo.
+pub const LOGO_FILE_ID: u32 = 0;
+/// Largest payload of one reliable message.
+pub const MAX_MESSAGE_LEN: usize = 1180;
+/// Largest event argument block (encoded [`value::Value`]s).
+pub const MAX_EVENT_ARGS: usize = 900;
+pub const SHA256_LEN: usize = 32;
+/// INFO flag: a "modded" server (scripts, resource downloads). Without it the
+/// server is a "standard" server: everyone in one world, nothing to download.
+pub const SERVER_FLAG_MODDED: u8 = 0x01;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,7 +160,58 @@ pub struct SnapshotEntry {
 pub struct RosterEntry {
     pub player_id: u16,
     pub platform: Platform,
+    /// Character model key chosen by a server script (0 = the client's default).
+    pub model: u64,
     pub name: String,
+}
+
+/// A reliable message (inside `Packet::Rel`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    /// S→C: a player left (was an unreliable packet before v3).
+    PlayerLeft { player_id: u16, reason: u8 },
+    /// Both ways. C→S: `from` and `author` are ignored (send 0 and "").
+    /// S→C: `from` = sender's player id, 0 = the server.
+    Chat {
+        from: u16,
+        author: String,
+        text: String,
+    },
+    /// Both ways: a named script event with encoded arguments
+    /// (`value::encode_args`). C→S events reach only handlers of events a
+    /// script registered with `RegisterNetEvent`.
+    Event { name: String, args: Vec<u8> },
+    /// S→C, right after joining: what the server list also shows.
+    ServerInfo {
+        description: String,
+        logo_size: u32,
+        logo_sha256: [u8; SHA256_LEN],
+    },
+    /// S→C: one file the client should have (resource manifest).
+    FileEntry {
+        file_id: u32,
+        size: u32,
+        sha256: [u8; SHA256_LEN],
+        resource: String,
+        path: String,
+    },
+    /// S→C: the manifest is complete.
+    FilesEnd { count: u16, total_size: u32 },
+    /// C→S: all files of the manifest are there (or failed).
+    FilesReady { ok: u16, failed: u16 },
+    /// S→C: short on-screen text.
+    Notice { text: String },
+}
+
+pub mod msg_kind {
+    pub const PLAYER_LEFT: u8 = 0x01;
+    pub const CHAT: u8 = 0x02;
+    pub const EVENT: u8 = 0x03;
+    pub const SERVER_INFO: u8 = 0x04;
+    pub const FILE_ENTRY: u8 = 0x05;
+    pub const FILES_END: u8 = 0x06;
+    pub const FILES_READY: u8 = 0x07;
+    pub const NOTICE: u8 = 0x08;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,10 +247,6 @@ pub enum Packet {
     Roster {
         entries: Vec<RosterEntry>,
     },
-    PlayerLeft {
-        player_id: u16,
-        reason: u8,
-    },
     Ping {
         session_token: u32,
         ping_id: u32,
@@ -193,6 +272,44 @@ pub enum Packet {
         platform_mask: u8,
         name: String,
         description: String,
+        /// 0 = no logo.
+        logo_size: u32,
+        logo_sha256: [u8; SHA256_LEN],
+        /// Files a client downloads on joining, and their total size.
+        resource_files: u16,
+        download_size: u32,
+        /// `SERVER_FLAG_*` bits.
+        flags: u8,
+    },
+    /// C→S: send `count` chunks of file `file_id` from `offset`. Without a
+    /// session (`session_token` 0) only the logo, one chunk, and the packet
+    /// must be padded to `UNAUTH_FETCH_MIN_LEN`.
+    Fetch {
+        session_token: u32,
+        file_id: u32,
+        offset: u32,
+        count: u8,
+        padding: usize,
+    },
+    /// S→C: file data.
+    Chunk {
+        file_id: u32,
+        offset: u32,
+        total: u32,
+        data: Vec<u8>,
+    },
+    /// Both ways: reliable message number `seq` (wrapping).
+    Rel {
+        session_token: u32,
+        seq: u16,
+        message: Message,
+    },
+    /// Both ways: every message before `next` has arrived; bit i of `mask`
+    /// means `next + 1 + i` has arrived too.
+    Ack {
+        session_token: u32,
+        next: u16,
+        mask: u32,
     },
 }
 
@@ -203,13 +320,16 @@ pub mod kind {
     pub const STATE: u8 = 0x10;
     pub const SNAPSHOT: u8 = 0x11;
     pub const ROSTER: u8 = 0x12;
-    pub const PLAYER_LEFT: u8 = 0x13;
     pub const PING: u8 = 0x20;
     pub const PONG: u8 = 0x21;
     pub const BYE: u8 = 0x30;
     pub const KICK: u8 = 0x31;
     pub const QUERY: u8 = 0x40;
     pub const INFO: u8 = 0x41;
+    pub const FETCH: u8 = 0x42;
+    pub const CHUNK: u8 = 0x43;
+    pub const REL: u8 = 0x50;
+    pub const ACK: u8 = 0x51;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +342,7 @@ pub enum DecodeError {
     BadString,
     TooManyEntries,
     TrailingBytes,
+    BadValue,
 }
 
 impl fmt::Display for DecodeError {
@@ -249,19 +370,19 @@ impl std::error::Error for EncodeError {}
 
 // ---------------------------------------------------------------- encoding
 
-struct Writer(Vec<u8>);
+pub(crate) struct Writer(pub(crate) Vec<u8>);
 
 impl Writer {
-    fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
-    fn u16(&mut self, v: u16) {
+    pub(crate) fn u16(&mut self, v: u16) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn f32(&mut self, v: f32) {
@@ -271,6 +392,13 @@ impl Writer {
         let len = u8::try_from(s.len()).map_err(|_| EncodeError::StringTooLong)?;
         self.u8(len);
         self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+    /// u16 length + bytes.
+    fn blob(&mut self, b: &[u8]) -> Result<(), EncodeError> {
+        let len = u16::try_from(b.len()).map_err(|_| EncodeError::TooLarge)?;
+        self.u16(len);
+        self.0.extend_from_slice(b);
         Ok(())
     }
     fn state(&mut self, s: &PlayerState) {
@@ -290,6 +418,139 @@ impl Writer {
     }
 }
 
+impl Message {
+    pub fn kind(&self) -> u8 {
+        match self {
+            Message::PlayerLeft { .. } => msg_kind::PLAYER_LEFT,
+            Message::Chat { .. } => msg_kind::CHAT,
+            Message::Event { .. } => msg_kind::EVENT,
+            Message::ServerInfo { .. } => msg_kind::SERVER_INFO,
+            Message::FileEntry { .. } => msg_kind::FILE_ENTRY,
+            Message::FilesEnd { .. } => msg_kind::FILES_END,
+            Message::FilesReady { .. } => msg_kind::FILES_READY,
+            Message::Notice { .. } => msg_kind::NOTICE,
+        }
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        w.u8(self.kind());
+        match self {
+            Message::PlayerLeft { player_id, reason } => {
+                w.u16(*player_id);
+                w.u8(*reason);
+            }
+            Message::Chat { from, author, text } => {
+                w.u16(*from);
+                w.str(author)?;
+                w.str(text)?;
+            }
+            Message::Event { name, args } => {
+                if args.len() > MAX_EVENT_ARGS {
+                    return Err(EncodeError::TooLarge);
+                }
+                w.str(name)?;
+                w.blob(args)?;
+            }
+            Message::ServerInfo {
+                description,
+                logo_size,
+                logo_sha256,
+            } => {
+                w.str(description)?;
+                w.u32(*logo_size);
+                w.0.extend_from_slice(logo_sha256);
+            }
+            Message::FileEntry {
+                file_id,
+                size,
+                sha256,
+                resource,
+                path,
+            } => {
+                w.u32(*file_id);
+                w.u32(*size);
+                w.0.extend_from_slice(sha256);
+                w.str(resource)?;
+                w.str(path)?;
+            }
+            Message::FilesEnd { count, total_size } => {
+                w.u16(*count);
+                w.u32(*total_size);
+            }
+            Message::FilesReady { ok, failed } => {
+                w.u16(*ok);
+                w.u16(*failed);
+            }
+            Message::Notice { text } => w.str(text)?,
+        }
+        Ok(())
+    }
+
+    /// Encodes the message alone (kind byte + body).
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer(Vec::with_capacity(32));
+        self.write(&mut w)?;
+        if w.0.len() > MAX_MESSAGE_LEN {
+            return Err(EncodeError::TooLarge);
+        }
+        Ok(w.0)
+    }
+
+    fn read(r: &mut Reader) -> Result<Message, DecodeError> {
+        Ok(match r.u8()? {
+            msg_kind::PLAYER_LEFT => Message::PlayerLeft {
+                player_id: r.u16()?,
+                reason: r.u8()?,
+            },
+            msg_kind::CHAT => Message::Chat {
+                from: r.u16()?,
+                author: r.str()?,
+                text: r.str()?,
+            },
+            msg_kind::EVENT => {
+                let name = r.str()?;
+                let args = r.blob()?;
+                if args.len() > MAX_EVENT_ARGS {
+                    return Err(DecodeError::TooManyEntries);
+                }
+                Message::Event { name, args }
+            }
+            msg_kind::SERVER_INFO => Message::ServerInfo {
+                description: r.str()?,
+                logo_size: r.u32()?,
+                logo_sha256: r.sha()?,
+            },
+            msg_kind::FILE_ENTRY => Message::FileEntry {
+                file_id: r.u32()?,
+                size: r.u32()?,
+                sha256: r.sha()?,
+                resource: r.str()?,
+                path: r.str()?,
+            },
+            msg_kind::FILES_END => Message::FilesEnd {
+                count: r.u16()?,
+                total_size: r.u32()?,
+            },
+            msg_kind::FILES_READY => Message::FilesReady {
+                ok: r.u16()?,
+                failed: r.u16()?,
+            },
+            msg_kind::NOTICE => Message::Notice { text: r.str()? },
+            other => return Err(DecodeError::UnknownType(other)),
+        })
+    }
+
+    /// Decodes a message encoded with [`Message::encode`].
+    pub fn decode(buf: &[u8]) -> Result<Message, DecodeError> {
+        let mut r = Reader { buf, pos: 0 };
+        let m = Message::read(&mut r)?;
+        if r.pos != buf.len() {
+            return Err(DecodeError::TrailingBytes);
+        }
+        Ok(m)
+    }
+}
+
 impl Packet {
     pub fn kind(&self) -> u8 {
         match self {
@@ -299,13 +560,16 @@ impl Packet {
             Packet::State { .. } => kind::STATE,
             Packet::Snapshot { .. } => kind::SNAPSHOT,
             Packet::Roster { .. } => kind::ROSTER,
-            Packet::PlayerLeft { .. } => kind::PLAYER_LEFT,
             Packet::Ping { .. } => kind::PING,
             Packet::Pong { .. } => kind::PONG,
             Packet::Bye { .. } => kind::BYE,
             Packet::Kick { .. } => kind::KICK,
             Packet::Query { .. } => kind::QUERY,
             Packet::Info { .. } => kind::INFO,
+            Packet::Fetch { .. } => kind::FETCH,
+            Packet::Chunk { .. } => kind::CHUNK,
+            Packet::Rel { .. } => kind::REL,
+            Packet::Ack { .. } => kind::ACK,
         }
     }
 
@@ -381,12 +645,9 @@ impl Packet {
                 for e in entries {
                     w.u16(e.player_id);
                     w.u8(e.platform as u8);
+                    w.u64(e.model);
                     w.str(&e.name)?;
                 }
-            }
-            Packet::PlayerLeft { player_id, reason } => {
-                w.u16(*player_id);
-                w.u8(*reason);
             }
             Packet::Ping {
                 session_token,
@@ -410,6 +671,11 @@ impl Packet {
                 platform_mask,
                 name,
                 description,
+                logo_size,
+                logo_sha256,
+                resource_files,
+                download_size,
+                flags,
             } => {
                 w.u32(*nonce);
                 w.u16(*players);
@@ -418,6 +684,56 @@ impl Packet {
                 w.u8(*platform_mask);
                 w.str(name)?;
                 w.str(description)?;
+                w.u32(*logo_size);
+                w.0.extend_from_slice(logo_sha256);
+                w.u16(*resource_files);
+                w.u32(*download_size);
+                w.u8(*flags);
+            }
+            Packet::Fetch {
+                session_token,
+                file_id,
+                offset,
+                count,
+                padding,
+            } => {
+                w.u32(*session_token);
+                w.u32(*file_id);
+                w.u32(*offset);
+                w.u8(*count);
+                w.0.resize(w.0.len() + *padding, 0);
+            }
+            Packet::Chunk {
+                file_id,
+                offset,
+                total,
+                data,
+            } => {
+                if data.len() > CHUNK_SIZE {
+                    return Err(EncodeError::TooLarge);
+                }
+                w.u32(*file_id);
+                w.u32(*offset);
+                w.u32(*total);
+                w.blob(data)?;
+            }
+            Packet::Rel {
+                session_token,
+                seq,
+                message,
+            } => {
+                w.u32(*session_token);
+                w.u16(*seq);
+                message.write(&mut w)?;
+            }
+            Packet::Ack {
+                session_token,
+                next,
+                mask,
+            } => {
+                w.u32(*session_token);
+                w.u16(*next);
+                w.u32(*mask);
             }
         }
         if w.0.len() > MAX_PACKET {
@@ -494,15 +810,12 @@ impl Packet {
                     entries.push(RosterEntry {
                         player_id: r.u16()?,
                         platform: Platform::from_u8(r.u8()?),
+                        model: r.u64()?,
                         name: r.str()?,
                     });
                 }
                 Packet::Roster { entries }
             }
-            kind::PLAYER_LEFT => Packet::PlayerLeft {
-                player_id: r.u16()?,
-                reason: r.u8()?,
-            },
             kind::PING => Packet::Ping {
                 session_token: r.u32()?,
                 ping_id: r.u32()?,
@@ -524,6 +837,51 @@ impl Packet {
                 platform_mask: r.u8()?,
                 name: r.str()?,
                 description: r.str()?,
+                logo_size: r.u32()?,
+                logo_sha256: r.sha()?,
+                resource_files: r.u16()?,
+                download_size: r.u32()?,
+                flags: r.u8()?,
+            },
+            kind::FETCH => {
+                let session_token = r.u32()?;
+                let file_id = r.u32()?;
+                let offset = r.u32()?;
+                let count = r.u8()?;
+                let padding = buf.len() - r.pos;
+                r.pos = buf.len(); // the rest is padding
+                Packet::Fetch {
+                    session_token,
+                    file_id,
+                    offset,
+                    count,
+                    padding,
+                }
+            }
+            kind::CHUNK => {
+                let file_id = r.u32()?;
+                let offset = r.u32()?;
+                let total = r.u32()?;
+                let data = r.blob()?;
+                if data.len() > CHUNK_SIZE {
+                    return Err(DecodeError::TooManyEntries);
+                }
+                Packet::Chunk {
+                    file_id,
+                    offset,
+                    total,
+                    data,
+                }
+            }
+            kind::REL => Packet::Rel {
+                session_token: r.u32()?,
+                seq: r.u16()?,
+                message: Message::read(&mut r)?,
+            },
+            kind::ACK => Packet::Ack {
+                session_token: r.u32()?,
+                next: r.u16()?,
+                mask: r.u32()?,
             },
             other => return Err(DecodeError::UnknownType(other)),
         };
@@ -536,28 +894,28 @@ impl Packet {
 
 // ---------------------------------------------------------------- decoding
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+pub(crate) struct Reader<'a> {
+    pub(crate) buf: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
         let end = self.pos.checked_add(n).ok_or(DecodeError::TooShort)?;
         let s = self.buf.get(self.pos..end).ok_or(DecodeError::TooShort)?;
         self.pos = end;
         Ok(s)
     }
-    fn u8(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn u8(&mut self) -> Result<u8, DecodeError> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16, DecodeError> {
+    pub(crate) fn u16(&mut self) -> Result<u16, DecodeError> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
-    fn u32(&mut self) -> Result<u32, DecodeError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u64(&mut self) -> Result<u64, DecodeError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, DecodeError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn f32(&mut self) -> Result<f32, DecodeError> {
@@ -566,7 +924,17 @@ impl Reader<'_> {
     fn str(&mut self) -> Result<String, DecodeError> {
         let n = self.u8()? as usize;
         let b = self.take(n)?;
+        if b.contains(&0) {
+            return Err(DecodeError::BadString);
+        }
         String::from_utf8(b.to_vec()).map_err(|_| DecodeError::BadString)
+    }
+    fn blob(&mut self) -> Result<Vec<u8>, DecodeError> {
+        let n = self.u16()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn sha(&mut self) -> Result<[u8; SHA256_LEN], DecodeError> {
+        Ok(self.take(SHA256_LEN)?.try_into().unwrap())
     }
     fn state(&mut self) -> Result<PlayerState, DecodeError> {
         Ok(PlayerState {
@@ -591,238 +959,27 @@ pub fn is_valid_name(name: &str) -> bool {
         && !name.trim().is_empty()
 }
 
+/// Chat text: 1..=255 bytes, no control characters.
+pub fn is_valid_chat(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= 255 && !text.chars().any(char::is_control)
+}
+
+/// Cuts `s` to at most `max` bytes at a character boundary.
+pub fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Wrapping "a is newer than b" for u32 sequence numbers.
 pub fn seq_newer(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < u32::MAX / 2
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn st(x: f32) -> PlayerState {
-        PlayerState {
-            pos: [x, 2.0, 3.0],
-            heading: 1.5,
-            vel: [0.1, 0.2, 0.3],
-            flags: 3,
-            vehicle_model: 0x1A57_DBC3_7E9F_7092,
-            vehicle_owner: 7,
-            seat: -1,
-            pitch: 0.25,
-            roll: -0.5,
-        }
-    }
-
-    fn all_packets() -> Vec<Packet> {
-        vec![
-            Packet::Hello {
-                platform: Platform::Ps5,
-                game_version: 7,
-                client_nonce: 42,
-                name: "Lucia".into(),
-            },
-            Packet::Welcome {
-                client_nonce: 42,
-                player_id: 3,
-                session_token: 0xDEADBEEF,
-                tick_rate: 20,
-                max_players: 32,
-                server_name: "Test".into(),
-            },
-            Packet::Reject {
-                client_nonce: 1,
-                reason: RejectReason::ServerFull as u8,
-                message: "voll".into(),
-            },
-            Packet::State {
-                session_token: 9,
-                seq: 10,
-                state: st(1.0),
-            },
-            Packet::Snapshot {
-                server_tick: 5,
-                entries: vec![
-                    SnapshotEntry {
-                        player_id: 1,
-                        state: st(4.0),
-                    },
-                    SnapshotEntry {
-                        player_id: 2,
-                        state: st(5.0),
-                    },
-                ],
-            },
-            Packet::Roster {
-                entries: vec![RosterEntry {
-                    player_id: 1,
-                    platform: Platform::Pc,
-                    name: "Jason".into(),
-                }],
-            },
-            Packet::PlayerLeft {
-                player_id: 1,
-                reason: LeaveReason::Timeout as u8,
-            },
-            Packet::Ping {
-                session_token: 1,
-                ping_id: 2,
-            },
-            Packet::Pong { ping_id: 2 },
-            Packet::Bye { session_token: 1 },
-            Packet::Kick {
-                reason: 3,
-                message: "bye".into(),
-            },
-            Packet::Query { nonce: 77 },
-            Packet::Info {
-                nonce: 77,
-                players: 1,
-                max_players: 32,
-                game_version: 0,
-                platform_mask: 0b1110,
-                name: "Srv".into(),
-                description: "Desc äöü".into(),
-            },
-        ]
-    }
-
-    #[test]
-    fn roundtrip_all() {
-        for p in all_packets() {
-            let bytes = p.encode().unwrap();
-            assert_eq!(Packet::decode(&bytes).unwrap(), p, "{p:?}");
-        }
-    }
-
-    #[test]
-    fn truncated_packets_fail_cleanly() {
-        for p in all_packets() {
-            let bytes = p.encode().unwrap();
-            for len in 0..bytes.len() {
-                assert!(Packet::decode(&bytes[..len]).is_err(), "{p:?} len {len}");
-            }
-        }
-    }
-
-    #[test]
-    fn rejects_trailing_bad_magic_and_version() {
-        let mut b = Packet::Query { nonce: 1 }.encode().unwrap();
-        b.push(0);
-        assert_eq!(Packet::decode(&b), Err(DecodeError::TrailingBytes));
-        assert_eq!(
-            Packet::decode(b"XX\x01\x40\0\0\0\0"),
-            Err(DecodeError::BadMagic)
-        );
-        assert_eq!(
-            Packet::decode(b"NG\x09\x40\0\0\0\0"),
-            Err(DecodeError::VersionMismatch(9))
-        );
-        assert_eq!(
-            Packet::decode(b"NG\x02\x99"),
-            Err(DecodeError::UnknownType(0x99))
-        );
-    }
-
-    #[test]
-    fn wire_layout_is_stable() {
-        // Fixed bytes shared with the C test (client/core/tests) – changes here are protocol changes.
-        let b = Packet::Hello {
-            platform: Platform::Ps5,
-            game_version: 0x01020304,
-            client_nonce: 0xAABBCCDD,
-            name: "ab".into(),
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(
-            b,
-            [b'N', b'G', 2, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
-        );
-        let s = Packet::State {
-            session_token: 1,
-            seq: 2,
-            state: st(1.0),
-        }
-        .encode()
-        .unwrap();
-        assert_eq!(s.len(), HEADER_LEN + 8 + PlayerState::WIRE_LEN);
-        // Vehicle block (same bytes in the C test): model, owner, seat, pitch, roll.
-        assert_eq!(
-            s[s.len() - 19..],
-            [
-                0x92, 0x70, 0x9F, 0x7E, 0xC3, 0xDB, 0x57, 0x1A, 7, 0, 0xFF, 0x00, 0x00, 0x80, 0x3E,
-                0x00, 0x00, 0x00, 0xBF
-            ]
-        );
-    }
-
-    #[test]
-    fn limits() {
-        let entries = vec![
-            SnapshotEntry {
-                player_id: 0,
-                state: st(0.0)
-            };
-            MAX_SNAPSHOT_ENTRIES
-        ];
-        let full = Packet::Snapshot {
-            server_tick: 0,
-            entries,
-        }
-        .encode()
-        .unwrap();
-        assert!(full.len() <= MAX_PACKET);
-        let too_many = vec![
-            SnapshotEntry {
-                player_id: 0,
-                state: st(0.0)
-            };
-            MAX_SNAPSHOT_ENTRIES + 1
-        ];
-        assert_eq!(
-            Packet::Snapshot {
-                server_tick: 0,
-                entries: too_many
-            }
-            .encode(),
-            Err(EncodeError::TooManyEntries)
-        );
-        let long = "x".repeat(MAX_NAME_LEN);
-        let roster = vec![
-            RosterEntry {
-                player_id: 0,
-                platform: Platform::Pc,
-                name: long
-            };
-            MAX_ROSTER_ENTRIES
-        ];
-        assert!(Packet::Roster { entries: roster }.encode().unwrap().len() <= MAX_PACKET);
-        assert_eq!(
-            Packet::Kick {
-                reason: 0,
-                message: "x".repeat(300)
-            }
-            .encode(),
-            Err(EncodeError::StringTooLong)
-        );
-    }
-
-    #[test]
-    fn validation_helpers() {
-        assert!(is_valid_name("Lucia"));
-        assert!(!is_valid_name(""));
-        assert!(!is_valid_name("   "));
-        assert!(!is_valid_name("a\nb"));
-        assert!(!is_valid_name(&"x".repeat(33)));
-        assert!(st(1.0).is_valid());
-        assert!(!st(f32::NAN).is_valid());
-        assert!(!st(200_000.0).is_valid());
-        assert!(seq_newer(2, 1));
-        assert!(!seq_newer(1, 1));
-        assert!(!seq_newer(1, 2));
-        assert!(seq_newer(0, u32::MAX));
-        assert_eq!(Platform::from_name("PS5"), Some(Platform::Ps5));
-        assert_eq!(Platform::Pc.mask_bit(), 0b1000);
-    }
-}
+mod tests;

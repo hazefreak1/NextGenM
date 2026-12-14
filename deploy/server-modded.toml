@@ -1,0 +1,38 @@
+# NextGenM server – configuration of a MODDED server
+# Lua resources (scripts, like on a FiveM server) and files clients download.
+# Every field is optional; missing fields use the defaults shown here.
+
+mode = "modded"
+
+# Address and UDP port. "0.0.0.0" = all IPv4 addresses, "::" = IPv6 and IPv4.
+bind = "0.0.0.0"
+port = 27450
+
+# Shown in the in-game server list.
+name = "NextGenM Modded Server"
+description = "Scripts, commands and custom content"   # at most 255 bytes
+# Logo in the server list: PNG or JPEG, at most 256 KiB (256x256, under 64 KiB
+# recommended). Relative to this file. "" = no logo.
+logo = ""
+
+max_players = 32
+tick_rate = 30
+timeout_secs = 10
+game_version = 0
+allowed_platforms = ["ps5", "xbox", "pc"]
+chat_per_10s = 10
+
+# Folder with the resources, relative to this file. Each resource is a folder
+# with an fxmanifest.lua (see docs/SCRIPTING.md).
+resources_dir = "resources"
+# Resources to start, in this order. Empty = every folder in resources_dir.
+resources = []
+
+# Upper limit for all files clients download (MiB), and the download speed
+# per player (KiB/s).
+max_download_mb = 512
+download_rate_kb = 4096
+
+# Settings for scripts: GetConvar("motd", "") / GetConvarInt("start_money", 0)
+[convars]
+motd = "Welcome! Type /help for the commands."
