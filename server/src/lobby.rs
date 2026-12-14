@@ -120,6 +120,7 @@ pub struct Lobby {
     cfg: Config,
     platform_mask: u8,
     players: HashMap<SocketAddr, Player>,
+    server_key: [u8; KEY_LEN],
     used_ids: HashSet<u16>,
     tick: u32,
     last_roster: Instant,
@@ -200,6 +201,7 @@ impl Lobby {
             platform_mask: cfg.platform_mask(),
             cfg,
             players: HashMap::new(),
+            server_key: [0; KEY_LEN],
             used_ids: HashSet::new(),
             tick: 0,
             last_roster: now,
@@ -329,6 +331,7 @@ impl Lobby {
                 game_version,
                 client_nonce,
                 name,
+                ..
             } => {
                 if self.allow_unauth(from.ip(), now) {
                     self.on_hello(
@@ -355,9 +358,14 @@ impl Lobby {
                 if let Some(p) = self.session(from, session_token) {
                     let newer = p.last_seq.is_none_or(|last| seq_newer(seq, last));
                     if newer && state.is_valid() && p.authed {
+                        let changes = state_events(p.state.as_ref(), &state);
                         p.last_seq = Some(seq);
                         p.state = Some(state);
                         p.last_seen = now;
+                        let id = p.id;
+                        for (name, args) in changes {
+                            self.queue_event(name, id, args, false);
+                        }
                     }
                 }
             }
@@ -624,6 +632,7 @@ impl Lobby {
             } else {
                 0
             },
+            server_key: self.server_key,
         }
     }
 
@@ -953,7 +962,22 @@ impl Lobby {
             tick_rate: self.cfg.tick_rate,
             max_players: self.cfg.max_players,
             server_name: self.cfg.name.clone(),
+            // Filled in by the transport (secure.rs), which owns the keys.
+            key_share: [0; KEY_LEN],
+            server_key: [0; KEY_LEN],
+            confirm: [0; CONFIRM_LEN],
         }
+    }
+
+    /// The server's long-term public key, advertised in INFO.
+    pub fn set_server_key(&mut self, key: [u8; KEY_LEN]) {
+        self.server_key = key;
+    }
+
+    /// True while `addr` has the session `token` (the transport drops keys
+    /// of sessions that ended).
+    pub fn has_session(&self, addr: SocketAddr, token: u32) -> bool {
+        self.players.get(&addr).is_some_and(|p| p.token == token)
     }
 
     fn session(&mut self, from: SocketAddr, token: u32) -> Option<&mut Player> {
@@ -1658,14 +1682,28 @@ impl Lobby {
             })
             .collect();
         let tick = self.tick;
+        let (stream, near, far_every) = (
+            self.cfg.stream_distance,
+            self.cfg
+                .near_distance
+                .min(self.cfg.stream_distance.max(0.0)),
+            self.cfg.far_every.max(1),
+        );
+        let far_tick = tick.is_multiple_of(far_every);
         for p in self.players.values_mut().filter(|p| p.authed) {
             let full = now.saturating_duration_since(p.last_full) >= FULL_SNAPSHOT_INTERVAL;
             if full {
                 p.last_full = now;
             }
+            let me = p.state.map(|s| s.pos);
             let entries: Vec<SnapshotEntry> = states
                 .iter()
                 .filter(|e| e.player_id != p.id)
+                .filter(|e| match visibility(me, &e.state, stream, near) {
+                    Visibility::Near => true,
+                    Visibility::Far => far_tick || full,
+                    Visibility::Hidden => false,
+                })
                 .filter(|e| full || p.sent.get(&e.player_id) != Some(&e.state))
                 .cloned()
                 .collect();
@@ -1710,6 +1748,53 @@ impl Lobby {
 
     fn allow_unauth(&mut self, ip: IpAddr, now: Instant) -> bool {
         allow(&mut self.rate, ip, now, UNAUTH_PER_IP_PER_SEC)
+    }
+}
+
+/// Script events from a player's new state: died, got into or out of a
+/// vehicle (`ngm:playerDied`, `ngm:playerEnteredVehicle`, `ngm:playerLeftVehicle`).
+fn state_events(old: Option<&PlayerState>, new: &PlayerState) -> Vec<(&'static str, Vec<Value>)> {
+    let mut ev = Vec::new();
+    let dead = |s: &PlayerState| s.flags & FLAG_DEAD != 0 || s.health == 0;
+    let in_veh = |s: &PlayerState| s.flags & FLAG_IN_VEHICLE != 0;
+    if dead(new) && !old.is_some_and(dead) {
+        ev.push(("ngm:playerDied", vec![]));
+    }
+    match (old.is_some_and(in_veh), in_veh(new)) {
+        (false, true) => ev.push((
+            "ngm:playerEnteredVehicle",
+            vec![
+                Value::Str(format!("0x{:016X}", new.vehicle_model)),
+                Value::Int(i32::from(new.seat)),
+                Value::Int(i32::from(new.vehicle_owner)),
+            ],
+        )),
+        (true, false) => ev.push(("ngm:playerLeftVehicle", vec![])),
+        _ => {}
+    }
+    ev
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Visibility {
+    Near,
+    Far,
+    Hidden,
+}
+
+/// How a viewer at `me` sees a player in `other` (`stream` 0 = no limit).
+/// Someone whose own position is not known yet sees everyone.
+fn visibility(me: Option<[f32; 3]>, other: &PlayerState, stream: f32, near: f32) -> Visibility {
+    let Some(me) = me.filter(|_| stream > 0.0) else {
+        return Visibility::Near;
+    };
+    let d2: f32 = (0..3).map(|i| (me[i] - other.pos[i]).powi(2)).sum();
+    if d2 <= near * near {
+        Visibility::Near
+    } else if d2 <= stream * stream {
+        Visibility::Far
+    } else {
+        Visibility::Hidden
     }
 }
 

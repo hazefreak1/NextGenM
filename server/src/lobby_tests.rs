@@ -35,6 +35,8 @@ fn hello(name: &str, nonce: u32) -> Vec<u8> {
         game_version: 1,
         client_nonce: nonce,
         name: name.into(),
+        key_share: [9; KEY_LEN],
+        padding: 0,
     }
     .encode()
     .unwrap()
@@ -159,6 +161,159 @@ fn two_players_see_each_other() {
     assert_eq!((sb[0].player_id, sb[0].state.pos[0]), (ida, 10.0));
 }
 
+fn state_at(token: u32, seq: u32, s: PlayerState) -> Vec<u8> {
+    Packet::State {
+        session_token: token,
+        seq,
+        state: s,
+    }
+    .encode()
+    .unwrap()
+}
+
+#[test]
+fn view_distance_filters_and_slows_far_players() {
+    let (mut l, now) = lobby(Config::default()); // stream 1500 m, near 300 m, far every 4th tick
+    let (a, b) = (addr(1), addr(2));
+    let (_, ta) = join(&mut l, a, "Lucia", now);
+    let (_, tb) = join(&mut l, b, "Jason", now);
+    l.handle_datagram(a, &state_pkt(ta, 1, 0.0), now);
+    // far away: never sent, not even in the full round
+    l.handle_datagram(b, &state_pkt(tb, 1, 2000.0), now);
+    let mut t = now;
+    for _ in 0..40 {
+        t += Duration::from_millis(33);
+        assert!(
+            snap_for(&l.tick(t), a).is_empty(),
+            "hidden beyond stream_distance"
+        );
+    }
+    // in between: about every 4th tick while moving
+    let mut sent = 0;
+    for i in 0..20u32 {
+        l.handle_datagram(b, &state_pkt(tb, 2 + i, 500.0 + i as f32), t);
+        t += Duration::from_millis(33);
+        sent += snap_for(&l.tick(t), a).len();
+    }
+    assert!((4..=7).contains(&sent), "far updates: {sent} of 20");
+    // close: every tick
+    let mut sent = 0;
+    for i in 0..20u32 {
+        l.handle_datagram(b, &state_pkt(tb, 30 + i, 100.0 + i as f32), t);
+        t += Duration::from_millis(33);
+        sent += snap_for(&l.tick(t), a).len();
+    }
+    assert_eq!(sent, 20);
+    // 0 = off: everyone everywhere
+    let mut cfg = Config::default();
+    cfg.stream_distance = 0.0;
+    let (mut l, now) = lobby(cfg);
+    let (_, ta) = join(&mut l, a, "Lucia", now);
+    let (_, tb) = join(&mut l, b, "Jason", now);
+    l.handle_datagram(a, &state_pkt(ta, 1, 0.0), now);
+    l.handle_datagram(b, &state_pkt(tb, 1, 90_000.0), now);
+    assert_eq!(snap_for(&l.tick(now), a).len(), 1);
+}
+
+#[test]
+fn new_sync_values_reach_others_and_scripts() {
+    let d = tmp("sync");
+    let res = d.0.join("resources").join("watch");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(res.join("fxmanifest.lua"), "server_script 's.lua'").unwrap();
+    fs::write(
+        res.join("s.lua"),
+        r#"
+        local function say(t) SendChatMessage(-1, 'watch', t) end
+        AddEventHandler('ngm:playerEnteredVehicle', function(model, seat, owner)
+            local v = GetPlayerVehicleState(source)
+            say(('in %s seat %d lights %s body %s'):format(model, seat, tostring(v.lights), tostring(v.bodyHealth)))
+        end)
+        AddEventHandler('ngm:playerLeftVehicle', function() say('out') end)
+        AddEventHandler('ngm:playerDied', function()
+            say(('died aiming %s weapon %s armour %s'):format(tostring(IsPlayerAiming(source)),
+                tostring(GetPlayerWeapon(source)), tostring(GetPlayerArmour(source))))
+        end)
+        RegisterCommand('hp', function(src) say('hp ' .. tostring(GetPlayerHealth(src))) end)
+        "#,
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.mode = ServerMode::Modded;
+    cfg.base_dir = d.0.clone();
+    cfg.data_dir = "data".into();
+    let (mut l, now) = lobby(cfg);
+    let (a, b) = (addr(1), addr(2));
+    let (ida, ta) = join(&mut l, a, "Lucia", now);
+    join(&mut l, b, "Jason", now);
+    let says = |out: &Outgoing| -> Vec<String> {
+        msgs(out, b)
+            .into_iter()
+            .filter_map(|m| match m {
+                Message::Chat { author, text, .. } if author == "watch" => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    // unknown health is nil for scripts
+    l.handle_datagram(a, &state_pkt(ta, 1, 1.0), now);
+    let out = l.handle_datagram(a, &chat(ta, 0, "/hp"), now);
+    let mut all = says(&out);
+    all.extend(says(&l.tick(now)));
+    assert!(all.contains(&"hp nil".to_string()), "{all:?}");
+
+    let mut s = PlayerState {
+        pos: [1.0, 0.0, 0.0],
+        health: 80,
+        armour: 20,
+        weapon: 0xA2719263,
+        flags: FLAG_IN_VEHICLE | FLAG_AIMING,
+        vehicle_model: 0x1234,
+        seat: -1,
+        vehicle_flags: VEH_LIGHTS | VEH_ENGINE_ON,
+        vehicle_body: 70,
+        ..PlayerState::default()
+    };
+    let mut all = says(&l.handle_datagram(a, &state_at(ta, 2, s), now));
+    let out = l.tick(now);
+    // the other player gets every new value
+    let e = snap_for(&out, b);
+    assert_eq!(e[0].player_id, ida);
+    assert_eq!(
+        (
+            e[0].state.health,
+            e[0].state.armour,
+            e[0].state.weapon,
+            e[0].state.vehicle_body
+        ),
+        (80, 20, 0xA2719263, 70)
+    );
+    all.extend(says(&out));
+    s.flags = FLAG_AIMING; // out of the car
+    all.extend(says(&l.handle_datagram(a, &state_at(ta, 3, s), now)));
+    s.health = 0; // and dead
+    all.extend(says(&l.handle_datagram(a, &state_at(ta, 4, s), now)));
+    // still dead: no second event
+    all.extend(says(&l.handle_datagram(a, &state_at(ta, 5, s), now)));
+    assert_eq!(
+        all,
+        vec![
+            "in 0x0000000000001234 seat -1 lights true body 70".to_string(),
+            "out".into(),
+            "died aiming true weapon 0xA2719263 armour 20".into(),
+        ]
+    );
+    // invalid values are refused
+    s.health = 150;
+    l.handle_datagram(a, &state_at(ta, 6, s), now);
+    assert_eq!(
+        snap_for(&l.tick(now + Duration::from_secs(2)), b)[0]
+            .state
+            .health,
+        0
+    );
+}
+
 #[test]
 fn snapshots_send_only_changes_between_full_rounds() {
     let (mut l, now) = lobby(Config::default());
@@ -228,6 +383,8 @@ fn rejects() {
             game_version,
             client_nonce: 1,
             name: name.into(),
+            key_share: [9; KEY_LEN],
+            padding: 0,
         }
         .encode()
         .unwrap()

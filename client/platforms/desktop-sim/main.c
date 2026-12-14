@@ -55,6 +55,8 @@ static int g_chat_count = 0;
 static const char *g_event = NULL, *g_event_arg = NULL; /* --event NAME [ARG] */
 static int g_files_ready = 0;
 static const char *g_account = NULL, *g_password = NULL; /* --account / --password */
+static const char *g_known = ""; /* --known FILE: pinned server keys */
+static uint32_t g_weapon = 0;   /* --weapon HEX: hold it and aim now and then */
 
 /* Accounts: log in, or create the account when the server does not know it.
    Without --account: the player name (made valid), password "sim-<name>-pw". */
@@ -92,8 +94,17 @@ static void sim_auth(ngm_client *c, const char *player) {
 static int sim_get_local_state(void *u, ngm_player_state *s) {
     sim *g = (sim *)u;
     float t = (float)(now_ms() - g->start) / 1000.0f;
-    memset(s, 0, sizeof(*s));
     float w = g_speed / g->radius;
+    ngm_state_init(s);
+    s->health = 100;
+    s->armour = 0;
+    if (g_weapon) {
+        s->weapon = g_weapon;
+        if ((int)t % 4 >= 2) { /* aim for 2 of every 4 seconds */
+            s->flags |= NGM_FLAG_AIMING;
+            s->aim_pitch = 0.1f;
+        }
+    }
     t *= w;
     s->pos[0] = g->cx + g->radius * cosf(t);
     s->pos[1] = g->cy + g->radius * sinf(t);
@@ -105,6 +116,8 @@ static int sim_get_local_state(void *u, ngm_player_state *s) {
         s->flags |= NGM_FLAG_IN_VEHICLE;
         s->vehicle_model = g_car_model;
         s->seat = NGM_SEAT_DRIVER;
+        s->vehicle_flags = NGM_VEH_ENGINE_ON | NGM_VEH_LIGHTS;
+        s->vehicle_body = s->vehicle_engine = 100;
     } else if (g_ride_owner) {
         s->flags |= NGM_FLAG_IN_VEHICLE;
         s->vehicle_owner = (uint16_t)g_ride_owner;
@@ -220,6 +233,7 @@ static ngm_client *make_client(sim *g, const char *name, uint8_t platform) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.platform = platform;
     snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", g_cache);
+    snprintf(cfg.known_servers_file, sizeof(cfg.known_servers_file), "%s", g_known);
     cfg.game_version = 1;
     snprintf(cfg.name, sizeof(cfg.name), "%s", name);
     for (p = name; *p; p++) h = h * 31 + (unsigned char)*p;
@@ -338,6 +352,19 @@ static int cmd_join(const char *address, const char *name, int seconds, int expe
     ok = ngm_client_state(c) == NGM_CONN_CONNECTED;
     printf("Status: %s, player id %u, ping %d ms, visible players: %d\n", ok ? "connected" : ngm_client_last_error(c),
            ngm_client_player_id(c), ngm_client_ping_ms(c), ngm_client_remote_count(c));
+    if (ok) {
+        char fp[40];
+        int k;
+        ngm_client_server_fingerprint(c, fp, sizeof(fp));
+        printf("Encrypted: server key %s\n", fp[0] ? fp : "(none)");
+        for (k = 0; k < ngm_client_remote_count(c); k++) {
+            ngm_remote_info r;
+            if (ngm_client_remote(c, k, &r) != NGM_OK) continue;
+            printf("[remote]  #%u %s health %u armour %u weapon %08X%s%s\n", r.id, r.name, r.state.health, r.state.armour,
+                   (unsigned)r.state.weapon, r.state.flags & NGM_FLAG_AIMING ? " aiming" : "",
+                   r.state.vehicle_flags & NGM_VEH_LIGHTS ? " lights" : "");
+        }
+    }
     if (ngm_client_auth_state(c) == NGM_AUTH_OK)
         printf("Account: %s (id %u)\n", ngm_client_account_name(c), (unsigned)ngm_client_account_id(c));
     else if (ngm_client_auth_state(c) != NGM_AUTH_NONE) {
@@ -463,6 +490,9 @@ static void usage(void) {
             "                [--cache DIR] [--expect-files N]   download a modded server's files\n"
             "                [--chat TEXT]... [--event NAME [ARG]]   chat, /commands, server events\n"
             "                [--account NAME] [--password PW]   log in (created if unknown); default: the name\n"
+            "                [--known FILE]   remember server keys there, warn if one changes\n"
+            "                [--weapon HEX]   hold this weapon, aim every other 2 s\n"
+            "  ngm-sim trust <address> --known FILE   accept a server's new key\n"
             "  ngm-sim menu  <address> <name>\n");
 }
 
@@ -498,6 +528,8 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--car") && i + 1 < argc) g_car_model = strtoull(argv[++i], NULL, 16);
             else if (!strcmp(argv[i], "--cache") && i + 1 < argc) g_cache = argv[++i];
             else if (!strcmp(argv[i], "--account") && i + 1 < argc) g_account = argv[++i];
+            else if (!strcmp(argv[i], "--known") && i + 1 < argc) g_known = argv[++i];
+            else if (!strcmp(argv[i], "--weapon") && i + 1 < argc) g_weapon = (uint32_t)strtoul(argv[++i], NULL, 16);
             else if (!strcmp(argv[i], "--password") && i + 1 < argc) g_password = argv[++i];
             else if (!strcmp(argv[i], "--expect-files") && i + 1 < argc) expect_files = atoi(argv[++i]);
             else if (!strcmp(argv[i], "--chat") && i + 1 < argc && g_chat_count < 8) g_chat[g_chat_count++] = argv[++i];
@@ -519,6 +551,17 @@ int main(int argc, char **argv) {
             return 2;
         }
         rc = cmd_join(argv[2], argv[3], seconds, expect, platform, expect_files);
+    } else if (!strcmp(argv[1], "trust") && argc == 5 && !strcmp(argv[3], "--known")) {
+        ngm_client_config cfg;
+        char host[256];
+        uint16_t port = 0;
+        memset(&cfg, 0, sizeof(cfg));
+        snprintf(cfg.known_servers_file, sizeof(cfg.known_servers_file), "%s", argv[4]);
+        rc = ngm_parse_address(argv[2], host, sizeof(host), &port) == NGM_OK &&
+                     ngm_client_trust_new_key(&cfg, host, port) == NGM_OK
+                 ? 0
+                 : 1;
+        printf(rc ? "Could not update %s\n" : "The next join stores the new key (%s)\n", argv[4]);
     } else if (!strcmp(argv[1], "menu") && argc >= 4) {
         rc = cmd_menu(argv[2], argv[3]);
     } else {

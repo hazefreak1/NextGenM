@@ -4,7 +4,7 @@
 #include <string.h>
 
 /* ------------------------------------------------------------ writer */
-/* Protocol v3, see docs/PROTOCOL.md. */
+/* Protocol v5, see docs/PROTOCOL.md. */
 
 typedef struct { uint8_t *buf; size_t cap, pos; int err; } wr;
 
@@ -39,20 +39,34 @@ static void w_state(wr *w, const ngm_player_state *s) {
     w_u8(w, (uint8_t)s->seat);
     w_f32(w, s->pitch);
     w_f32(w, s->roll);
+    w_u32(w, s->weapon);
+    w_u8(w, s->health);
+    w_u8(w, s->armour);
+    w_f32(w, s->aim_pitch);
+    w_u8(w, s->vehicle_flags);
+    w_u8(w, s->vehicle_body);
+    w_u8(w, s->vehicle_engine);
 }
 static void w_header(wr *w, uint8_t type) {
     w_u8(w, 'N'); w_u8(w, 'G'); w_u8(w, NGM_PROTOCOL_VERSION); w_u8(w, type);
 }
 static int w_done(wr *w) { return w->err ? w->err : (int)w->pos; }
 
-int ngm_encode_hello(uint8_t *buf, size_t cap, uint8_t platform, uint32_t game_version, uint32_t client_nonce, const char *name) {
+int ngm_encode_hello(uint8_t *buf, size_t cap, uint8_t platform, uint32_t game_version, uint32_t client_nonce, const char *name,
+                     const uint8_t key_share[NGM_KEY_LEN]) {
+    static const uint8_t zero[64] = {0};
     wr w = {buf, cap, 0, 0};
-    if (!buf || !name) return NGM_ERR_ARG;
+    if (!buf || !name || !key_share) return NGM_ERR_ARG;
     w_header(&w, NGM_PKT_HELLO);
     w_u8(&w, platform);
     w_u32(&w, game_version);
     w_u32(&w, client_nonce);
     w_str(&w, name);
+    w_bytes(&w, key_share, NGM_KEY_LEN);
+    while (!w.err && w.pos < NGM_HELLO_MIN_LEN) {
+        size_t n = NGM_HELLO_MIN_LEN - w.pos;
+        w_bytes(&w, zero, n < sizeof(zero) ? n : sizeof(zero));
+    }
     return w_done(&w);
 }
 
@@ -205,6 +219,13 @@ static void r_state(rd *r, ngm_player_state *s) {
     s->seat = (int8_t)r_u8(r);
     s->pitch = r_f32(r);
     s->roll = r_f32(r);
+    s->weapon = r_u32(r);
+    s->health = r_u8(r);
+    s->armour = r_u8(r);
+    s->aim_pitch = r_f32(r);
+    s->vehicle_flags = r_u8(r);
+    s->vehicle_body = r_u8(r);
+    s->vehicle_engine = r_u8(r);
 }
 
 int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_version) {
@@ -227,6 +248,9 @@ int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_ve
         out->u.welcome.tick_rate = r_u16(&r);
         out->u.welcome.max_players = r_u16(&r);
         r_str(&r, out->u.welcome.server_name, sizeof(out->u.welcome.server_name));
+        r_copy(&r, out->u.welcome.key_share, NGM_KEY_LEN);
+        r_copy(&r, out->u.welcome.server_key, NGM_KEY_LEN);
+        r_copy(&r, out->u.welcome.confirm, NGM_CONFIRM_LEN);
         break;
     case NGM_PKT_REJECT:
         out->u.reject.client_nonce = r_u32(&r);
@@ -275,6 +299,7 @@ int ngm_decode(const uint8_t *buf, size_t len, ngm_packet *out, uint8_t *peer_ve
         out->u.info.resource_files = r_u16(&r);
         out->u.info.download_size = r_u32(&r);
         out->u.info.flags = r_u8(&r);
+        r_copy(&r, out->u.info.server_key, NGM_KEY_LEN);
         break;
     case NGM_PKT_CHUNK:
         out->u.chunk.file_id = r_u32(&r);
@@ -413,12 +438,22 @@ int ngm_chat_is_valid(const char *text) {
 
 static int ok_f(float v, float lim) { return isfinite(v) && fabsf(v) < lim; }
 
+static int ok_pct(uint8_t v) { return v <= 100 || v == NGM_UNKNOWN_U8; }
+
 int ngm_state_is_valid(const ngm_player_state *s) {
     int i;
     if (!s || !isfinite(s->heading) || !isfinite(s->pitch) || !isfinite(s->roll)) return 0;
+    if (!isfinite(s->aim_pitch) || fabsf(s->aim_pitch) > 4.0f) return 0;
+    if (!ok_pct(s->health) || !ok_pct(s->armour) || !ok_pct(s->vehicle_body) || !ok_pct(s->vehicle_engine)) return 0;
     for (i = 0; i < 3; i++)
         if (!ok_f(s->pos[i], 100000.0f) || !ok_f(s->vel[i], 1000.0f)) return 0;
     return 1;
+}
+
+void ngm_state_init(ngm_player_state *s) {
+    if (!s) return;
+    memset(s, 0, sizeof(*s));
+    s->health = s->armour = s->vehicle_body = s->vehicle_engine = NGM_UNKNOWN_U8;
 }
 
 const char *ngm_platform_name(uint8_t p) {

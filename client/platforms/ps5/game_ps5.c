@@ -152,7 +152,9 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
     }
     if (!(isfinite(pos[0]) && isfinite(pos[1]) && isfinite(pos[2])) || (pos[0] == 0 && pos[1] == 0)) return 0;
 
-    memset(out, 0, sizeof(*out));
+    /* Health, weapon, aiming and vehicle condition: their game addresses are
+     * not known yet, so they go out as "unknown" (other players see defaults). */
+    ngm_state_init(out);
     { /* the player's own facing, from its matrix (proven layout, gta6_ped_read) */
         uint64_t ped = 0;
         float ppos[3], h;
@@ -170,6 +172,8 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
             memset(out->vel, 0, sizeof(out->vel)); /* teleport/respawn */
         if (!(out->flags & NGM_FLAG_IN_VEHICLE) && out->vel[0] * out->vel[0] + out->vel[1] * out->vel[1] > 30.0f)
             out->flags |= NGM_FLAG_SPRINTING;
+        /* rising fast on foot: a jump (a guess from the movement, no game flag) */
+        if (!(out->flags & NGM_FLAG_IN_VEHICLE) && out->vel[2] > 2.5f) out->flags |= NGM_FLAG_JUMPING;
     }
     out->heading = g_game.heading;
     memcpy(g_game.prev, pos, sizeof(pos));

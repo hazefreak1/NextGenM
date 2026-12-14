@@ -5,9 +5,11 @@ pub mod admin;
 pub mod config;
 pub mod lobby;
 pub mod script;
+pub mod secure;
 
-use lobby::{Lobby, Outgoing};
-use ngm_protocol::MAX_PACKET;
+use lobby::Lobby;
+use ngm_protocol::MAX_DATAGRAM;
+use secure::Transport;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -53,10 +55,18 @@ pub async fn run_with_console(
     shutdown: impl Future<Output = ()>,
     mut console: Option<mpsc::UnboundedReceiver<String>>,
 ) -> io::Result<()> {
+    let key_path = cfg.data_path("server_key");
+    let mut transport = Transport::load_or_create(&key_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("server key {}: {e}", key_path.display())))?;
+    tracing::info!(
+        fingerprint = %ngm_protocol::secure::fingerprint(&transport.public_key()),
+        "connections are encrypted"
+    );
     let mut lobby = Lobby::new(cfg, Instant::now());
+    lobby.set_server_key(transport.public_key());
     let mut ticker = tokio::time::interval(lobby.tick_interval());
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut buf = vec![0u8; MAX_PACKET + 1];
+    let mut buf = vec![0u8; MAX_DATAGRAM + 1];
     tokio::pin!(shutdown);
 
     loop {
@@ -64,16 +74,22 @@ pub async fn run_with_console(
             res = socket.recv_from(&mut buf) => match res {
                 Ok((len, from)) => {
                     let now = Instant::now();
-                    let mut out = Outgoing::new();
+                    let mut out = Vec::new();
                     // Oversized datagrams are never valid.
-                    if len <= MAX_PACKET {
-                        out.extend(lobby.handle_datagram(from, &buf[..len], now));
+                    if len <= MAX_DATAGRAM {
+                        if let Some(plain) = transport.incoming(from, &buf[..len]) {
+                            let o = lobby.handle_datagram(from, &plain, now);
+                            out.extend(transport.outgoing(o));
+                        }
                     }
                     // Take everything else that is already waiting, then answer.
                     for _ in 1..RECV_BATCH {
                         match socket.try_recv_from(&mut buf) {
-                            Ok((len, from)) if len <= MAX_PACKET => {
-                                out.extend(lobby.handle_datagram(from, &buf[..len], now));
+                            Ok((len, from)) if len <= MAX_DATAGRAM => {
+                                if let Some(plain) = transport.incoming(from, &buf[..len]) {
+                                    let o = lobby.handle_datagram(from, &plain, now);
+                                    out.extend(transport.outgoing(o));
+                                }
                             }
                             Ok(_) => {}
                             Err(_) => break, // WouldBlock (or a reset on Windows)
@@ -86,8 +102,9 @@ pub async fn run_with_console(
                 Err(e) => tracing::debug!(error = %e, "receive error"),
             },
             _ = ticker.tick() => {
-                let out = lobby.tick(Instant::now());
+                let out = transport.outgoing(lobby.tick(Instant::now()));
                 send_all(&socket, out).await;
+                transport.retain(|addr, token| lobby.has_session(addr, token));
             }
             line = next_line(&mut console) => match line {
                 Some(line) => {
@@ -95,13 +112,13 @@ pub async fn run_with_console(
                     if !reply.is_empty() {
                         println!("{reply}");
                     }
-                    send_all(&socket, out).await;
+                    send_all(&socket, transport.outgoing(out)).await;
                 }
                 None => console = None, // stdin closed
             },
             _ = &mut shutdown => {
                 tracing::info!("server shutting down");
-                let out = lobby.shutdown();
+                let out = transport.outgoing(lobby.shutdown());
                 send_all(&socket, out).await;
                 return Ok(());
             }
@@ -116,15 +133,10 @@ async fn next_line(console: &mut Option<mpsc::UnboundedReceiver<String>>) -> Opt
     }
 }
 
-async fn send_all(socket: &UdpSocket, out: Outgoing) {
-    for (to, packet) in out {
-        match packet.encode() {
-            Ok(bytes) => {
-                if let Err(e) = socket.send_to(&bytes, to).await {
-                    tracing::debug!(%to, error = %e, "send failed");
-                }
-            }
-            Err(e) => tracing::error!(?packet, error = %e, "could not encode packet"),
+async fn send_all(socket: &UdpSocket, out: Vec<(SocketAddr, Vec<u8>)>) {
+    for (to, bytes) in out {
+        if let Err(e) = socket.send_to(&bytes, to).await {
+            tracing::debug!(%to, error = %e, "send failed");
         }
     }
 }

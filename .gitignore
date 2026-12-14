@@ -13,3 +13,4 @@ __pycache__/
 /bans.json
 /whitelist.json
 /kvp/
+/server_key

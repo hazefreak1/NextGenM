@@ -941,6 +941,77 @@ impl ScriptHost {
                 _ => Ok(LuaValue::Nil),
             },
         )?;
+        // Protocol 5 sync: what a client knows of its player (unknown = nil).
+        with_player(&lua, self.shared.clone(), "GetPlayerHealth", |_, p| {
+            Ok(p.state.map_or(LuaValue::Nil, |s| pct(s.health)))
+        })?;
+        with_player(&lua, self.shared.clone(), "GetPlayerArmour", |_, p| {
+            Ok(p.state.map_or(LuaValue::Nil, |s| pct(s.armour)))
+        })?;
+        with_player(&lua, self.shared.clone(), "GetPlayerWeapon", |lua, p| {
+            Ok(match p.state {
+                Some(s) if s.weapon != 0 => {
+                    LuaValue::String(lua.create_string(format!("0x{:08X}", s.weapon))?)
+                }
+                _ => LuaValue::Nil,
+            })
+        })?;
+        for (native, flag) in [
+            ("IsPlayerJumping", ngm_protocol::FLAG_JUMPING),
+            ("IsPlayerAiming", ngm_protocol::FLAG_AIMING),
+            ("IsPlayerShooting", ngm_protocol::FLAG_SHOOTING),
+            ("IsPlayerCrouching", ngm_protocol::FLAG_CROUCHING),
+            ("IsPlayerReloading", ngm_protocol::FLAG_RELOADING),
+            ("IsPlayerDead", ngm_protocol::FLAG_DEAD),
+            ("IsPlayerInVehicle", ngm_protocol::FLAG_IN_VEHICLE),
+        ] {
+            let sh = self.shared.clone();
+            g.set(
+                native,
+                lua.create_function(move |_, id: LuaValue| {
+                    let s = sh.lock().unwrap();
+                    let st = player_id(&id)
+                        .and_then(|i| s.world.players.get(&i))
+                        .and_then(|p| p.state);
+                    Ok(st.is_some_and(|s| {
+                        s.flags & flag != 0 || (flag == ngm_protocol::FLAG_DEAD && s.health == 0)
+                    }))
+                })?,
+            )?;
+        }
+        with_player(
+            &lua,
+            self.shared.clone(),
+            "GetPlayerVehicleState",
+            |lua, p| {
+                let Some(s) = p
+                    .state
+                    .filter(|s| s.flags & ngm_protocol::FLAG_IN_VEHICLE != 0)
+                else {
+                    return Ok(LuaValue::Nil);
+                };
+                let t = lua.create_table()?;
+                if s.vehicle_model != 0 {
+                    t.set("model", format!("0x{:016X}", s.vehicle_model))?;
+                }
+                t.set("owner", s.vehicle_owner)?;
+                t.set("seat", s.seat)?;
+                for (key, bit) in [
+                    ("engineOn", ngm_protocol::VEH_ENGINE_ON),
+                    ("lights", ngm_protocol::VEH_LIGHTS),
+                    ("highBeam", ngm_protocol::VEH_HIGH_BEAM),
+                    ("siren", ngm_protocol::VEH_SIREN),
+                    ("horn", ngm_protocol::VEH_HORN),
+                    ("doorOpen", ngm_protocol::VEH_DOOR_OPEN),
+                    ("destroyed", ngm_protocol::VEH_DESTROYED),
+                ] {
+                    t.set(key, s.vehicle_flags & bit != 0)?;
+                }
+                t.set("bodyHealth", pct(s.vehicle_body))?;
+                t.set("engineHealth", pct(s.vehicle_engine))?;
+                Ok(LuaValue::Table(t))
+            },
+        )?;
         with_player(&lua, self.shared.clone(), "GetPlayerModel", |lua, p| {
             Ok(if p.model == 0 {
                 LuaValue::Nil
@@ -1349,3 +1420,12 @@ impl ScriptHost {
 
 #[cfg(test)]
 mod tests;
+
+/// A 0..=100 value for scripts; unknown is nil.
+fn pct(v: u8) -> LuaValue {
+    if v == ngm_protocol::UNKNOWN_U8 {
+        LuaValue::Nil
+    } else {
+        LuaValue::Integer(i64::from(v))
+    }
+}

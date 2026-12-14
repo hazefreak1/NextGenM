@@ -47,7 +47,7 @@ pub struct Config {
     /// Admins by identifier: "ip:203.0.113.5", "name:Benni".
     pub admins: Vec<String>,
     /// `/login <password>` in the chat makes a player admin. "" = off.
-    /// Chat is not encrypted: use a password used nowhere else.
+    /// Sent over the encrypted session.
     pub admin_password: String,
     /// Only players on the whitelist (whitelist.json) and admins may join.
     pub whitelist: bool,
@@ -57,6 +57,13 @@ pub struct Config {
     /// accounts get fixed ids (scripts: GetPlayerAccountId). Kept in
     /// data_dir/accounts.json.
     pub accounts: bool,
+    /// Players farther away than this (metres) are not sent to each other at
+    /// all; 0 = everyone sees everyone. Saves bandwidth with many players.
+    pub stream_distance: f32,
+    /// Players closer than this get every update; between this and
+    /// `stream_distance` every `far_every`-th tick.
+    pub near_distance: f32,
+    pub far_every: u32,
 
     /// Directory of the config file (relative paths start here).
     #[serde(skip)]
@@ -89,6 +96,9 @@ impl Default for Config {
             whitelist: false,
             hot_reload: false,
             accounts: true,
+            stream_distance: 1500.0,
+            near_distance: 300.0,
+            far_every: 4,
             base_dir: PathBuf::from("."),
         }
     }
@@ -152,6 +162,16 @@ impl Config {
         }
         if self.max_players == 0 || self.max_players > 1024 {
             return err("max_players must be between 1 and 1024");
+        }
+        if !(self.stream_distance.is_finite() && (0.0..=100_000.0).contains(&self.stream_distance))
+        {
+            return err("stream_distance must be between 0 (off) and 100000");
+        }
+        if !(self.near_distance.is_finite() && self.near_distance >= 0.0) {
+            return err("near_distance must be 0 or more");
+        }
+        if !(1..=30).contains(&self.far_every) {
+            return err("far_every must be between 1 and 30");
         }
         if !(1..=60).contains(&self.tick_rate) {
             return err("tick_rate must be between 1 and 60");
@@ -335,5 +355,24 @@ mod tests {
         c.logo = "missing.png".into();
         assert!(c.load_logo().is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn example_configs_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy");
+        let std = Config::load(&root.join("server.toml")).unwrap();
+        assert_eq!(std.mode, ServerMode::Standard);
+        let modded = Config::load(&root.join("server-modded.toml")).unwrap();
+        assert_eq!(modded.mode, ServerMode::Modded);
+        assert_eq!(
+            (std.stream_distance, std.near_distance, std.far_every),
+            (1500.0, 300.0, 4)
+        );
+        let mut bad = Config::default();
+        bad.far_every = 0;
+        assert!(bad.validate().is_err());
+        bad.far_every = 4;
+        bad.stream_distance = f32::NAN;
+        assert!(bad.validate().is_err());
     }
 }

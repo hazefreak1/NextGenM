@@ -19,6 +19,9 @@ struct ngm_menu {
     int acc_step, acc_create;
     char acc_name[NGM_MAX_NAME_LEN + 1];
     char acc_pw[128];
+    /* 1-based server entry whose join stopped because its key changed:
+       pressing accept on it once more trusts the new key */
+    int key_warning;
 };
 
 /* ACCOUNT screen: 0 = Log in, 1 = Create account, 2 = Leave server. */
@@ -92,6 +95,20 @@ void ngm_menu_input(ngm_menu *m, ngm_menu_input_t in, uint64_t now_ms) {
     switch (m->screen) {
     case NGM_SCREEN_SERVERS:
         count = servers_line_count(m);
+        if (m->key_warning) {
+            int entry = m->key_warning;
+            m->key_warning = 0;
+            if (in == NGM_IN_ACCEPT && m->selected == entry && entry <= m->servers.count) {
+                const ngm_server_entry *e = &m->servers.entries[entry - 1];
+                ngm_client_config cfg;
+                ngm_client_config_of(m->client, &cfg);
+                ngm_client_trust_new_key(&cfg, e->host, e->port);
+                connect_selected(m, entry - 1, now_ms);
+                break;
+            }
+            set_status(m, "Kept the old key");
+            if (in == NGM_IN_ACCEPT) break;
+        }
         if (in == NGM_IN_UP) m->selected = (m->selected + count - 1) % count;
         else if (in == NGM_IN_DOWN) m->selected = (m->selected + 1) % count;
         else if (in == NGM_IN_BACK) ngm_menu_close(m);
@@ -266,7 +283,15 @@ void ngm_menu_update(ngm_menu *m, uint64_t now_ms) {
             set_status(m, "");
         } else if (st == NGM_CONN_DISCONNECTED) {
             m->screen = NGM_SCREEN_SERVERS;
-            set_status(m, ngm_client_last_error(m->client));
+            if (ngm_client_key_changed(m->client)) {
+                char msg[320];
+                m->key_warning = m->selected;
+                snprintf(msg, sizeof(msg), "%.200s Press again only if the owner confirmed a new key.",
+                         ngm_client_last_error(m->client));
+                set_status(m, msg);
+            } else {
+                set_status(m, ngm_client_last_error(m->client));
+            }
         }
     }
     if ((m->screen == NGM_SCREEN_SESSION || m->screen == NGM_SCREEN_CHAT || m->screen == NGM_SCREEN_ACCOUNT) &&

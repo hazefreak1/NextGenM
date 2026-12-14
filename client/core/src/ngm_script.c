@@ -522,6 +522,96 @@ static int n_player_name(lua_State *L) {
     return 1;
 }
 
+/* Protocol-5 sync values of a player id (FiveM-like names; ids as in GetPlayers). */
+static int get_state(lua_State *L, ngm_player_state *st) {
+    ngm_script *s = state_of(L)->host;
+    lua_Integer id = luaL_checkinteger(L, 1);
+    if (id < 0 || id > 65535 || !s->env.player_state) return 0;
+    return s->env.player_state(s->env.user, (uint16_t)id, st);
+}
+
+static void push_pct(lua_State *L, uint8_t v) {
+    if (v == NGM_UNKNOWN_U8) lua_pushnil(L);
+    else lua_pushinteger(L, v);
+}
+
+static int n_health(lua_State *L) {
+    ngm_player_state st;
+    if (!get_state(L, &st)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    push_pct(L, st.health);
+    return 1;
+}
+
+static int n_armour(lua_State *L) {
+    ngm_player_state st;
+    if (!get_state(L, &st)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    push_pct(L, st.armour);
+    return 1;
+}
+
+static int n_weapon(lua_State *L) {
+    ngm_player_state st;
+    char hex[16];
+    if (!get_state(L, &st) || !st.weapon) {
+        lua_pushnil(L);
+        return 1;
+    }
+    snprintf(hex, sizeof(hex), "0x%08X", (unsigned)st.weapon);
+    lua_pushstring(L, hex);
+    return 1;
+}
+
+static int flag_native(lua_State *L, uint8_t flag) {
+    ngm_player_state st;
+    int on = get_state(L, &st) && ((st.flags & flag) || (flag == NGM_FLAG_DEAD && st.health == 0));
+    lua_pushboolean(L, on);
+    return 1;
+}
+static int n_aiming(lua_State *L) { return flag_native(L, NGM_FLAG_AIMING); }
+static int n_shooting(lua_State *L) { return flag_native(L, NGM_FLAG_SHOOTING); }
+static int n_jumping(lua_State *L) { return flag_native(L, NGM_FLAG_JUMPING); }
+static int n_crouching(lua_State *L) { return flag_native(L, NGM_FLAG_CROUCHING); }
+static int n_dead(lua_State *L) { return flag_native(L, NGM_FLAG_DEAD); }
+
+static int n_vehicle_state(lua_State *L) {
+    static const struct { const char *key; uint8_t bit; } bits[] = {
+        {"engineOn", NGM_VEH_ENGINE_ON}, {"lights", NGM_VEH_LIGHTS}, {"highBeam", NGM_VEH_HIGH_BEAM},
+        {"siren", NGM_VEH_SIREN},        {"horn", NGM_VEH_HORN},     {"doorOpen", NGM_VEH_DOOR_OPEN},
+        {"destroyed", NGM_VEH_DESTROYED}};
+    ngm_player_state st;
+    size_t i;
+    if (!get_state(L, &st) || !(st.flags & NGM_FLAG_IN_VEHICLE)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, 0, 12);
+    if (st.vehicle_model) {
+        char hex[24];
+        snprintf(hex, sizeof(hex), "0x%016llX", (unsigned long long)st.vehicle_model);
+        lua_pushstring(L, hex);
+        lua_setfield(L, -2, "model");
+    }
+    lua_pushinteger(L, st.vehicle_owner);
+    lua_setfield(L, -2, "owner");
+    lua_pushinteger(L, st.seat);
+    lua_setfield(L, -2, "seat");
+    for (i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        lua_pushboolean(L, (st.vehicle_flags & bits[i].bit) != 0);
+        lua_setfield(L, -2, bits[i].key);
+    }
+    push_pct(L, st.vehicle_body);
+    lua_setfield(L, -2, "bodyHealth");
+    push_pct(L, st.vehicle_engine);
+    lua_setfield(L, -2, "engineHealth");
+    return 1;
+}
+
 static int n_resource_name(lua_State *L) {
     lua_pushstring(L, state_of(L)->name);
     return 1;
@@ -563,6 +653,15 @@ static const luaL_Reg GLOBALS[] = {
     {"GetPlayers", n_players},
     {"GetActivePlayers", n_players},
     {"GetPlayerName", n_player_name},
+    {"GetPlayerHealth", n_health},
+    {"GetPlayerArmour", n_armour},
+    {"GetPlayerWeapon", n_weapon},
+    {"IsPlayerAiming", n_aiming},
+    {"IsPlayerShooting", n_shooting},
+    {"IsPlayerJumping", n_jumping},
+    {"IsPlayerCrouching", n_crouching},
+    {"IsPlayerDead", n_dead},
+    {"GetPlayerVehicleState", n_vehicle_state},
     {"GetCurrentResourceName", n_resource_name},
     {"LoadResourceFile", n_load_file},
     {NULL, NULL}};

@@ -41,6 +41,10 @@ typedef struct ngm_client_config {
        Empty = never remembered. Holds a key derived from the password, never
        the password itself. */
     char accounts_file[200];
+    /* Keys of servers seen before ("trust on first use", like SSH), e.g.
+       "/data/nextgenm/known_servers.txt". If a server's key changes, joining
+       stops with a warning (someone may be in between). Empty = no check. */
+    char known_servers_file[200];
 } ngm_client_config;
 
 typedef struct ngm_remote_info {
@@ -59,6 +63,17 @@ typedef struct ngm_download_info {
 } ngm_download_info;
 
 typedef struct ngm_client ngm_client;
+
+/* Fingerprint of the connected server's key ("" before WELCOME), see
+   ngm_key_fingerprint. out needs 40 bytes. */
+void ngm_client_server_fingerprint(const ngm_client *c, char *out, size_t cap);
+/* After a "key changed" warning: trust the new key of host:port from now on
+   (only when the server owner confirms they changed it). */
+int ngm_client_trust_new_key(const ngm_client_config *cfg, const char *host, uint16_t port);
+/* The configuration the client was created with. */
+void ngm_client_config_of(const ngm_client *c, ngm_client_config *out);
+/* 1 if the last join stopped because the server's key changed. */
+int ngm_client_key_changed(const ngm_client *c);
 
 ngm_client *ngm_client_create(const ngm_client_config *cfg, const ngm_game_api *game);
 void ngm_client_destroy(ngm_client *c);

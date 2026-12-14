@@ -34,11 +34,12 @@ add_library(ngm_core STATIC
   core/src/ngm_drive.c
   core/src/ngm_sha256.c
   core/src/ngm_value.c
-  core/src/ngm_script.c)
+  core/src/ngm_script.c
+  core/src/ngm_crypto.c)
 target_include_directories(ngm_core PUBLIC core/include)
 target_link_libraries(ngm_core PUBLIC ngm_lua)
 if(WIN32)
-  target_link_libraries(ngm_core PUBLIC ws2_32)
+  target_link_libraries(ngm_core PUBLIC ws2_32 bcrypt)
 else()
   target_link_libraries(ngm_core PUBLIC m)
 endif()

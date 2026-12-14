@@ -26,6 +26,7 @@
 #define NGM_CHAT_FILE NGM_DATA_DIR "/chat.txt" /* lines put here (e.g. over FTP) are sent as chat */
 #define NGM_ACCOUNT_FILE NGM_DATA_DIR "/account.txt"   /* line 1: account name, line 2: password */
 #define NGM_ACCOUNTS_FILE NGM_DATA_DIR "/accounts.txt" /* remembered logins (keys, no passwords) */
+#define NGM_KNOWN_SERVERS_FILE NGM_DATA_DIR "/known_servers.txt" /* server keys seen before (delete a line to trust a new key) */
 
 
 static uint64_t now_ms(void) {
@@ -139,6 +140,7 @@ int main(void) {
     if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Player");
     snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", NGM_CACHE_DIR);
     snprintf(cfg.accounts_file, sizeof(cfg.accounts_file), "%s", NGM_ACCOUNTS_FILE);
+    snprintf(cfg.known_servers_file, sizeof(cfg.known_servers_file), "%s", NGM_KNOWN_SERVERS_FILE);
 
     ps5_game_api(&api);
     client = ngm_client_create(&cfg, &api);

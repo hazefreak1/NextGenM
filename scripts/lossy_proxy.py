@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # UDP proxy for tests: drops a share of the packets in both directions and
 # delays 10 % by 30 ms (reordering). Used by scripts/interop-test.sh.
-#   lossy_proxy.py <listen port> <server port> <loss 0..1> <seconds>
+#   lossy_proxy.py <listen port> <server port> <loss 0..1> <seconds> [dump file]
+# With a dump file every datagram is also written there (to check that
+# nothing readable goes over the wire).
 import random, select, socket, sys, time
 listen_port, server_port, loss = int(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+dump = open(sys.argv[5], "wb") if len(sys.argv) > 5 else None
 random.seed(7)
 front = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); front.bind(("127.0.0.1", listen_port))
 backs = {}  # client addr -> socket to server
@@ -17,6 +20,7 @@ while time.time() < end:
     for s in r:
         data, addr = s.recvfrom(2048)
         stats["in"] += 1
+        if dump: dump.write(data); dump.flush()
         if random.random() < loss:
             stats["dropped"] += 1
             continue

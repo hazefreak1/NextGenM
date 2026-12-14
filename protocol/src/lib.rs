@@ -15,17 +15,18 @@
 //! chunks with `Fetch`/`Chunk`.
 
 pub mod reliable;
+pub mod secure;
 pub mod value;
 
 use std::fmt;
 
 pub const MAGIC: [u8; 2] = *b"NG";
-pub const PROTOCOL_VERSION: u8 = 4;
+pub const PROTOCOL_VERSION: u8 = 5;
 pub const DEFAULT_PORT: u16 = 27450;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_PACKET: usize = 1200;
 pub const MAX_NAME_LEN: usize = 32;
-pub const MAX_SNAPSHOT_ENTRIES: usize = 22;
+pub const MAX_SNAPSHOT_ENTRIES: usize = 18;
 pub const MAX_ROSTER_ENTRIES: usize = 16;
 pub const MAX_COORD: f32 = 100_000.0;
 pub const MAX_SPEED: f32 = 1_000.0;
@@ -44,6 +45,18 @@ pub const MAX_MESSAGE_LEN: usize = 1180;
 /// Largest event argument block (encoded [`value::Value`]s).
 pub const MAX_EVENT_ARGS: usize = 900;
 pub const SHA256_LEN: usize = 32;
+/// X25519 public key length.
+pub const KEY_LEN: usize = 32;
+/// Length of the key confirmation in WELCOME.
+pub const CONFIRM_LEN: usize = 16;
+/// A HELLO must be padded to this many bytes: the server answers it with a
+/// WELCOME and the first reliable messages, so a small spoofed HELLO must not
+/// make it send more than it got (amplification).
+pub const HELLO_MIN_LEN: usize = 1100;
+/// Bytes a SEALED packet adds around the packet inside it.
+pub const SEALED_OVERHEAD: usize = secure::SEALED_HEADER_LEN + secure::TAG_LEN;
+/// Largest datagram on the wire: a full packet inside a SEALED one.
+pub const MAX_DATAGRAM: usize = MAX_PACKET + SEALED_OVERHEAD;
 /// INFO flag: a "modded" server (scripts, resource downloads). Without it the
 /// server is a "standard" server: everyone in one world, nothing to download.
 pub const SERVER_FLAG_MODDED: u8 = 0x01;
@@ -117,7 +130,7 @@ pub enum LeaveReason {
     ServerShutdown = 3,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayerState {
     pub pos: [f32; 3],
     pub heading: f32,
@@ -132,14 +145,69 @@ pub struct PlayerState {
     pub seat: i8,
     pub pitch: f32,
     pub roll: f32,
+    /// Weapon in hand (model key, 0 = unarmed).
+    pub weapon: u32,
+    /// 0..=100, or `UNKNOWN_U8`.
+    pub health: u8,
+    /// 0..=100, or `UNKNOWN_U8`.
+    pub armour: u8,
+    /// Where the camera/weapon points up or down, radians (aiming).
+    pub aim_pitch: f32,
+    /// `VEH_*` bits; only meaningful in a vehicle.
+    pub vehicle_flags: u8,
+    /// Body and engine condition 0..=100, or `UNKNOWN_U8`.
+    pub vehicle_body: u8,
+    pub vehicle_engine: u8,
 }
 
 pub const FLAG_IN_VEHICLE: u8 = 0x01;
 pub const FLAG_SPRINTING: u8 = 0x02;
 pub const FLAG_JUMPING: u8 = 0x04;
+pub const FLAG_AIMING: u8 = 0x08;
+pub const FLAG_SHOOTING: u8 = 0x10;
+pub const FLAG_CROUCHING: u8 = 0x20;
+pub const FLAG_RELOADING: u8 = 0x40;
+pub const FLAG_DEAD: u8 = 0x80;
+
+/// `PlayerState::vehicle_flags` bits.
+pub const VEH_ENGINE_ON: u8 = 0x01;
+pub const VEH_LIGHTS: u8 = 0x02;
+pub const VEH_HIGH_BEAM: u8 = 0x04;
+pub const VEH_SIREN: u8 = 0x08;
+pub const VEH_HORN: u8 = 0x10;
+pub const VEH_DOOR_OPEN: u8 = 0x20;
+pub const VEH_DESTROYED: u8 = 0x40;
+
+/// Health/armour/damage value meaning "the client does not know it".
+pub const UNKNOWN_U8: u8 = 255;
+
+/// Zero position and movement; health, armour and vehicle condition
+/// unknown (what a client that cannot read them sends).
+impl Default for PlayerState {
+    fn default() -> Self {
+        PlayerState {
+            pos: [0.0; 3],
+            heading: 0.0,
+            vel: [0.0; 3],
+            flags: 0,
+            vehicle_model: 0,
+            vehicle_owner: 0,
+            seat: 0,
+            pitch: 0.0,
+            roll: 0.0,
+            weapon: 0,
+            health: UNKNOWN_U8,
+            armour: UNKNOWN_U8,
+            aim_pitch: 0.0,
+            vehicle_flags: 0,
+            vehicle_body: UNKNOWN_U8,
+            vehicle_engine: UNKNOWN_U8,
+        }
+    }
+}
 
 impl PlayerState {
-    pub const WIRE_LEN: usize = 48;
+    pub const WIRE_LEN: usize = 61;
 
     /// True if all values are finite and inside the allowed range.
     pub fn is_valid(&self) -> bool {
@@ -153,6 +221,12 @@ impl PlayerState {
             && self.heading.is_finite()
             && self.pitch.is_finite()
             && self.roll.is_finite()
+            && self.aim_pitch.is_finite()
+            && self.aim_pitch.abs() <= 4.0
+            && (self.health <= 100 || self.health == UNKNOWN_U8)
+            && (self.armour <= 100 || self.armour == UNKNOWN_U8)
+            && (self.vehicle_body <= 100 || self.vehicle_body == UNKNOWN_U8)
+            && (self.vehicle_engine <= 100 || self.vehicle_engine == UNKNOWN_U8)
     }
 }
 
@@ -279,6 +353,10 @@ pub enum Packet {
         game_version: u32,
         client_nonce: u32,
         name: String,
+        /// The client's one-time X25519 public key.
+        key_share: [u8; KEY_LEN],
+        /// Zero bytes up to `HELLO_MIN_LEN`.
+        padding: usize,
     },
     Welcome {
         client_nonce: u32,
@@ -287,6 +365,12 @@ pub enum Packet {
         tick_rate: u16,
         max_players: u16,
         server_name: String,
+        /// The server's one-time X25519 public key for this session.
+        key_share: [u8; KEY_LEN],
+        /// The server's long-term public key (its identity, pinned by clients).
+        server_key: [u8; KEY_LEN],
+        /// Proves that the server holds the secret of `server_key`.
+        confirm: [u8; CONFIRM_LEN],
     },
     Reject {
         client_nonce: u32,
@@ -338,6 +422,8 @@ pub enum Packet {
         download_size: u32,
         /// `SERVER_FLAG_*` bits.
         flags: u8,
+        /// The server's long-term public key (shown as a fingerprint).
+        server_key: [u8; KEY_LEN],
     },
     /// C→S: send `count` chunks of file `file_id` from `offset`. Without a
     /// session (`session_token` 0) only the logo, one chunk, and the packet
@@ -388,6 +474,8 @@ pub mod kind {
     pub const CHUNK: u8 = 0x43;
     pub const REL: u8 = 0x50;
     pub const ACK: u8 = 0x51;
+    /// An encrypted packet, see [`secure`].
+    pub const SEALED: u8 = 0x60;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +561,13 @@ impl Writer {
         self.u8(s.seat as u8);
         self.f32(s.pitch);
         self.f32(s.roll);
+        self.u32(s.weapon);
+        self.u8(s.health);
+        self.u8(s.armour);
+        self.f32(s.aim_pitch);
+        self.u8(s.vehicle_flags);
+        self.u8(s.vehicle_body);
+        self.u8(s.vehicle_engine);
     }
 }
 
@@ -689,11 +784,15 @@ impl Packet {
                 game_version,
                 client_nonce,
                 name,
+                key_share,
+                padding,
             } => {
                 w.u8(*platform as u8);
                 w.u32(*game_version);
                 w.u32(*client_nonce);
                 w.str(name)?;
+                w.0.extend_from_slice(key_share);
+                w.0.resize(w.0.len() + *padding, 0);
             }
             Packet::Welcome {
                 client_nonce,
@@ -702,6 +801,9 @@ impl Packet {
                 tick_rate,
                 max_players,
                 server_name,
+                key_share,
+                server_key,
+                confirm,
             } => {
                 w.u32(*client_nonce);
                 w.u16(*player_id);
@@ -709,6 +811,9 @@ impl Packet {
                 w.u16(*tick_rate);
                 w.u16(*max_players);
                 w.str(server_name)?;
+                w.0.extend_from_slice(key_share);
+                w.0.extend_from_slice(server_key);
+                w.0.extend_from_slice(confirm);
             }
             Packet::Reject {
                 client_nonce,
@@ -781,6 +886,7 @@ impl Packet {
                 resource_files,
                 download_size,
                 flags,
+                server_key,
             } => {
                 w.u32(*nonce);
                 w.u16(*players);
@@ -794,6 +900,7 @@ impl Packet {
                 w.u16(*resource_files);
                 w.u32(*download_size);
                 w.u8(*flags);
+                w.0.extend_from_slice(server_key);
             }
             Packet::Fetch {
                 session_token,
@@ -863,12 +970,26 @@ impl Packet {
             pos: HEADER_LEN,
         };
         let p = match ty {
-            kind::HELLO => Packet::Hello {
-                platform: Platform::from_u8(r.u8()?),
-                game_version: r.u32()?,
-                client_nonce: r.u32()?,
-                name: r.str()?,
-            },
+            kind::HELLO => {
+                let platform = Platform::from_u8(r.u8()?);
+                let game_version = r.u32()?;
+                let client_nonce = r.u32()?;
+                let name = r.str()?;
+                let key_share = r.sha()?;
+                let padding = buf.len() - r.pos;
+                if buf[r.pos..].iter().any(|&b| b != 0) {
+                    return Err(DecodeError::TrailingBytes);
+                }
+                r.pos = buf.len();
+                Packet::Hello {
+                    platform,
+                    game_version,
+                    client_nonce,
+                    name,
+                    key_share,
+                    padding,
+                }
+            }
             kind::WELCOME => Packet::Welcome {
                 client_nonce: r.u32()?,
                 player_id: r.u16()?,
@@ -876,6 +997,9 @@ impl Packet {
                 tick_rate: r.u16()?,
                 max_players: r.u16()?,
                 server_name: r.str()?,
+                key_share: r.sha()?,
+                server_key: r.sha()?,
+                confirm: r.take(CONFIRM_LEN)?.try_into().unwrap(),
             },
             kind::REJECT => Packet::Reject {
                 client_nonce: r.u32()?,
@@ -947,6 +1071,7 @@ impl Packet {
                 resource_files: r.u16()?,
                 download_size: r.u32()?,
                 flags: r.u8()?,
+                server_key: r.sha()?,
             },
             kind::FETCH => {
                 let session_token = r.u32()?;
@@ -1052,6 +1177,13 @@ impl Reader<'_> {
             seat: self.u8()? as i8,
             pitch: self.f32()?,
             roll: self.f32()?,
+            weapon: self.u32()?,
+            health: self.u8()?,
+            armour: self.u8()?,
+            aim_pitch: self.f32()?,
+            vehicle_flags: self.u8()?,
+            vehicle_body: self.u8()?,
+            vehicle_engine: self.u8()?,
         })
     }
 }
