@@ -576,6 +576,7 @@ int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped) {
  * in radians, and `remove` deletes it. Method from OpenLeonidaLoader's menu. */
 
 static int g_veh_pid = -1;
+static int g_look_pid = -1; /* engine, forward speed and steer natives checked for this game process */
 static int g_vbuf_pid = -1;
 static uint64_t g_vbuf; /* 0x200 bytes of game memory for the creation request */
 
@@ -613,7 +614,37 @@ int gta6_vehicles_ready(int pid, const gta6_offsets *o) {
     pool = rd64(pid, o->veh.pool);
     if (!pool) return set_err("no vehicle pool"), -1;
     g_veh_pid = pid;
+    g_look_pid = native_has_id(pid, o->veh.engine_on, GTA6_NAT_SET_VEHICLE_ENGINE_ON) &&
+                         native_has_id(pid, o->veh.forward_speed, GTA6_NAT_SET_VEHICLE_FORWARD_SPEED) &&
+                         native_has_id(pid, o->veh.steer_bias, GTA6_NAT_SET_VEHICLE_STEER_BIAS)
+                     ? pid
+                     : -1;
     return 0;
+}
+
+int gta6_veh_can_look(int pid) { return g_veh_pid == pid && g_look_pid == pid; }
+
+/* Argument layouts read from the handlers (0x0719ABF0, 0x071A6830, 0x0719E720):
+   vehicle +0, then 8-byte cells. */
+int gta6_veh_engine(int pid, const gta6_offsets *o, const gta6_ref *veh) {
+    uint8_t a[0x28] = {0};
+    int32_t yes = 1;
+    if (!gta6_veh_can_look(pid)) return -1;
+    memcpy(a, veh->b, 16);
+    memcpy(a + 0x10, &yes, 4); /* on */
+    memcpy(a + 0x18, &yes, 4); /* instantly */
+    return native_call(pid, o, o->veh.engine_on, a, sizeof(a), 5, NULL, 0);
+}
+
+int gta6_veh_wheels(int pid, const gta6_offsets *o, const gta6_ref *veh, float speed, float steer) {
+    uint8_t a[0x20] = {0};
+    if (!gta6_veh_can_look(pid)) return -1;
+    memcpy(a, veh->b, 16);
+    memcpy(a + 0x10, &speed, 4);
+    if (native_call(pid, o, o->veh.forward_speed, a, sizeof(a), 4, NULL, 0) != 0) return -1;
+    memset(a + 0x10, 0, 0x10);
+    memcpy(a + 0x10, &steer, 4);
+    return native_call(pid, o, o->veh.steer_bias, a, 0x18, 3, NULL, 0);
 }
 
 /* Used slots of the vehicle pool as a bitmap (up to 4096 slots). */
@@ -885,6 +916,12 @@ int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pi
     return -1;
 }
 uint64_t gta6_entity_model(int pid, uint64_t ent) { (void)pid; (void)ent; return 0; }
+int gta6_veh_can_look(int pid) { (void)pid; return 0; }
+int gta6_veh_engine(int pid, const gta6_offsets *o, const gta6_ref *veh) { (void)pid; (void)o; (void)veh; return -1; }
+int gta6_veh_wheels(int pid, const gta6_offsets *o, const gta6_ref *veh, float speed, float steer) {
+    (void)pid; (void)o; (void)veh; (void)speed; (void)steer;
+    return -1;
+}
 int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64_t *veh, int *seat) {
     (void)pid; (void)o; (void)ped;
     *veh = 0;

@@ -207,6 +207,8 @@ typedef struct remote_ped {
     gta6_ref car_ref;
     uint64_t car_try_ms; /* last creation attempt */
     uint64_t snap_log_ms; /* vehicle copy set in place: counted, logged every 10 s */
+    float yaw_rate;       /* the sender's turn rate (rad/s), from its last two states */
+    int engine_on;        /* engine of the copy started */
     int snaps;
     int car_fails;
     /* the vehicle we seated the ped in (0 = on foot) */
@@ -420,6 +422,7 @@ static void car_forget(remote_ped *r, int remove) {
         printf("[NextGenM] #%u: vehicle not deleted: %s\n", r->id, gta6_ped_error());
     r->car = 0;
     r->car_model = 0;
+    r->engine_on = 0;
     g_entities_dirty = 1;
 }
 
@@ -483,6 +486,8 @@ static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], flo
  * more than this far (radians) off, one call less per step. */
 #define STEP_VEH_MS 50
 #define VEH_TURN_SET 0.1f
+#define VEH_WHEELBASE 2.7f /* m, a typical car: turn rate -> front wheel angle */
+#define VEH_MAX_LOCK 0.6f  /* rad, full steer [hypothesis] */
 
 /* Handles a remote player who is in a vehicle. Returns 1 when the ped is (or
  * is being) seated, 0 to let it walk instead. */
@@ -546,7 +551,17 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
             float turn = c.heading - h;
             while (turn > 3.14159265f) turn -= 6.2831853f;
             while (turn < -3.14159265f) turn += 6.2831853f;
-            if (a != NGM_DRIVE_NONE &&
+            if (gta6_veh_can_look(pid) && !r->engine_on && gta6_veh_engine(pid, o, &r->car_ref) == 0) r->engine_on = 1;
+            if (a == NGM_DRIVE_PUSH && fabsf(turn) < VEH_TURN_SET && gta6_veh_can_look(pid)) {
+                /* pointing the right way: drive it through its wheels (they turn and
+                   steer) instead of pushing the body */
+                float fwd = c.vel[0] * cosf(h) + c.vel[1] * sinf(h), v = fabsf(fwd);
+                float steer = atanf(VEH_WHEELBASE * r->yaw_rate / (v > 1.0f ? v : 1.0f)) / VEH_MAX_LOCK;
+                if (fwd < 0) steer = -steer;
+                steer = steer > 1.0f ? 1.0f : steer < -1.0f ? -1.0f : steer;
+                if (gta6_veh_wheels(pid, o, &r->car_ref, fwd, steer) != 0 && r->fails++ == 0)
+                    printf("[NextGenM] #%u: vehicle order failed: %s\n", r->id, gta6_ped_error());
+            } else if (a != NGM_DRIVE_NONE &&
                 gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll,
                               a == NGM_DRIVE_PUSH && fabsf(turn) < VEH_TURN_SET ? NAN : c.heading, c.vel) != 0 &&
                 r->fails++ == 0)
@@ -602,6 +617,13 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
         last_try[id % MAX_PEDS] = now;
         ps5_remote_spawn(user, id, "(again)", NGM_PLATFORM_UNKNOWN, g_models[id % MAX_PEDS], s);
         return;
+    }
+    if (r->have_last) { /* turn rate for the copy's steering */
+        uint64_t dt = mono_ms() - r->last_ms;
+        float d = s->heading - r->last.heading;
+        while (d > 3.14159265f) d -= 6.2831853f;
+        while (d < -3.14159265f) d += 6.2831853f;
+        if (dt > 0 && dt < 1000) r->yaw_rate = d * 1000.0f / (float)dt;
     }
     r->last = *s;
     r->last_ms = mono_ms();
