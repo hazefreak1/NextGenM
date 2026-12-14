@@ -381,7 +381,7 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
     uint64_t now = mono_ms(), target = 0;
     const gta6_ref *tref = NULL;
 
-    if (!(s->flags & NGM_FLAG_IN_VEHICLE) || !s->vehicle_model) {
+    if (!(s->flags & NGM_FLAG_IN_VEHICLE) || (s->vehicle_owner == 0 && !s->vehicle_model)) {
         if (r->seated) { /* got out: put the ped next to where the player is now */
             r->seated = 0;
             ngm_loco_reset(&r->loco);

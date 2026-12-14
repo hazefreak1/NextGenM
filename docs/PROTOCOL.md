@@ -26,7 +26,7 @@ CI tests both against each other. Any change to the format **must** raise `PROTO
 
 Vehicle fields (meaningful only with bit 0):
 
-- `vehicle_model`: the game's 64-bit model key of the vehicle.
+- `vehicle_model`: the game's 64-bit model key of the vehicle. A passenger (`vehicle_owner` ≠ 0) is matched by the owner; it sends the owner's model when it knows it, else 0, and receivers must not rely on it.
 - `vehicle_owner`: whose vehicle it is. **0 = the sender's own vehicle**: then `x, y, z, heading, v*, pitch, roll` describe the vehicle, and receivers show a copy of it with the sender in `seat`. Any other value is the player id of the vehicle's owner: the sender rides in (its copy of) that player's vehicle, and receivers seat the sender there.
 - `seat`: −1 = driver, 0 and up = passenger seats.
 - `pitch`, `roll`: the vehicle's rotation in radians.
