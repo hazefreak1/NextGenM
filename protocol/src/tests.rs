@@ -50,6 +50,22 @@ fn all_messages() -> Vec<Message> {
         Message::Notice {
             text: "Willkommen".into(),
         },
+        Message::AuthChallenge {
+            flags: 1,
+            salt: [3; AUTH_SALT_LEN],
+            nonce: [4; 32],
+        },
+        Message::Auth {
+            mode: AUTH_REGISTER,
+            account: "benni_99".into(),
+            proof: [5; 32],
+        },
+        Message::AuthResult {
+            status: auth_status::OK,
+            account_id: 7,
+            account: "benni_99".into(),
+            message: "Welcome".into(),
+        },
     ]
 }
 
@@ -200,7 +216,7 @@ fn rejects_trailing_bad_magic_and_version() {
     b.push(0);
     assert_eq!(Packet::decode(&b), Err(DecodeError::TrailingBytes));
     assert_eq!(
-        Packet::decode(b"XX\x03\x40\0\0\0\0"),
+        Packet::decode(b"XX\x04\x40\0\0\0\0"),
         Err(DecodeError::BadMagic)
     );
     assert_eq!(
@@ -208,7 +224,7 @@ fn rejects_trailing_bad_magic_and_version() {
         Err(DecodeError::VersionMismatch(9))
     );
     assert_eq!(
-        Packet::decode(b"NG\x03\x99"),
+        Packet::decode(b"NG\x04\x99"),
         Err(DecodeError::UnknownType(0x99))
     );
     // a NUL inside a string is refused (the C side could not represent it)
@@ -237,7 +253,7 @@ fn wire_layout_is_stable() {
     .unwrap();
     assert_eq!(
         b,
-        [b'N', b'G', 3, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
+        [b'N', b'G', 4, 0x01, 1, 4, 3, 2, 1, 0xDD, 0xCC, 0xBB, 0xAA, 2, b'a', b'b']
     );
     let s = Packet::State {
         session_token: 1,
@@ -269,7 +285,7 @@ fn wire_layout_is_stable() {
     .unwrap();
     assert_eq!(
         r,
-        [b'N', b'G', 3, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, b'h', b'i']
+        [b'N', b'G', 4, 0x50, 4, 3, 2, 1, 6, 5, 0x02, 0, 0, 0, 2, b'h', b'i']
     );
     let a = Packet::Ack {
         session_token: 1,
@@ -278,7 +294,7 @@ fn wire_layout_is_stable() {
     }
     .encode()
     .unwrap();
-    assert_eq!(a, [b'N', b'G', 3, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0]);
+    assert_eq!(a, [b'N', b'G', 4, 0x51, 1, 0, 0, 0, 2, 0, 3, 0, 0, 0]);
 }
 
 #[test]
@@ -388,6 +404,10 @@ fn validation_helpers() {
     assert!(!is_valid_name("a\nb"));
     assert!(!is_valid_name(&"x".repeat(33)));
     assert!(is_valid_chat("hallo"));
+    assert!(is_valid_account_name("Benni_99"));
+    assert!(!is_valid_account_name("ab"));
+    assert!(!is_valid_account_name("Ben ni"));
+    assert!(!is_valid_account_name(&"x".repeat(25)));
     assert!(!is_valid_chat(" "));
     assert!(!is_valid_chat("a\u{7}"));
     assert_eq!(truncate_utf8("aäb", 2), "a");

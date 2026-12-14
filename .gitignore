@@ -9,3 +9,7 @@
 /dumps
 third_party/
 __pycache__/
+/accounts.json
+/bans.json
+/whitelist.json
+/kvp/

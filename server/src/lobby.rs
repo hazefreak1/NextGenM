@@ -4,6 +4,7 @@
 //! packets to send. The UDP loop in `lib.rs` only moves bytes, so all rules
 //! here are unit-testable.
 
+use crate::accounts::{AccountStore, AuthError};
 use crate::admin::{self, Ban, BanList, Whitelist};
 use crate::config::{Config, ServerMode};
 use crate::script::{Action, PlayerView, ScriptHost, World};
@@ -60,6 +61,27 @@ pub struct Player {
     /// Admin: by identifier in the config, `/login` or the console.
     pub admin: bool,
     login_fails: u32,
+    /// Logged in (or the server has no accounts). Until then the player is
+    /// not in the world: nobody sees them, they see nobody.
+    pub authed: bool,
+    /// Account id (0 = no accounts on this server).
+    pub account_id: u32,
+    auth_nonce: [u8; 32],
+    auth_fails: u32,
+    joined: Instant,
+}
+
+/// Seconds a player has to log in.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_AUTH_TRIES: u32 = 5;
+
+/// All identifiers of a player: ip, name and (when logged in) account.
+fn ids_of(p: &Player) -> Vec<String> {
+    let mut ids = admin::identifiers(p.addr.ip(), &p.name);
+    if p.account_id != 0 {
+        ids.push(format!("account:{}", p.account_id));
+    }
+    ids
 }
 
 impl std::fmt::Debug for Player {
@@ -119,6 +141,7 @@ pub struct Lobby {
     admin_ids: Vec<String>,
     /// ExecuteCommand nesting (a command that runs itself stops here).
     command_depth: u32,
+    accounts: Option<AccountStore>,
     last_reload_check: Instant,
 }
 
@@ -199,6 +222,9 @@ impl Lobby {
                 .filter_map(|a| admin::normalize(a))
                 .collect(),
             command_depth: 0,
+            accounts: cfg_copy
+                .accounts
+                .then(|| AccountStore::load(cfg_copy.data_path("accounts.json"))),
             last_reload_check: now,
         };
         l.rebuild_files();
@@ -328,7 +354,7 @@ impl Lobby {
             } => {
                 if let Some(p) = self.session(from, session_token) {
                     let newer = p.last_seq.is_none_or(|last| seq_newer(seq, last));
-                    if newer && state.is_valid() {
+                    if newer && state.is_valid() && p.authed {
                         p.last_seq = Some(seq);
                         p.state = Some(state);
                         p.last_seen = now;
@@ -419,6 +445,7 @@ impl Lobby {
                 now.saturating_duration_since(p.last_seen) >= timeout
                     || p.rel_out.is_stuck(now)
                     || p.overflow
+                    || (!p.authed && now.saturating_duration_since(p.joined) >= AUTH_TIMEOUT)
             })
             .map(|p| p.addr)
             .collect();
@@ -669,7 +696,8 @@ impl Lobby {
             return;
         }
         let is_admin = ids.iter().any(|i| self.admin_ids.contains(i));
-        if self.whitelist_on && !is_admin && !self.whitelist.allows(&ids) {
+        if self.accounts.is_none() && self.whitelist_on && !is_admin && !self.whitelist.allows(&ids)
+        {
             out.push((
                 from,
                 reject(
@@ -730,13 +758,18 @@ impl Lobby {
             overflow: false,
             admin: is_admin,
             login_fails: 0,
+            authed: self.accounts.is_none(),
+            account_id: 0,
+            auth_nonce: rand::random(),
+            auth_fails: 0,
+            joined: now,
         };
         tracing::info!(id, name = %player.name, %platform, %from, "player joined");
         out.push((from, self.welcome(&player)));
         let name = player.name.clone();
+        let nonce = player.auth_nonce;
         self.used_ids.insert(id);
         self.players.insert(from, player);
-        self.broadcast_roster(out);
 
         // reliable: what the server list shows, then the files to download
         let (logo_size, logo_sha256) = self
@@ -751,8 +784,132 @@ impl Lobby {
                 logo_sha256,
             },
         );
+        if let Some(acc) = &self.accounts {
+            // first log in (or create an account); the rest follows in on_auth
+            let salt = acc.salt();
+            self.send_rel(
+                from,
+                Message::AuthChallenge {
+                    flags: 1,
+                    salt,
+                    nonce,
+                },
+            );
+            return;
+        }
+        self.enter_world(from, id, name, out);
+    }
+
+    /// The player is in: the others see them, they get the files.
+    fn enter_world(&mut self, from: SocketAddr, id: u16, name: String, out: &mut Outgoing) {
+        self.broadcast_roster(out);
         self.send_manifest(from);
         self.queue_event("playerConnecting", id, vec![Value::Str(name)], false);
+    }
+
+    fn on_auth(
+        &mut self,
+        from: SocketAddr,
+        mode: u8,
+        account: &str,
+        proof: &[u8; 32],
+        out: &mut Outgoing,
+    ) {
+        use ngm_protocol::auth_status as st;
+        let Some(p) = self.players.get(&from) else {
+            return;
+        };
+        if p.authed {
+            return;
+        }
+        let (token, nonce, id) = (p.token, p.auth_nonce, p.id);
+        let now = admin::unix_now();
+        let store = self.accounts.as_mut().unwrap();
+        let res = if mode == ngm_protocol::AUTH_REGISTER {
+            store
+                .register(account.trim(), proof, now)
+                .map(|a| (a.id, a.name.clone(), true))
+        } else {
+            store
+                .login(account.trim(), &nonce, token, proof, now)
+                .map(|a| (a.id, a.name.clone(), false))
+        };
+        let reply =
+            |status: u8, account_id: u32, account: String, message: &str| Message::AuthResult {
+                status,
+                account_id,
+                account,
+                message: message.into(),
+            };
+        let (account_id, name, created) = match res {
+            Ok(r) => r,
+            Err(e) => {
+                let p = self.players.get_mut(&from).unwrap();
+                p.auth_fails += 1;
+                let (status, text) = match e {
+                    AuthError::WrongPassword => (st::WRONG_PASSWORD, "Wrong password"),
+                    AuthError::Unknown => (
+                        st::UNKNOWN_ACCOUNT,
+                        "No account with this name – create one",
+                    ),
+                    AuthError::NameTaken => (st::NAME_TAKEN, "This name is taken"),
+                    AuthError::InvalidName => (
+                        st::INVALID_NAME,
+                        "Account names: 3–24 letters, digits, _ or -",
+                    ),
+                };
+                if p.auth_fails >= MAX_AUTH_TRIES {
+                    self.send_rel(
+                        from,
+                        reply(st::TOO_MANY_TRIES, 0, String::new(), "Too many tries"),
+                    );
+                    self.kick(from, "Too many login tries", out);
+                } else {
+                    self.send_rel(from, reply(status, 0, String::new(), text));
+                }
+                return;
+            }
+        };
+        // the account's identifiers: bans, whitelist and admins by account
+        let mut ids = admin::identifiers(from.ip(), &name);
+        ids.push(format!("account:{account_id}"));
+        let unow = admin::unix_now();
+        if let Some(b) = self.bans.find(&ids, unow) {
+            let msg = format!("You are banned {}: {}", b.remaining(unow), b.reason);
+            self.send_rel(from, reply(st::BANNED, account_id, name, &msg));
+            self.kick(from, &msg, out);
+            return;
+        }
+        let is_admin = ids.iter().any(|i| self.admin_ids.contains(i));
+        if self.whitelist_on && !is_admin && !self.whitelist.allows(&ids) {
+            let msg = "This server is whitelisted – ask an admin to add you";
+            self.send_rel(from, reply(st::NOT_WHITELISTED, account_id, name, msg));
+            self.kick(from, msg, out);
+            return;
+        }
+        // logged in somewhere else: that session ends
+        let other: Vec<SocketAddr> = self
+            .players
+            .values()
+            .filter(|o| o.addr != from && o.authed && o.account_id == account_id)
+            .map(|o| o.addr)
+            .collect();
+        for o in other {
+            self.kick(o, "Logged in from another place", out);
+        }
+        let p = self.players.get_mut(&from).unwrap();
+        p.authed = true;
+        p.account_id = account_id;
+        p.name = name.clone();
+        p.admin |= is_admin;
+        tracing::info!(id, account = account_id, %name, created, "player logged in");
+        let text = if created {
+            format!("Account {name} created (id {account_id})")
+        } else {
+            format!("Welcome back, {name}")
+        };
+        self.send_rel(from, reply(st::OK, account_id, name.clone(), &text));
+        self.enter_world(from, id, name, out);
     }
 
     fn send_manifest(&mut self, to: SocketAddr) {
@@ -862,6 +1019,19 @@ impl Lobby {
     }
 
     fn kick(&mut self, addr: SocketAddr, reason: &str, out: &mut Outgoing) {
+        // what is still waiting for this player (e.g. why) goes out first
+        if let Some(p) = self.players.get_mut(&addr) {
+            for (seq, message) in p.rel_out.poll(Instant::now()) {
+                out.push((
+                    addr,
+                    Packet::Rel {
+                        session_token: p.token,
+                        seq,
+                        message,
+                    },
+                ));
+            }
+        }
         let kick = Packet::Kick {
             reason: LeaveReason::Kicked as u8,
             message: truncate_utf8(reason, 255).to_string(),
@@ -906,7 +1076,21 @@ impl Lobby {
         let Some(p) = self.players.get(&from) else {
             return;
         };
-        let (id, name) = (p.id, p.name.clone());
+        let (id, name, authed) = (p.id, p.name.clone(), p.authed);
+        if let Message::Auth {
+            mode,
+            account,
+            proof,
+        } = &m
+        {
+            if self.accounts.is_some() {
+                self.on_auth(from, *mode, account, proof, out);
+            }
+            return;
+        }
+        if !authed {
+            return; // not in the world yet: only logging in
+        }
         match m {
             Message::Chat { text, .. } => {
                 if !is_valid_chat(&text) {
@@ -1102,19 +1286,11 @@ impl Lobby {
                 let (ids, name, addr) = match player(self, target) {
                     Some(addr) => {
                         let p = &self.players[&addr];
-                        (
-                            admin::identifiers(addr.ip(), &p.name),
-                            p.name.clone(),
-                            Some(addr),
-                        )
+                        (ids_of(p), p.name.clone(), Some(addr))
                     }
                     None => match admin::normalize(target) {
                         // exactly this identifier; the list shows the player's name if online
-                        Some(id) => match self
-                            .players
-                            .values()
-                            .find(|p| admin::identifiers(p.addr.ip(), &p.name).contains(&id))
-                        {
+                        Some(id) => match self.players.values().find(|p| ids_of(p).contains(&id)) {
                             Some(p) => (vec![id], p.name.clone(), None),
                             None => (vec![id.clone()], id, None),
                         },
@@ -1140,10 +1316,7 @@ impl Lobby {
                     self.players
                         .values()
                         .filter(|p| {
-                            only_ids
-                                && admin::identifiers(p.addr.ip(), &p.name)
-                                    .iter()
-                                    .any(|i| ban.identifiers.contains(i))
+                            only_ids && ids_of(p).iter().any(|i| ban.identifiers.contains(i))
                         })
                         .map(|p| p.addr),
                 );
@@ -1261,7 +1434,7 @@ impl Lobby {
         for (id, v) in &self.departed {
             w.players.insert(*id, v.clone());
         }
-        for p in self.players.values() {
+        for p in self.players.values().filter(|p| p.authed) {
             w.players.insert(p.id, view_of(p));
         }
         w
@@ -1423,7 +1596,11 @@ impl Lobby {
             }
             return;
         }
-        let Some(p) = self.players.get_mut(&from).filter(|p| p.token == token) else {
+        let Some(p) = self
+            .players
+            .get_mut(&from)
+            .filter(|p| p.token == token && p.authed)
+        else {
             return;
         };
         p.last_seen = now;
@@ -1472,6 +1649,7 @@ impl Lobby {
         let states: Vec<SnapshotEntry> = self
             .players
             .values()
+            .filter(|p| p.authed)
             .filter_map(|p| {
                 p.state.map(|state| SnapshotEntry {
                     player_id: p.id,
@@ -1480,7 +1658,7 @@ impl Lobby {
             })
             .collect();
         let tick = self.tick;
-        for p in self.players.values_mut() {
+        for p in self.players.values_mut().filter(|p| p.authed) {
             let full = now.saturating_duration_since(p.last_full) >= FULL_SNAPSHOT_INTERVAL;
             if full {
                 p.last_full = now;
@@ -1510,6 +1688,7 @@ impl Lobby {
         let entries: Vec<RosterEntry> = self
             .players
             .values()
+            .filter(|p| p.authed)
             .map(|p| RosterEntry {
                 player_id: p.id,
                 platform: p.platform,
@@ -1517,7 +1696,7 @@ impl Lobby {
                 name: p.name.clone(),
             })
             .collect();
-        for p in self.players.values() {
+        for p in self.players.values().filter(|p| p.authed) {
             for chunk in entries.chunks(MAX_ROSTER_ENTRIES) {
                 out.push((
                     p.addr,
@@ -1548,7 +1727,8 @@ fn cfg_data(cfg: &Config, file: &str) -> std::path::PathBuf {
 fn view_of(p: &Player) -> PlayerView {
     PlayerView {
         admin: p.admin,
-        identifiers: admin::identifiers(p.addr.ip(), &p.name),
+        account_id: p.account_id,
+        identifiers: ids_of(p),
         name: p.name.clone(),
         platform: p.platform.to_string(),
         ip: p.addr.ip().to_string(),

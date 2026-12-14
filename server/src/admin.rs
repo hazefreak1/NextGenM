@@ -34,6 +34,13 @@ pub fn normalize(id: &str) -> Option<String> {
     if let Some(ip) = id.strip_prefix("ip:") {
         return ip.parse::<IpAddr>().ok().map(|ip| format!("ip:{ip}"));
     }
+    if let Some(n) = id.strip_prefix("account:") {
+        return n
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(|n| format!("account:{n}"));
+    }
     if let Some(name) = id.strip_prefix("name:") {
         let name = name.trim();
         return ngm_protocol::is_valid_name(name).then(|| format!("name:{}", name.to_lowercase()));
@@ -239,6 +246,8 @@ mod tests {
         assert_eq!(normalize(" ip:::1 ").as_deref(), Some("ip:::1"));
         assert_eq!(normalize("ip:999.1.1.1"), None);
         assert_eq!(normalize("steam:123"), None);
+        assert_eq!(normalize("account:12").as_deref(), Some("account:12"));
+        assert_eq!(normalize("account:0"), None);
         assert_eq!(parse_duration("30m"), Some(1800));
         assert_eq!(parse_duration("2h"), Some(7200));
         assert_eq!(parse_duration("7d"), Some(604_800));

@@ -53,6 +53,8 @@ In `/data/nextgenm/`:
 | `client.log` | the payload's log, new at each start |
 | `client.pid` | the payload's process id (used by `tools/ps5_redeploy.py`) |
 | `chat.txt` | put lines here (e.g. over FTP): each is sent as chat or `/command`, then the file is removed |
+| `account.txt` | account name (line 1) and password (line 2): logs in, or creates the account the first time (until the menu's account screen is drawn in game) |
+| `accounts.txt` | remembered logins, one per server: a key derived from the password, never the password |
 | `cache/` | files of modded servers and server logos, named by their SHA-256 (safe to delete) |
 
 ## Still missing

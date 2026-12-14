@@ -17,14 +17,14 @@ rc=0
 fail() { echo "FAIL: $*"; rc=1; }
 
 # ------------------------------------------------------------ 1. standard
-printf 'port = 27499\nname = "CI"\n' > "$LOG/standard.toml"
+printf 'port = 27499\nname = "CI"\ndata_dir = "%s"\n' "$LOG/standard-data" > "$LOG/standard.toml"
 "$SERVER" --config "$LOG/standard.toml" > "$LOG/standard.log" 2>&1 &
 PIDS+=($!)
 sleep 1
 "$SIM" query "127.0.0.1:27499" | tee "$LOG/query.log"
 grep -q "Kind:        Standard" "$LOG/query.log" || fail "standard server not shown as Standard"
-"$SIM" join "127.0.0.1:27499" Lucia --platform ps5 --seconds 5 --expect 1 > "$LOG/a.log" 2>&1 & A=$!
-"$SIM" join "localhost:27499" Jason --platform pc --seconds 5 --expect 1 > "$LOG/b.log" 2>&1 & B=$!
+"$SIM" join "127.0.0.1:27499" Lucia --platform ps5 --seconds 9 --expect 1 > "$LOG/a.log" 2>&1 & A=$!
+"$SIM" join "localhost:27499" Jason --platform pc --seconds 9 --expect 1 > "$LOG/b.log" 2>&1 & B=$!
 "$SIM" menu "127.0.0.1:27499" MenuTester > "$LOG/menu.log" 2>&1 & M=$!
 wait "$A" || fail "Lucia"
 wait "$B" || fail "Jason"
@@ -32,6 +32,11 @@ wait "$M" || fail "menu"
 grep -q "Jason (PC)" "$LOG/a.log" || fail "Lucia did not see Jason"
 grep -q "Lucia (PS5)" "$LOG/b.log" || fail "Jason did not see Lucia"
 grep -q "MenuTester: Hello from the menu" "$LOG/a.log" || fail "chat from the menu did not arrive"
+# accounts: every player got one; the menu created its account through the UI
+grep -q "Account: Lucia (id" "$LOG/a.log" || fail "Lucia has no account"
+grep -q "Account MenuTester created" "$LOG/menu.log" || fail "account screen in the menu"
+"$SIM" join "127.0.0.1:27499" Lucia --seconds 2 --password wrong-password > "$LOG/wrongpw.log" 2>&1 && fail "wrong password accepted"
+grep -q "Wrong password" "$LOG/wrongpw.log" || fail "wrong password not reported"
 
 # ------------------------------------------------------------ 2. modded
 mkdir -p "$LOG/modded"
@@ -96,7 +101,7 @@ sleep 0.5
   --chat "eins" --chat "zwei" --chat "drei" > "$LOG/mc.log" 2>&1 || fail "download through 20 % loss"
 "$SIM" join "127.0.0.1:27498" Witness --seconds 3 > /dev/null 2>&1 || true
 
-for f in query.log a.log b.log menu.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log; do
+for f in query.log a.log b.log menu.log wrongpw.log standard.log mquery.log ma.log mb.log mc.log admin.log victim.log victim2.log modded.log; do
   echo "==== $f"; grep -v '^\[update' "$LOG/$f" || true
 done
 [ $rc -eq 0 ] && echo "Interop test passed"

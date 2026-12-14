@@ -1,4 +1,4 @@
-# NextGenM network protocol – version 3
+# NextGenM network protocol – version 4
 
 Transport: **UDP**, default port **27450**. One datagram = one packet.
 All integers are **little-endian**; floats are IEEE-754 `f32` little-endian.
@@ -111,6 +111,9 @@ The sender keeps at most 64 messages in flight, repeats a message after a timeou
 | 0x06 | S→C | FILES_END | `u16 count, u32 total_size` |
 | 0x07 | C→S | FILES_READY | `u16 ok, u16 failed` |
 | 0x08 | S→C | NOTICE | `str text` |
+| 0x09 | S→C | AUTH_CHALLENGE | `u8 flags, u8[16] salt, u8[32] nonce` |
+| 0x0A | C→S | AUTH | `u8 mode (0 login, 1 create), str account, u8[32] proof` |
+| 0x0B | S→C | AUTH_RESULT | `u8 status, u32 account_id, str account, str message` |
 
 `CHAT.from` (S→C): the sender's player id, 0 = the server or a script. A client's chat text that starts with `/` is a command for the server's scripts.
 
@@ -123,6 +126,17 @@ The sender keeps at most 64 messages in flight, repeats a message after a timeou
 | `ngm:teleport` | x, y, z [, heading] | moves the local player (or the vehicle it drives) |
 | `ngm:spawnVehicle` | model key as hex text | a vehicle next to the player, player at the wheel |
 | `ngm:notify` | text | on-screen notice |
+
+## Accounts
+
+A server with accounts (`accounts = true`, the default) sends `AUTH_CHALLENGE` right after `WELCOME`. Until the player is logged in, they are not in the world: nobody sees them, they see nobody, the server ignores their `STATE`, chat, events and file requests, and drops them after 180 s.
+
+- **Key:** `key = PBKDF2-HMAC-SHA256(password, salt ‖ lower-case account name, 20 000 rounds, 32 bytes)`; `salt` is the server's (fixed, from `accounts.json`).
+- **Create** (`mode` 1): `proof = key`. The server stores the key – never a password.
+- **Log in** (`mode` 0): `proof = HMAC-SHA256(key, nonce ‖ session_token as u32 LE)`. The nonce is new per session, so a recorded login is useless.
+- **AUTH_RESULT status:** 0 OK (the player is in, named after the account), 1 wrong password, 2 unknown account, 3 name taken, 4 invalid name (3–24 letters, digits, `_`, `-`), 5 too many tries (5, then kicked), 6 banned, 7 not on the whitelist.
+- An account logged in a second time ends the first session.
+- Without encryption the one message that *creates* an account carries the key in the clear: a listener could log in as that account on this server (not learn the password). Use a password used nowhere else.
 
 ## Script values
 
@@ -152,7 +166,7 @@ File id 0 is the server logo (PNG or JPEG, at most 256 KiB); ids 1 and up are fi
 
 1. **Server list:** the client sends `QUERY` to every saved server and shows `INFO` (name, kind, description, players, ping, downloads); if `logo_size` > 0 and the logo is not in its cache, it loads it with padded `FETCH`es.
 2. **Join:** the client sends `HELLO` (every 500 ms, at most 10 times) until a `WELCOME` or `REJECT` with the same `client_nonce` arrives. A repeated `HELLO` from the same address with the same nonce gets the same `WELCOME` (in case the first one was lost).
-3. **After WELCOME** the server sends, reliably: `SERVER_INFO`, one `FILE_ENTRY` per file (none on a standard server), `FILES_END`. The client downloads what is not in its cache and answers `FILES_READY` – then scripts see the player as joined (`playerJoining`). When a resource is restarted, a new manifest (new file ids) follows.
+3. **After WELCOME** the server sends, reliably: `SERVER_INFO`, then – with accounts – `AUTH_CHALLENGE` and waits for the login; then one `FILE_ENTRY` per file (none on a standard server), `FILES_END`. The client downloads what is not in its cache and answers `FILES_READY` – then scripts see the player as joined (`playerJoining`). When a resource is restarted, a new manifest (new file ids) follows.
 4. **In game:** the client sends `STATE` with a rising `seq` (30/s). The server drops `STATE` with a wrong token, a `seq` ≤ the last one, or invalid values.
    At `tick_rate` (default 30) the server sends each client a `SNAPSHOT` with the **other** players whose state changed since the last one sent to that client, and every second all of them (at most 22 entries per packet, several packets possible). A client never goes back to an older `server_tick` for a player (UDP may reorder).
 5. **Player list:** `ROSTER` goes to everyone on each join, on a model change and every 2 s (at most 16 entries per packet). The list is **additive**; players disappear with `PLAYER_LEFT` (reliable) or when they were in no `SNAPSHOT` for 5 s.
@@ -186,6 +200,11 @@ File id 0 is the server logo (PNG or JPEG, at most 256 KiB); ids 1 and up are fi
 - Coordinates: |x|, |y|, |z| < 100 000; speed |v| < 1 000.
 - `game_version = 0` on the server means "any game version allowed".
 - Files: at most 64 MiB each, `max_download_mb` (default 512) in all.
+
+## Changes from version 3
+
+- Accounts: `AUTH_CHALLENGE`, `AUTH`, `AUTH_RESULT`; players are in the world only after logging in.
+- REJECT reasons 6 (banned) and 7 (not on the whitelist).
 
 ## Changes from version 2
 

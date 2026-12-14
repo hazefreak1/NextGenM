@@ -24,6 +24,8 @@
 #define NGM_PID_FILE NGM_DATA_DIR "/client.pid" /* lets tools stop this payload */
 #define NGM_CACHE_DIR NGM_DATA_DIR "/cache"    /* resource files of modded servers, logos */
 #define NGM_CHAT_FILE NGM_DATA_DIR "/chat.txt" /* lines put here (e.g. over FTP) are sent as chat */
+#define NGM_ACCOUNT_FILE NGM_DATA_DIR "/account.txt"   /* line 1: account name, line 2: password */
+#define NGM_ACCOUNTS_FILE NGM_DATA_DIR "/accounts.txt" /* remembered logins (keys, no passwords) */
 
 
 static uint64_t now_ms(void) {
@@ -58,6 +60,44 @@ static void chat_file_poll(ngm_client *client) {
     }
     fclose(f);
     remove(NGM_CHAT_FILE);
+}
+
+/* Accounts, until the in-game menu draws the account screen: account.txt
+   holds name and password. Log in; an unknown account is created. Once it
+   worked the login is remembered (accounts.txt) and happens by itself. */
+static void account_poll(ngm_client *client) {
+    static int step;             /* 0 = nothing sent, 1 = login sent, 2 = create sent, 3 = given up */
+    static int told;
+    char name[64], pw[128];
+    FILE *f;
+    ngm_auth_state a = ngm_client_auth_state(client);
+    if (a == NGM_AUTH_NONE || a == NGM_AUTH_OK) {
+        step = 0;
+        told = 0;
+        return;
+    }
+    if (a != NGM_AUTH_NEEDED) return;
+    f = fopen(NGM_ACCOUNT_FILE, "r");
+    if (!f) {
+        if (!told) printf("[NextGenM] this server needs an account: put your account name (line 1) and password (line 2) into %s\n", NGM_ACCOUNT_FILE);
+        told = 1;
+        return;
+    }
+    name[0] = pw[0] = 0;
+    if (fgets(name, sizeof(name), f)) name[strcspn(name, "\r\n")] = 0;
+    if (fgets(pw, sizeof(pw), f)) pw[strcspn(pw, "\r\n")] = 0;
+    fclose(f);
+    if (step == 0) {
+        step = 1;
+        printf("[NextGenM] account: log in as %s: %s\n", name, ngm_strerror(ngm_client_login(client, name, pw, 0, 1)));
+    } else if (step == 1 && ngm_client_auth_status(client) == NGM_AUTH_STATUS_UNKNOWN_ACCOUNT) {
+        step = 2;
+        printf("[NextGenM] account: create %s: %s\n", name, ngm_strerror(ngm_client_login(client, name, pw, 1, 1)));
+    } else if (step < 3) {
+        step = 3;
+        printf("[NextGenM] account: %s – fix %s and reconnect\n", ngm_client_auth_message(client), NGM_ACCOUNT_FILE);
+    }
+    memset(pw, 0, sizeof(pw));
 }
 
 static void autoconnect_try(ngm_client *client, const char *address) {
@@ -98,6 +138,7 @@ int main(void) {
     read_line(NGM_NAME_FILE, cfg.name, sizeof(cfg.name));
     if (!ngm_name_is_valid(cfg.name)) snprintf(cfg.name, sizeof(cfg.name), "PS5-Player");
     snprintf(cfg.cache_dir, sizeof(cfg.cache_dir), "%s", NGM_CACHE_DIR);
+    snprintf(cfg.accounts_file, sizeof(cfg.accounts_file), "%s", NGM_ACCOUNTS_FILE);
 
     ps5_game_api(&api);
     client = ngm_client_create(&cfg, &api);
@@ -130,6 +171,7 @@ int main(void) {
                 last_chat = t;
                 chat_file_poll(client);
             }
+            account_poll(client);
         }
         ps5_game_poll(menu, t);
         ngm_menu_update(menu, t);

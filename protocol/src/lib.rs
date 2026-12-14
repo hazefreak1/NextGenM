@@ -1,4 +1,4 @@
-//! NextGenM network protocol, version 3. See `docs/PROTOCOL.md`.
+//! NextGenM network protocol, version 4. See `docs/PROTOCOL.md`.
 //!
 //! The C client (`client/core/src/ngm_protocol.c`) implements the same format;
 //! CI tests both against each other.
@@ -20,7 +20,7 @@ pub mod value;
 use std::fmt;
 
 pub const MAGIC: [u8; 2] = *b"NG";
-pub const PROTOCOL_VERSION: u8 = 3;
+pub const PROTOCOL_VERSION: u8 = 4;
 pub const DEFAULT_PORT: u16 = 27450;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_PACKET: usize = 1200;
@@ -210,6 +210,28 @@ pub enum Message {
     FilesReady { ok: u16, failed: u16 },
     /// S→C: short on-screen text.
     Notice { text: String },
+    /// S→C, right after WELCOME on a server with accounts: log in or create
+    /// an account. `salt` is the server's (fixed), `nonce` new per session.
+    AuthChallenge {
+        flags: u8,
+        salt: [u8; AUTH_SALT_LEN],
+        nonce: [u8; 32],
+    },
+    /// C→S: `mode` AUTH_LOGIN (proof = HMAC-SHA256(key, nonce ‖ token)) or
+    /// AUTH_REGISTER (proof = key). key = PBKDF2-HMAC-SHA256(password,
+    /// salt ‖ lower(account), AUTH_ITERATIONS, 32).
+    Auth {
+        mode: u8,
+        account: String,
+        proof: [u8; 32],
+    },
+    /// S→C: the answer (`AUTH_*` status). On success the player is in the world.
+    AuthResult {
+        status: u8,
+        account_id: u32,
+        account: String,
+        message: String,
+    },
 }
 
 pub mod msg_kind {
@@ -221,6 +243,33 @@ pub mod msg_kind {
     pub const FILES_END: u8 = 0x06;
     pub const FILES_READY: u8 = 0x07;
     pub const NOTICE: u8 = 0x08;
+    pub const AUTH_CHALLENGE: u8 = 0x09;
+    pub const AUTH: u8 = 0x0A;
+    pub const AUTH_RESULT: u8 = 0x0B;
+}
+
+/// Accounts: PBKDF2 rounds clients use to turn a password into a key.
+pub const AUTH_ITERATIONS: u32 = 20_000;
+pub const AUTH_SALT_LEN: usize = 16;
+pub const AUTH_LOGIN: u8 = 0;
+pub const AUTH_REGISTER: u8 = 1;
+/// AUTH_RESULT status.
+pub mod auth_status {
+    pub const OK: u8 = 0;
+    pub const WRONG_PASSWORD: u8 = 1;
+    pub const UNKNOWN_ACCOUNT: u8 = 2;
+    pub const NAME_TAKEN: u8 = 3;
+    pub const INVALID_NAME: u8 = 4;
+    pub const TOO_MANY_TRIES: u8 = 5;
+    pub const BANNED: u8 = 6;
+    pub const NOT_WHITELISTED: u8 = 7;
+}
+
+/// Account names: 3–24 characters, letters, digits, `_` and `-`.
+pub fn is_valid_account_name(n: &str) -> bool {
+    (3..=24).contains(&n.len())
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -438,6 +487,9 @@ impl Message {
             Message::FilesEnd { .. } => msg_kind::FILES_END,
             Message::FilesReady { .. } => msg_kind::FILES_READY,
             Message::Notice { .. } => msg_kind::NOTICE,
+            Message::AuthChallenge { .. } => msg_kind::AUTH_CHALLENGE,
+            Message::Auth { .. } => msg_kind::AUTH,
+            Message::AuthResult { .. } => msg_kind::AUTH_RESULT,
         }
     }
 
@@ -493,6 +545,31 @@ impl Message {
                 w.u16(*failed);
             }
             Message::Notice { text } => w.str(text)?,
+            Message::AuthChallenge { flags, salt, nonce } => {
+                w.u8(*flags);
+                w.0.extend_from_slice(salt);
+                w.0.extend_from_slice(nonce);
+            }
+            Message::Auth {
+                mode,
+                account,
+                proof,
+            } => {
+                w.u8(*mode);
+                w.str(account)?;
+                w.0.extend_from_slice(proof);
+            }
+            Message::AuthResult {
+                status,
+                account_id,
+                account,
+                message,
+            } => {
+                w.u8(*status);
+                w.u32(*account_id);
+                w.str(account)?;
+                w.str(message)?;
+            }
         }
         Ok(())
     }
@@ -548,6 +625,22 @@ impl Message {
                 failed: r.u16()?,
             },
             msg_kind::NOTICE => Message::Notice { text: r.str()? },
+            msg_kind::AUTH_CHALLENGE => Message::AuthChallenge {
+                flags: r.u8()?,
+                salt: r.take(AUTH_SALT_LEN)?.try_into().unwrap(),
+                nonce: r.take(32)?.try_into().unwrap(),
+            },
+            msg_kind::AUTH => Message::Auth {
+                mode: r.u8()?,
+                account: r.str()?,
+                proof: r.sha()?,
+            },
+            msg_kind::AUTH_RESULT => Message::AuthResult {
+                status: r.u8()?,
+                account_id: r.u32()?,
+                account: r.str()?,
+                message: r.str()?,
+            },
             other => return Err(DecodeError::UnknownType(other)),
         })
     }

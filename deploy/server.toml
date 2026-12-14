@@ -34,11 +34,16 @@ allowed_platforms = ["ps5", "xbox", "pc"]
 # Chat messages a player may send per 10 seconds.
 chat_per_10s = 10
 
+# Accounts: every player logs in, or creates an account once, before joining.
+# Each account gets a fixed id (scripts: GetPlayerAccountId) – for save games,
+# bans ("account:12") and admins. Kept in data_dir/accounts.json.
+accounts = true
+
 # ---- admins, bans, whitelist (docs/SCRIPTING.md#admins-bans-whitelist)
 # Where bans.json, whitelist.json and the scripts' KVP stores are kept.
 # "" = the working directory (/var/lib/nextgenm under systemd and Docker).
 data_dir = ""
-# Admins by identifier: "ip:203.0.113.5" or "name:Player".
+# Admins by identifier: "account:1", "ip:203.0.113.5" or "name:Player".
 admins = []
 # "/login <password>" in the chat makes a player admin ("" = off, else at
 # least 8 characters). The chat is not encrypted: use a password used nowhere else.

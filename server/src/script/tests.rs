@@ -40,6 +40,7 @@ fn world() -> World {
         3,
         PlayerView {
             admin: false,
+            account_id: 12,
             identifiers: vec!["ip:10.0.0.1".into(), "name:lucia".into()],
             name: "Lucia".into(),
             platform: "ps5".into(),

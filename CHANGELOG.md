@@ -5,7 +5,15 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
+**Protocol version 4** (accounts): update server and payload together.
+
 ### Added
+- **Accounts on both kinds of server** (`accounts = true`, default): before joining, every player logs in or creates an account once; until then they are not in the world. Each account gets a fixed id for save games (`GetPlayerAccountId`), bans and admins (`account:<id>`); the player's name is the account name. The password never leaves the client: PBKDF2-HMAC-SHA256 key, login by HMAC over a per-session nonce; the server stores the key in `data_dir/accounts.json`. A second login ends the first session; 5 wrong tries end the session; 180 s to log in.
+- **Account screen** in the Online Mode menu (log in, create account with repeated password, leave), opening by itself; passwords marked as hidden input; logins remembered per server (`accounts_file`, keys only).
+- PS5: `account.txt` (name, password) logs in or creates the account until the in-game menu is drawn; remembered in `accounts.txt`.
+- Simulator: `--account`, `--password`; the menu test creates an account through the account screen.
+- HMAC-SHA256 and PBKDF2 in the C core, tested against RFC vectors and the server.
+- Pending messages (e.g. why) are sent before a player is kicked.
 - **Admins, bans, whitelist.** Identifiers like on FiveM (`ip:…`, `name:…`); admins from `admins` in the config, `/login <password>` (`admin_password`) or the console (`admin <id>`). `kick`, `ban <id> [30m|2h|7d|perm] [reason]`, `unban <identifier|#n>`, `bans`, `whitelist on|off|add|remove|list` in the chat (admins) and the console. Bans and the whitelist are kept in `bans.json` / `whitelist.json` in the new `data_dir`. Banned players see the reason and the time left (REJECT reasons 6 and 7, no protocol change).
 - Restricted resource commands (`RegisterCommand(…, true)`) work for admins in the chat.
 - **Scripting:** `exports` between resources, a key/value store per resource (`SetResourceKvp…`/`GetResourceKvp…`, kept in `data_dir/kvp/`), `hot_reload` (resources restart when their files change), `BanPlayer`, `IsPlayerAdmin`, `GetPlayerIdentifiers`, `ExecuteCommand`.

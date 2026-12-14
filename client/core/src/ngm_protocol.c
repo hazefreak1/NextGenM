@@ -144,6 +144,16 @@ int ngm_encode_msg_event(uint8_t *buf, size_t cap, const char *name, const uint8
     return w_done(&w);
 }
 
+int ngm_encode_msg_auth(uint8_t *buf, size_t cap, uint8_t mode, const char *account, const uint8_t proof[32]) {
+    wr w = {buf, cap, 0, 0};
+    if (!buf || !account || !proof) return NGM_ERR_ARG;
+    w_u8(&w, NGM_MSG_AUTH);
+    w_u8(&w, mode);
+    w_str(&w, account);
+    w_bytes(&w, proof, 32);
+    return w_done(&w);
+}
+
 int ngm_encode_msg_files_ready(uint8_t *buf, size_t cap, uint16_t ok, uint16_t failed) {
     wr w = {buf, cap, 0, 0};
     if (!buf) return NGM_ERR_ARG;
@@ -340,6 +350,17 @@ int ngm_decode_message(const uint8_t *buf, size_t len, ngm_message *out) {
     case NGM_MSG_NOTICE:
         r_str(&r, out->u.notice.text, sizeof(out->u.notice.text));
         break;
+    case NGM_MSG_AUTH_CHALLENGE:
+        out->u.auth_challenge.flags = r_u8(&r);
+        r_copy(&r, out->u.auth_challenge.salt, NGM_AUTH_SALT_LEN);
+        r_copy(&r, out->u.auth_challenge.nonce, 32);
+        break;
+    case NGM_MSG_AUTH_RESULT:
+        out->u.auth_result.status = r_u8(&r);
+        out->u.auth_result.account_id = r_u32(&r);
+        r_str(&r, out->u.auth_result.account, sizeof(out->u.auth_result.account));
+        r_str(&r, out->u.auth_result.message, sizeof(out->u.auth_result.message));
+        break;
     default:
         return NGM_ERR_TYPE;
     }
@@ -362,6 +383,18 @@ int ngm_name_is_valid(const char *name) {
         if (c != ' ') non_space = 1;
     }
     return non_space;
+}
+
+int ngm_account_name_is_valid(const char *n) {
+    size_t i, len;
+    if (!n) return 0;
+    len = strlen(n);
+    if (len < 3 || len > 24) return 0;
+    for (i = 0; i < len; i++) {
+        char c = n[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return 0;
+    }
+    return 1;
 }
 
 int ngm_chat_is_valid(const char *text) {

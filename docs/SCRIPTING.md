@@ -41,9 +41,28 @@ Two example resources come with the server (`deploy/resources/`):
 - **basic** – `/help`, `/players`, `/tp x y z`, `/car <model key>`, `/me`, a welcome message (`motd` convar), join/leave messages, `announce` (console only).
 - **assets-demo** – files for clients (a client script, a JSON file), reading the same file on the server, a client event, a net event from clients.
 
+## Accounts
+
+Both kinds of server have accounts (`accounts = true`, the default): before joining, every player logs in – or creates an account once – in the in-game account screen. The account belongs to this server and gets a fixed **account id**. Scripts use it for anything that should outlive a session:
+
+```lua
+AddEventHandler('playerJoining', function()
+    local acc = GetPlayerAccountId(source)      -- 1, 2, 3 … (nil without accounts)
+    local save = json.decode(GetResourceKvpString('save:' .. acc) or '{}')
+    SendNotice(source, ('Welcome back, %s – level %d'):format(GetPlayerName(source), save.level or 1))
+end)
+
+AddEventHandler('playerDropped', function()
+    local acc = GetPlayerAccountId(source)
+    SetResourceKvp('save:' .. acc, json.encode({ level = 5 }))
+end)
+```
+
+The player's name in game is the account name. Accounts are kept in `data_dir/accounts.json`; the password is never sent or stored (see docs/PROTOCOL.md, *Accounts*). `account:<id>` works as an identifier for `admins`, `ban` and the whitelist.
+
 ## Admins, bans, whitelist
 
-Players are recognised by **identifiers**, as on FiveM: `ip:203.0.113.5` and `name:benni` (names in lower case). There are no accounts yet, so names can be taken by anyone and an address can be shared (one home network) – a practical guard, not a proof of identity.
+Players are recognised by **identifiers**, as on FiveM: `account:12`, `ip:203.0.113.5` and `name:benni` (names in lower case). With accounts, `account:` and `name:` are protected by the password; `ip:` can be shared (one home network).
 
 **Admins** are named in `server.toml` (`admins = ["name:Benni", "ip:192.168.1.10"]`), log in with `/login <password>` (`admin_password`, at least 8 characters – the chat is not encrypted, use a password used nowhere else), or are made admin from the console (`admin <id>`, until they leave).
 
@@ -143,7 +162,8 @@ SetTimeout(5000, function() print('5 s later') end)
 | `DropPlayer(id, reason)` | kicks the player |
 | `BanPlayer(id, duration, reason)` | `duration`: minutes, or `"30m"`, `"2h"`, `"7d"`, `"perm"`; bans name and address |
 | `IsPlayerAdmin(id)` | true for admins |
-| `GetPlayerIdentifiers(id)` | `{"ip:…", "name:…"}` |
+| `GetPlayerIdentifiers(id)` | `{"ip:…", "name:…", "account:…"}` |
+| `GetPlayerAccountId(id)` | the account id (nil on a server without accounts) |
 | `SetPlayerModel(id, model)` | how the player looks for everyone else (64-bit ped model key as hex text; nil = default). Unknown models fall back to the default on the console |
 | `SendNotice(target, text)` | on-screen notice (-1 = everyone) |
 | `SendChatMessage(target, author, text)` | chat line (-1 = everyone) |

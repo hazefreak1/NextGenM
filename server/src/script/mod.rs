@@ -41,6 +41,8 @@ pub const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct PlayerView {
     pub admin: bool,
+    /// 0 = no accounts on this server
+    pub account_id: u32,
     pub identifiers: Vec<String>,
     pub name: String,
     pub platform: String,
@@ -960,6 +962,13 @@ impl ScriptHost {
                 Ok(())
             })?,
         )?;
+        with_player(&lua, self.shared.clone(), "GetPlayerAccountId", |_, p| {
+            Ok(if p.account_id == 0 {
+                LuaValue::Nil
+            } else {
+                LuaValue::Integer(i64::from(p.account_id))
+            })
+        })?;
         with_player(&lua, self.shared.clone(), "IsPlayerAdmin", |_, p| {
             Ok(LuaValue::Boolean(p.admin))
         })?;

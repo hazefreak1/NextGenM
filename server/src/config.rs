@@ -53,6 +53,10 @@ pub struct Config {
     pub whitelist: bool,
     /// Modded servers: restart a resource when one of its files changes.
     pub hot_reload: bool,
+    /// Every player logs in or creates an account (once) before joining;
+    /// accounts get fixed ids (scripts: GetPlayerAccountId). Kept in
+    /// data_dir/accounts.json.
+    pub accounts: bool,
 
     /// Directory of the config file (relative paths start here).
     #[serde(skip)]
@@ -84,6 +88,7 @@ impl Default for Config {
             admin_password: String::new(),
             whitelist: false,
             hot_reload: false,
+            accounts: true,
             base_dir: PathBuf::from("."),
         }
     }
@@ -176,7 +181,7 @@ impl Config {
         for a in &self.admins {
             if crate::admin::normalize(a).is_none() {
                 return Err(ConfigError(format!(
-                    "admins: '{a}' is no identifier (use \"ip:1.2.3.4\" or \"name:Player\")"
+                    "admins: '{a}' is no identifier (use \"account:1\", \"ip:1.2.3.4\" or \"name:Player\")"
                 )));
             }
         }

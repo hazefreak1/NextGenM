@@ -19,6 +19,13 @@ typedef enum ngm_conn_state {
     NGM_CONN_CONNECTED = 2
 } ngm_conn_state;
 
+typedef enum ngm_auth_state {
+    NGM_AUTH_NONE = 0,    /* not connected, or the server has no accounts */
+    NGM_AUTH_NEEDED,      /* the server asks: log in or create an account (show the account screen) */
+    NGM_AUTH_PENDING,     /* sent, waiting for the answer */
+    NGM_AUTH_OK           /* logged in: in the world */
+} ngm_auth_state;
+
 typedef struct ngm_client_config {
     uint8_t platform;        /* enum ngm_platform */
     uint32_t game_version;   /* build of the game, set by the platform port */
@@ -30,6 +37,10 @@ typedef struct ngm_client_config {
     /* 1 = do not run the client scripts of modded servers (they are still
        downloaded). Default 0: they run, sandboxed (docs/SCRIPTING.md). */
     int no_client_scripts;
+    /* Remembered logins ("stay logged in"), e.g. "/data/nextgenm/accounts.txt".
+       Empty = never remembered. Holds a key derived from the password, never
+       the password itself. */
+    char accounts_file[200];
 } ngm_client_config;
 
 typedef struct ngm_remote_info {
@@ -72,6 +83,20 @@ int ngm_client_send_chat(ngm_client *c, const char *text);
 /* Triggers a server event (a script's RegisterNetEvent) – reliable.
    args: built with ngm_args_begin/... (ngm_value.h), may be NULL/0. */
 int ngm_client_send_event(ngm_client *c, const char *name, const uint8_t *args, size_t args_len);
+
+/* Accounts: when ngm_client_auth_state() is NGM_AUTH_NEEDED, log in (create = 0)
+   or create the account (create = 1, password at least 6 characters).
+   remember = 1 logs in by itself next time. The password never leaves the
+   client (docs/PROTOCOL.md). Returns NGM_OK or < 0. */
+int ngm_client_login(ngm_client *c, const char *account, const char *password, int create, int remember);
+ngm_auth_state ngm_client_auth_state(const ngm_client *c);
+/* The server's last answer (NGM_AUTH_STATUS_*, -1 = none) and its text. */
+int ngm_client_auth_status(const ngm_client *c);
+const char *ngm_client_auth_message(const ngm_client *c);
+uint32_t ngm_client_account_id(const ngm_client *c);
+const char *ngm_client_account_name(const ngm_client *c);
+/* Forgets the remembered login for the current server (e.g. "log out"). */
+void ngm_client_forget_login(ngm_client *c);
 
 ngm_conn_state ngm_client_state(const ngm_client *c);
 /* Human-readable reason for the last disconnect/failure ("" if none). */
