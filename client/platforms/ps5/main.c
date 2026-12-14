@@ -127,6 +127,7 @@ static void autoconnect_try(ngm_client *client, const char *address) {
 static int g_ipc_listen = -1, g_ipc_conn = -1;
 static char g_ipc_buf[NGM_IPC_LINE_MAX];
 static size_t g_ipc_len;
+static int g_autoconnect_off; /* the launcher took over */
 static int g_launch_pending; /* the launcher is up: start the game once a server is joined */
 static int g_launched;        /* this session started the game */
 
@@ -173,6 +174,10 @@ static void ipc_line(ngm_client *client, ngm_menu *menu, const char *line, int g
         ipc_answer(out);
         return;
     case NGM_IPC_OPEN:
+        /* the launcher replaces autoconnect: drop its connection so only a
+           server picked in the list starts the game */
+        if (!game_running) ngm_client_disconnect(client);
+        g_autoconnect_off = 1;
         ngm_menu_open(menu, t);
         g_launch_pending = !game_running; /* a server chosen here starts the game */
         g_launched = 0;
@@ -329,7 +334,8 @@ int main(void) {
         launch_poll(client, game_running);
         static uint64_t last_try;
         /* autoconnect: connect again after a lost connection (e.g. a game restart) */
-        if (autoconnect[0] && ngm_client_state(client) == NGM_CONN_DISCONNECTED && t - last_try >= 10000) {
+        if (autoconnect[0] && !g_autoconnect_off && ngm_client_state(client) == NGM_CONN_DISCONNECTED &&
+            t - last_try >= 10000) {
             last_try = t;
             autoconnect_try(client, autoconnect);
         }
