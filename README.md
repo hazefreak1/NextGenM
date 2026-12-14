@@ -28,11 +28,11 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | PS5: characters walk and run with the game's own animation | ✅ tested on the console |
 | PS5: characters are deleted when a player leaves | ✅ tested on the console |
 | PS5: survives a game restart (finds the new game, makes the characters again) | ✅ tested on the console |
-| PS5: vehicles (see others drive, ride along) | 🚧 written, console test running |
+| PS5: vehicles (see others drive, ride along, they ride with you) | ✅ tested on the console (creating a vehicle can still fail now and then, see research notes) |
 | PS5: **Online Mode** entry in the main menu | 🔜 planned (until then: `autoconnect.txt`) |
 | Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
-What works in game today: join a server and see the other players walk and run. Nothing else yet, on purpose (see the roadmap in [CHANGELOG.md](CHANGELOG.md)).
+What works in game today: join a server, see the other players walk, run and drive, and ride along in each other's cars. Nothing else yet, on purpose (see the roadmap in [CHANGELOG.md](CHANGELOG.md)).
 
 ## Try it on a PS5
 
