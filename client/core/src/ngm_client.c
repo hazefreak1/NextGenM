@@ -328,6 +328,15 @@ void ngm_client_update(ngm_client *c, uint64_t now_ms) {
     }
 }
 
+void ngm_client_keepalive(ngm_client *c, uint64_t now_ms) {
+    uint8_t buf[64];
+    int n;
+    if (!c || c->state != NGM_CONN_CONNECTED || now_ms - c->last_ping_ms < PING_INTERVAL_MS) return;
+    n = ngm_encode_ping(buf, sizeof(buf), c->token, ++c->ping_id);
+    send_raw(c, buf, n);
+    c->last_ping_ms = c->last_ping_sent_ms = now_ms;
+}
+
 /* ------------------------------------------------------------ getters */
 
 ngm_conn_state ngm_client_state(const ngm_client *c) { return c ? c->state : NGM_CONN_DISCONNECTED; }

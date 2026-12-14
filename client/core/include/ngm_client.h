@@ -45,6 +45,11 @@ int ngm_client_connect(ngm_client *c, const char *host, uint16_t port, uint64_t 
 /* Call often (every 5–20 ms) with a monotonic millisecond clock. */
 void ngm_client_update(ngm_client *c, uint64_t now_ms);
 
+/* Only sends a ping when one is due, so the server does not time us out.
+   Safe to call from inside a game callback that blocks for seconds
+   (ngm_client_update is not); receiving waits for the next update. */
+void ngm_client_keepalive(ngm_client *c, uint64_t now_ms);
+
 /* Leaves the server and despawns all remote players. */
 void ngm_client_disconnect(ngm_client *c);
 

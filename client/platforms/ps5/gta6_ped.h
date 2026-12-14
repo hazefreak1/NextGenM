@@ -84,4 +84,9 @@ int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const flo
 /* Last error text (for the payload log). */
 const char *gta6_ped_error(void);
 
+/* Called now and then while a creation waits for the game (seconds at
+   worst), so the caller can keep its server connection alive. Must not
+   create or remove entities. NULL turns it off. */
+void gta6_set_idle(void (*fn)(void *), void *user);
+
 #endif

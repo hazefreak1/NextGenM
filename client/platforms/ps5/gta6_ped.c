@@ -53,6 +53,21 @@ static char g_err[160];
 
 const char *gta6_ped_error(void) { return g_err; }
 
+/* Waits inside a creation can take seconds: let the caller keep its
+   connection alive meanwhile (see gta6_set_idle). */
+static void (*g_idle)(void *);
+static void *g_idle_user;
+void gta6_set_idle(void (*fn)(void *), void *user) {
+    g_idle = fn;
+    g_idle_user = user;
+}
+#ifdef NGM_PS5
+static void idle_wait(unsigned us) {
+    if (g_idle) g_idle(g_idle_user);
+    usleep(us);
+}
+#endif
+
 static void set_err(const char *msg) { snprintf(g_err, sizeof(g_err), "%s", msg); }
 
 static const uint8_t SITE_ORIG[6] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57};
@@ -219,7 +234,7 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
     while (ms_now() - t0 < 3000) {
         if (rd(pid, mb, &flag, 4) != 0) return -1;
         if (flag == MB_FLAG_DONE) return out ? rd(pid, mb + MB_RET, out, 8) : 0;
-        usleep(1000);
+        idle_wait(1000);
     }
     if (flag == MB_FLAG_SCRIPT) { /* never taken: withdraw it */
         uint32_t idle = MB_FLAG_IDLE;
@@ -295,7 +310,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
             loaded = 1;
             break;
         }
-        usleep(30 * 1000);
+        idle_wait(30 * 1000);
     }
     if (!loaded) {
         set_err("model not loaded");
@@ -356,7 +371,7 @@ uint64_t gta6_ped_spawn(int pid, const gta6_offsets *o, uint64_t model_hash, con
         while (ms_now() - t0 < 6000) {
             if (rd(pid, block + 16, &status, 4) != 0) break;
             if (status) break;
-            usleep(20 * 1000);
+            idle_wait(20 * 1000);
         }
         if (status == 1) rd(pid, block + 8, &ped, 8);
         else set_err(status ? "game reported a creation error" : "no answer within 6 s");
@@ -676,10 +691,10 @@ uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const fl
             snprintf(g_err, sizeof(g_err), "vehicle request refused (status %d)", (int)status);
             goto done;
         }
-        usleep(30 * 1000);
+        idle_wait(30 * 1000);
     }
     t0 = ms_now();
-    while (!veh && ms_now() - t0 < 3000) { /* the new vehicle: a newly used slot with our model */
+    while (!veh && ms_now() - t0 < 8000) { /* the new vehicle: a newly used slot with our model */
         if (pool_read(pid, o, &after) == 0 && after.items == before.items && after.stride == before.stride) {
             for (i = 0; i < after.count && !veh; i++) {
                 uint64_t v = after.items + (uint64_t)i * after.stride;
@@ -688,7 +703,7 @@ uint64_t gta6_veh_spawn(int pid, const gta6_offsets *o, uint64_t model, const fl
                 if (veh_model(pid, v) == model) veh = v;
             }
         }
-        if (!veh) usleep(30 * 1000);
+        if (!veh) idle_wait(30 * 1000);
     }
     if (!veh) set_err("vehicle did not appear");
 done:

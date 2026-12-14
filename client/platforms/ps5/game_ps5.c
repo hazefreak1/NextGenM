@@ -181,6 +181,8 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
  * ped is placed directly instead, as before. */
 
 #define MAX_PEDS 32
+#define STEP_MS 100           /* steer remotes this often between snapshots */
+#define STEP_MAX_AGE_MS 2000  /* not from a state older than this: the player is gone */
 
 typedef struct remote_ped {
     uint64_t ped;   /* address in the game, 0 = slot unused */
@@ -198,6 +200,11 @@ typedef struct remote_ped {
     uint64_t seated;
     int seat;
     uint64_t seat_check_ms;
+    /* the newest network state, kept so the ped and its vehicle are steered
+       between snapshots too (dead reckoning from its age) */
+    ngm_player_state last;
+    uint64_t last_ms, step_ms;
+    int have_last;
 } remote_ped;
 
 /* The local player's vehicle, polled every 500 ms (natives). */
@@ -364,7 +371,7 @@ static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], flo
 
 /* Handles a remote player who is in a vehicle. Returns 1 when the ped is (or
  * is being) seated, 0 to let it walk instead. */
-static int remote_vehicle(remote_ped *r, const ngm_player_state *s) {
+static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age_ms) {
     const int pid = g_game.pid;
     const gta6_offsets *o = g_game.off;
     uint64_t now = mono_ms(), target = 0;
@@ -403,7 +410,7 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s) {
                    (unsigned long long)r->car);
         }
         if (gta6_veh_read(pid, r->car, cpos, &h, &pitch, &roll, NULL) == 0) {
-            int a = ngm_drive_step(cpos, s, 0, &c);
+            int a = ngm_drive_step(cpos, s, (float)age_ms / 1000.0f, &c);
             if (a != NGM_DRIVE_NONE &&
                 gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll, c.heading, c.vel) != 0 &&
                 r->fails++ == 0)
@@ -444,11 +451,10 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s) {
     return 1;
 }
 
+static void remote_step(remote_ped *r, uint32_t age_ms);
+
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
     remote_ped *r;
-    float pos[3], heading;
-    ngm_loco_cmd c;
-    int rc = 0;
     (void)user;
     if (!g_game.off) return;
     peds_check_process();
@@ -461,12 +467,27 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
         ps5_remote_spawn(user, id, "(again)", NGM_PLATFORM_UNKNOWN, s);
         return;
     }
+    r->last = *s;
+    r->last_ms = mono_ms();
+    r->have_last = 1;
+    remote_step(r, 0);
+}
+
+/* Steers one remote player's ped (or vehicle) toward its state, age_ms after
+   the state arrived: on every snapshot and, between them, from ps5_game_poll. */
+static void remote_step(remote_ped *r, uint32_t age_ms) {
+    const ngm_player_state *s = &r->last;
+    float pos[3], heading;
+    ngm_loco_cmd c;
+    int rc = 0;
+    uint16_t id = r->id;
+    r->step_ms = mono_ms();
     if (!r->have_ref || gta6_ped_read(g_game.pid, r->ped, pos, &heading) != 0) {
         gta6_ped_place(g_game.pid, r->ped, s->pos, s->heading);
         return;
     }
-    if (g_vehicles_ok > 0 && remote_vehicle(r, s)) return; /* seated: the vehicle moves it */
-    switch (ngm_loco_step(&r->loco, pos, heading, s, 0, (uint32_t)mono_ms(), &c)) {
+    if (g_vehicles_ok > 0 && remote_vehicle(r, s, age_ms)) return; /* seated: the vehicle moves it */
+    switch (ngm_loco_step(&r->loco, pos, heading, s, age_ms, (uint32_t)r->step_ms, &c)) {
     case NGM_LOCO_WALK:
         rc = gta6_ped_walk(g_game.pid, g_game.off, &r->ref, c.target, c.blend, c.heading);
         break;
@@ -532,8 +553,17 @@ int ps5_game_install_hooks(ngm_menu *menu) {
 }
 
 void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
+    int i;
+    uint64_t now = mono_ms();
     (void)menu;
     (void)now_ms;
+    /* between snapshots: keep steering every remote from its last state */
+    if (g_game.off)
+        for (i = 0; i < MAX_PEDS; i++) {
+            remote_ped *r = &g_peds[i];
+            if (r->ped && r->have_last && now - r->step_ms >= STEP_MS && now - r->last_ms < STEP_MAX_AGE_MS)
+                remote_step(r, (uint32_t)(now - r->last_ms));
+        }
     /* TODO(game): drain a lock-free queue filled by the game-thread hooks:
      *   button  -> ngm_menu_input(menu, ..., now_ms)
      *   "Online Mode" chosen -> ngm_menu_open(menu, now_ms)

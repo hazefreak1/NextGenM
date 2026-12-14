@@ -184,6 +184,11 @@ static void test_menu_flow(void) {
     ngm_menu_input(m, NGM_IN_SECONDARY, 2000);
     CHECK(ngm_menu_servers(m)->count == 0);
 
+    /* keepalive: no effect without a connection, and NULL-safe */
+    ngm_client_keepalive(NULL, 5000);
+    ngm_client_keepalive(c, 5000);
+    CHECK(ngm_client_state(c) == NGM_CONN_DISCONNECTED);
+
     ngm_menu_destroy(m);
     ngm_client_destroy(c);
     remove(path);

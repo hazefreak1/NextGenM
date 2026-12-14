@@ -8,6 +8,7 @@
  * payload joins that server on start (you appear in the server's player list
  * and the log shows other players). */
 #include "game_ps5.h"
+#include "gta6_ped.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -28,6 +29,10 @@ static uint64_t now_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
+
+/* While a ped or vehicle is being created (seconds at worst) the server
+   must still hear from us. */
+static void keep_alive(void *client) { ngm_client_keepalive((ngm_client *)client, now_ms()); }
 
 static void read_line(const char *path, char *out, size_t cap) {
     FILE *f = fopen(path, "r");
@@ -82,6 +87,7 @@ int main(void) {
         printf("[NextGenM] start failed\n");
         return 1;
     }
+    gta6_set_idle(keep_alive, client);
 
     hooks = ps5_game_install_hooks(menu);
     printf("[NextGenM] loaded as \"%s\", game menu hooks: %s\n", cfg.name,
