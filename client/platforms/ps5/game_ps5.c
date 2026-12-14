@@ -223,6 +223,7 @@ typedef struct remote_ped {
     /* jump and crouch */
     int was_jumping, was_crouching;
     uint64_t jump_ms, duck_ms, pose_ms;
+    int stand_jump; /* jump from standing: 1 run state set, 2 the game reports it jumping, 3 landed */
     int pose_seen; /* what the ped reports: bit 0 jumping, bit 1 ducking, bit 2 read once (logged on change) */
 } remote_ped;
 
@@ -613,13 +614,15 @@ static void remote_step(remote_ped *r, uint32_t age_ms);
 #define JUMP_HOLD_MS 700 /* no walk orders this long after a jump */
 #define CROUCH_CHECK_MS 1000 /* how often a crouching ped is checked (and crouched again) */
 #define STAND_SPEED 1.0f /* m/s: below this a jump counts as one from standing */
+#define STAND_JUMP_MS 1200 /* longest a standing jump keeps the run state */
 
 /* Jump and crouch of a ped on foot, from the player's flags. Returns 1 while
    a fresh jump should not get a walk order.
    TASK_JUMP works only on a ped that moves [proven: standing peds did not
    jump, walking/running/sprinting ones did]. From standing, the ped is put in
-   the run state for the jump and back to idle at once: a real jump, about
-   1.3 m forward, which the position sync then corrects [measured on Jason]. */
+   the run state for the jump and back to idle when it lands [proven on a
+   remote ped: jump flag, +0.16 m, 0.07 m moved; idle before the landing
+   cancels the jump]. */
 static int remote_pose(remote_ped *r, const ngm_player_state *s) {
     int jumping = !!(s->flags & NGM_FLAG_JUMPING), crouching = !!(s->flags & NGM_FLAG_CROUCHING);
     uint64_t now = r->step_ms;
@@ -627,10 +630,13 @@ static int remote_pose(remote_ped *r, const ngm_player_state *s) {
     if (jumping && !r->was_jumping) {
         int standing = hypotf(s->vel[0], s->vel[1]) < STAND_SPEED;
         if (standing) gta6_ped_motion(g_game.pid, g_game.off, &r->ref, GTA6_MOTION_RUN);
-        if (gta6_ped_jump(g_game.pid, g_game.off, &r->ref) == 0) r->jump_ms = now;
-        else printf("[NextGenM] #%u: jump failed: %s\n", r->id, gta6_ped_error());
-        if (standing)
-            gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+        if (gta6_ped_jump(g_game.pid, g_game.off, &r->ref) == 0) {
+            r->jump_ms = now;
+            r->stand_jump = standing;
+        } else {
+            printf("[NextGenM] #%u: jump failed: %s\n", r->id, gta6_ped_error());
+            if (standing) gta6_ped_motion(g_game.pid, g_game.off, &r->ref, GTA6_MOTION_IDLE);
+        }
     }
     if (crouching != r->was_crouching) {
         printf("[NextGenM] #%u: %s\n", r->id, crouching ? "crouches" : "stands up");
@@ -639,7 +645,7 @@ static int remote_pose(remote_ped *r, const ngm_player_state *s) {
     }
     r->was_jumping = jumping;
     r->was_crouching = crouching;
-    if (now - r->pose_ms >= (jumping ? 100u : 250u)) {
+    if (now - r->pose_ms >= (jumping || r->stand_jump ? 50u : 250u)) {
         int j = 0, d = 0, seen;
         r->pose_ms = now;
         if (gta6_ped_pose(g_game.pid, g_game.off, &r->ref, r->ped, &j, &d) == 0) {
@@ -647,14 +653,22 @@ static int remote_pose(remote_ped *r, const ngm_player_state *s) {
                 printf("[NextGenM] #%u: ped reports jumping=%d ducking=%d\n", r->id, j, d);
                 r->pose_seen = seen;
             }
+            if (r->stand_jump == 1 && j) r->stand_jump = 2;
+            if (r->stand_jump == 2 && !j) r->stand_jump = 3; /* landed */
             /* crouch lost (a snap, a jump): crouch again; standing up likewise */
-            if (!j && d != crouching && now - r->duck_ms >= CROUCH_CHECK_MS) {
+            if (!j && !r->stand_jump && d != crouching && now - r->duck_ms >= CROUCH_CHECK_MS) {
                 gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
                 r->duck_ms = now;
             }
         }
     }
-    return r->jump_ms && now - r->jump_ms < JUMP_HOLD_MS;
+    /* landed, or no landing seen in time: out of the run state */
+    if (r->stand_jump == 3 || (r->stand_jump && now - r->jump_ms > STAND_JUMP_MS)) {
+        gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+        r->stand_jump = 0;
+        r->duck_ms = now;
+    }
+    return r->stand_jump || (r->jump_ms && now - r->jump_ms < JUMP_HOLD_MS);
 }
 
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
