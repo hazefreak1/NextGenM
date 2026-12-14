@@ -297,6 +297,19 @@ impl Lobby {
             ));
             return;
         }
+        // Same machine and player from a new port: the client was restarted
+        // (e.g. a replaced console payload). Drop the old session now instead
+        // of letting it linger as a ghost until it times out.
+        let trimmed = name.trim();
+        let stale: Vec<SocketAddr> = self
+            .players
+            .values()
+            .filter(|p| p.addr.ip() == from.ip() && p.platform == platform && p.name == trimmed)
+            .map(|p| p.addr)
+            .collect();
+        for addr in stale {
+            self.remove(addr, LeaveReason::Quit, out);
+        }
         if self.players.len() >= usize::from(self.cfg.max_players) {
             out.push((
                 from,
@@ -450,6 +463,23 @@ mod tests {
             ) if *to == a => (*player_id, *session_token),
             other => panic!("expected welcome, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejoin_from_new_port_replaces_old_session() {
+        let (mut l, now) = lobby(Config::default());
+        let old: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+        let new: SocketAddr = "10.0.0.5:4001".parse().unwrap();
+        let other: SocketAddr = "10.0.0.6:4000".parse().unwrap();
+        join(&mut l, old, "Benni", now);
+        join(&mut l, other, "Benni", now); // another machine keeps its session
+        let out = l.handle_datagram(new, &hello("Benni", 8), now);
+        assert!(out
+            .iter()
+            .any(|(to, p)| *to == new && matches!(p, Packet::Welcome { .. })));
+        assert_eq!(l.players.len(), 2);
+        assert!(!l.players.contains_key(&old));
+        assert!(l.players.contains_key(&new) && l.players.contains_key(&other));
     }
 
     fn state_pkt(token: u32, seq: u32, x: f32) -> Vec<u8> {

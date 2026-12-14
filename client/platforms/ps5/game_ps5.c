@@ -224,8 +224,64 @@ void ps5_game_set_player_id(uint16_t id) { g_my_id = id; }
 
 static remote_ped g_peds[MAX_PEDS];
 static int g_peds_pid = -1;
+
+/* What we created, on disk: when this payload is replaced while the game keeps
+   running, the next one removes our leftovers instead of leaving them standing. */
+#define ENTITIES_FILE "/data/nextgenm/entities.txt"
+static int g_entities_dirty, g_leftovers_pid = -1;
+static uint64_t g_entities_saved_ms;
 static int g_natives_ok = 0; /* 1 = natives checked for this process, -1 = unusable */
 static int g_vehicles_ok = 0; /* same for the vehicle functions */
+
+static void entities_save(void) {
+    FILE *f = fopen(ENTITIES_FILE, "w");
+    int i;
+    if (!f) return;
+    fprintf(f, "pid %d\n", g_game.pid);
+    for (i = 0; i < MAX_PEDS; i++) {
+        if (g_peds[i].ped) fprintf(f, "ped %llx\n", (unsigned long long)g_peds[i].ped);
+        if (g_peds[i].car) fprintf(f, "veh %llx %llx\n", (unsigned long long)g_peds[i].car,
+                                   (unsigned long long)g_peds[i].car_model);
+    }
+    fclose(f);
+}
+
+/* Once per game process: delete what an earlier payload left in it. */
+static void leftovers_remove(void) {
+    FILE *f;
+    char kind[8];
+    unsigned long long a, model;
+    int pid = -1, peds = 0, vehs = 0;
+    uint64_t player = 0, player_veh = 0;
+    g_leftovers_pid = g_game.pid;
+    f = fopen(ENTITIES_FILE, "r");
+    if (!f) return;
+    if (fscanf(f, "pid %d\n", &pid) != 1 || pid != g_game.pid) { /* another game process: all gone already */
+        fclose(f);
+        return;
+    }
+    if (game_read(g_game.off->ped.player_ped, &player, 8) == 0 && player) {
+        gta6_ref ref;
+        int seat;
+        if (gta6_ped_ref(g_game.pid, g_game.off, player, &ref) == 0)
+            gta6_ped_vehicle(g_game.pid, g_game.off, &ref, &player_veh, &seat);
+    }
+    while (fscanf(f, "%7s %llx", kind, &a) == 2) {
+        if (!strcmp(kind, "ped")) {
+            if (a && a != player && gta6_ped_delete(g_game.pid, g_game.off, a) == 0) peds++;
+        } else if (!strcmp(kind, "veh") && fscanf(f, " %llx", &model) == 1) {
+            uint64_t m = 0;
+            float p[3], h;
+            /* only if that slot still holds our model, and never the one we sit in */
+            if (a && a != player_veh && gta6_veh_read(g_game.pid, a, p, &h, NULL, NULL, &m) == 0 && m == model &&
+                gta6_veh_delete(g_game.pid, g_game.off, a) == 0)
+                vehs++;
+        }
+    }
+    fclose(f);
+    if (peds || vehs) printf("[NextGenM] removed leftovers of an earlier run: %d peds, %d vehicles\n", peds, vehs);
+    g_entities_dirty = 1;
+}
 
 static void peds_check_process(void) {
     if (g_peds_pid != g_game.pid) { /* game restarted: old addresses are gone */
@@ -244,6 +300,7 @@ static void peds_check_process(void) {
         g_vehicles_ok = gta6_vehicles_ready(g_game.pid, g_game.off) == 0 ? 1 : -1;
         if (g_vehicles_ok < 0) printf("[NextGenM] vehicles unavailable: %s\n", gta6_ped_error());
     }
+    if (g_leftovers_pid != g_game.pid && g_vehicles_ok > 0) leftovers_remove();
 }
 
 /* Peds can only be made while the local player is in the world (the script
@@ -287,6 +344,7 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
         }
     }
     r->id = id;
+    g_entities_dirty = 1;
     ngm_loco_reset(&r->loco);
     if (g_natives_ok > 0) r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
     printf("[NextGenM] #%u %s (%s): ped 0x%llx%s\n", id, name, ngm_platform_name(platform),
@@ -316,6 +374,7 @@ static void car_forget(remote_ped *r, int remove) {
         printf("[NextGenM] #%u: vehicle not deleted: %s\n", r->id, gta6_ped_error());
     r->car = 0;
     r->car_model = 0;
+    g_entities_dirty = 1;
 }
 
 /* The local player's vehicle (polled) and, for our own vehicle, its state in
@@ -420,6 +479,7 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
             }
             r->car_fails = 0;
             r->car_model = s->vehicle_model;
+            g_entities_dirty = 1;
             printf("[NextGenM] #%u: vehicle %016llx -> 0x%llx\n", r->id, (unsigned long long)s->vehicle_model,
                    (unsigned long long)r->car);
         }
@@ -532,6 +592,7 @@ static void ps5_remote_despawn(void *user, uint16_t id) {
     printf("[NextGenM] despawn #%u\n", id);
     if (!r) return;
     car_forget(r, 1);
+    g_entities_dirty = 1;
     if (g_natives_ok > 0 && gta6_ped_delete(g_game.pid, g_game.off, r->ped) == 0) {
         memset(r, 0, sizeof(*r));
         return;
@@ -571,6 +632,11 @@ void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
     uint64_t now = mono_ms();
     (void)menu;
     (void)now_ms;
+    if (g_entities_dirty && g_game.off && now - g_entities_saved_ms >= 1000) {
+        g_entities_dirty = 0;
+        g_entities_saved_ms = now;
+        entities_save();
+    }
     /* between snapshots: keep steering every remote from its last state */
     if (g_game.off)
         for (i = 0; i < MAX_PEDS; i++) {
