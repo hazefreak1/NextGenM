@@ -127,7 +127,7 @@ static void autoconnect_try(ngm_client *client, const char *address) {
 static int g_ipc_listen = -1, g_ipc_conn = -1;
 static char g_ipc_buf[NGM_IPC_LINE_MAX];
 static size_t g_ipc_len;
-static int g_launch_pending; /* joined from the launcher, game not started yet */
+static int g_launch_pending; /* the launcher is up: start the game once a server is joined */
 static int g_launched;        /* this session started the game */
 
 static void ipc_open(void) {
@@ -157,37 +157,59 @@ static void ipc_answer(const char *line) {
     }
 }
 
-static void ipc_line(ngm_client *client, const char *line, int game_running) {
-    ngm_ipc_join j;
-    char out[NGM_IPC_LINE_MAX];
-    switch (ngm_ipc_parse(line, &j)) {
+static void ipc_line(ngm_client *client, ngm_menu *menu, const char *line, int game_running) {
+    static ngm_ipc_args a; /* text up to a line: not on the small stack */
+    static char out[NGM_IPC_LINE_MAX * (NGM_MENU_MAX_LINES + 8)];
+    ngm_menu_view v;
+    uint64_t t = now_ms();
+    switch (ngm_ipc_parse(line, &a)) {
     case NGM_IPC_STATUS:
         ngm_ipc_status(client, game_running, out, sizeof(out));
         ipc_answer(out);
+        return;
+    case NGM_IPC_VIEW:
+        ngm_menu_view_get(menu, &v);
+        ngm_ipc_view(&v, out, sizeof(out));
+        ipc_answer(out);
+        return;
+    case NGM_IPC_OPEN:
+        ngm_menu_open(menu, t);
+        g_launch_pending = !game_running; /* a server chosen here starts the game */
+        g_launched = 0;
+        break;
+    case NGM_IPC_KEY:
+        ngm_menu_input(menu, (ngm_menu_input_t)a.key, t);
+        break;
+    case NGM_IPC_TEXT:
+        ngm_menu_text(menu, a.text, t);
+        break;
+    case NGM_IPC_CANCEL:
+        ngm_menu_text(menu, NULL, t);
         break;
     case NGM_IPC_JOIN:
         ngm_client_disconnect(client);
-        if (ngm_client_connect(client, j.host, j.port, now_ms()) != NGM_OK) {
+        if (ngm_client_connect(client, a.host, a.port, t) != NGM_OK) {
             snprintf(out, sizeof(out), "err %s\n", ngm_client_last_error(client));
             ipc_answer(out);
-            break;
+            return;
         }
-        printf("[NextGenM] launcher: join %s:%u\n", j.host, (unsigned)j.port);
+        printf("[NextGenM] launcher: join %s:%u\n", a.host, (unsigned)a.port);
         g_launch_pending = !game_running;
         g_launched = 0;
-        ipc_answer("ok\n");
         break;
     case NGM_IPC_LEAVE:
         ngm_client_disconnect(client);
         g_launch_pending = 0;
-        ipc_answer("ok\n");
+        g_launched = 0;
         break;
     default:
         ipc_answer("err unknown command\n");
+        return;
     }
+    ipc_answer("ok\n");
 }
 
-static void ipc_poll(ngm_client *client, int game_running) {
+static void ipc_poll(ngm_client *client, ngm_menu *menu, int game_running) {
     if (g_ipc_listen < 0) return;
     if (g_ipc_conn < 0) {
         g_ipc_conn = accept(g_ipc_listen, NULL, NULL);
@@ -208,7 +230,7 @@ static void ipc_poll(ngm_client *client, int game_running) {
         g_ipc_buf[g_ipc_len] = 0;
         while ((nl = strchr(g_ipc_buf, '\n')) != NULL) {
             *nl = 0;
-            ipc_line(client, g_ipc_buf, game_running);
+            ipc_line(client, menu, g_ipc_buf, game_running);
             if (g_ipc_conn < 0) return;
             g_ipc_len -= (size_t)(nl + 1 - g_ipc_buf);
             memmove(g_ipc_buf, nl + 1, g_ipc_len + 1);
@@ -225,7 +247,8 @@ static void ipc_poll(ngm_client *client, int game_running) {
    game started for it is closed. */
 static void launch_poll(ngm_client *client, int game_running) {
     ngm_download_info d;
-    if (g_launch_pending && ngm_client_state(client) == NGM_CONN_DISCONNECTED) g_launch_pending = 0; /* join failed */
+    /* pending stays while the player picks a server or logs in; it acts on the
+       first connection that has all its files */
     if (g_launch_pending && ngm_client_state(client) == NGM_CONN_CONNECTED) {
         ngm_client_downloads(client, &d);
         if (d.ready) {
@@ -302,7 +325,7 @@ int main(void) {
             last_game_check = t;
             game_running = ps5_game_version() != 0;
         }
-        ipc_poll(client, game_running);
+        ipc_poll(client, menu, game_running);
         launch_poll(client, game_running);
         static uint64_t last_try;
         /* autoconnect: connect again after a lost connection (e.g. a game restart) */

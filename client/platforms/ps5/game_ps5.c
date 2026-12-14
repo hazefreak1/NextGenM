@@ -128,15 +128,22 @@ typedef struct app_launch_ctx {
 int sceUserServiceInitialize(void *);
 int sceUserServiceGetForegroundUser(uint32_t *user_id);
 int sceSystemServiceLaunchApp(const char *title_id, char **argv, app_launch_ctx_t *ctx);
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+int sceSystemServiceKillApp(int app_id, int how, int reason, int core_dump);
 
 int ps5_game_launch(void) {
     static int init = -1;
     app_launch_ctx_t ctx;
     char *argv[1] = {NULL};
-    int err;
+    int err, app;
     if (init != 0) init = sceUserServiceInitialize(NULL);
     memset(&ctx, 0, sizeof(ctx));
     if ((err = sceUserServiceGetForegroundUser(&ctx.user_id)) != 0) return err;
+    app = sceSystemServiceGetAppIdOfRunningBigApp(); /* the launcher app: one big app at a time */
+    if (app > 0) {
+        if ((err = sceSystemServiceKillApp(app, -1, 0, 0)) != 0) return err;
+        sleep(2);
+    }
     err = sceSystemServiceLaunchApp(GTA6_OFFSETS[0].title_id, argv, &ctx);
     return err < 0 ? err : 0;
 }
