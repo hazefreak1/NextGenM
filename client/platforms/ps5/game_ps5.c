@@ -157,6 +157,7 @@ uint32_t ps5_game_version(void) {
 }
 
 static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], float *heading);
+static void teleport_pending_poll(uint64_t now);
 static void local_pose(uint64_t now, ngm_player_state *out);
 
 /* Reads the local player. Position comes straight from the game; velocity
@@ -185,6 +186,7 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
             return 0;
         }
     }
+    teleport_pending_poll(now);
     if (game_read(g_game.off->player_pos, pos, sizeof(pos)) != 0) {
         g_game.off = NULL; /* game closed or restarted */
         g_game.have_prev = 0;
@@ -843,12 +845,24 @@ static void local_pose(uint64_t now, ngm_player_state *out) {
     if (out->vel[2] > 2.5f) out->flags |= NGM_FLAG_JUMPING; /* a guess from the movement */
 }
 
+/* A teleport that came before the player existed (only the latest counts). */
+static struct {
+    int set;
+    uint64_t since, last_check; /* since: the player has been there from then on */
+    float pos[3], heading;
+} g_tp;
+
 /* ngm:teleport from a server script: the player, or the vehicle it drives. */
 static int ps5_teleport(void *user, const float pos[3], float heading) {
     (void)user;
     peds_check_process();
     if (local_ref() != 0) {
-        printf("[NextGenM] teleport: player not available\n");
+        /* e.g. the launcher joined before GTA VI was up: do it once the player is there */
+        g_tp.set = 1;
+        g_tp.since = 0;
+        memcpy(g_tp.pos, pos, sizeof(g_tp.pos));
+        g_tp.heading = heading;
+        printf("[NextGenM] teleport: player not available yet, done once the game is ready\n");
         return -1;
     }
     if (!isfinite(heading)) heading = g_game.heading;
@@ -863,6 +877,22 @@ static int ps5_teleport(void *user, const float pos[3], float heading) {
     g_game.have_prev = 0; /* no huge velocity from the jump */
     printf("[NextGenM] teleported to %.1f %.1f %.1f\n", pos[0], pos[1], pos[2]);
     return 0;
+}
+
+/* The game places the player itself while it loads, so wait until the player
+   has been there for a few seconds (shortcut: a fixed 5 s, tune once the end
+   of loading is known). */
+static void teleport_pending_poll(uint64_t now) {
+    if (!g_tp.set || now - g_tp.last_check < 1000) return;
+    g_tp.last_check = now;
+    if (local_ref() != 0) {
+        g_tp.since = 0;
+        return;
+    }
+    if (!g_tp.since) g_tp.since = now;
+    if (now - g_tp.since < 5000) return;
+    g_tp.set = 0;
+    ps5_teleport(NULL, g_tp.pos, g_tp.heading);
 }
 
 /* ngm:spawnVehicle: a vehicle next to the player, the player at the wheel.

@@ -111,16 +111,20 @@ bool Link::ensure(unsigned long long now)
         buffer_.clear();
         error_.clear();
         fresh_ = true;
+        first_fail_ = 0;
         return true;
     }
-    if (!payload_sent_)
+    if (!first_fail_)
+        first_fail_ = now;
+    // A running payload may be busy a moment (e.g. starting): only load ours after 3 s of silence.
+    if (!payload_sent_ && now - first_fail_ >= 3000)
     {
         payload_sent_ = true;
         give_up_ = now + 15000;
         error_ = load_payload() ? "Starting NextGenM..." : "Start the ELF loader (port 9021) and open the app again";
         return false;
     }
-    if (now > give_up_)
+    if (payload_sent_ && now > give_up_)
         error_ = "NextGenM is not running. Load nextgenm.elf with your payload loader.";
     return false;
 }

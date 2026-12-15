@@ -53,7 +53,7 @@ class Link
     int fd_ = -1;
     std::string buffer_, error_;
     bool payload_sent_ = false, fresh_ = false;
-    unsigned long long next_try_ = 0, give_up_ = 0;
+    unsigned long long next_try_ = 0, give_up_ = 0, first_fail_ = 0;
 };
 
 // Parses one "status ..." answer; false if it is not one.
