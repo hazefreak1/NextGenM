@@ -33,6 +33,13 @@ class Link
     // loader (127.0.0.1:9021) once and tries again for a few seconds.
     bool ensure(unsigned long long now_ms);
     bool connected() const { return fd_ >= 0; }
+    // True once after each new connection (the payload may have restarted).
+    bool fresh()
+    {
+        const bool f = fresh_;
+        fresh_ = false;
+        return f;
+    }
     bool status(Status &out);
     bool view(View &out);
     bool command(const std::string &line); // "ok" expected
@@ -45,8 +52,8 @@ class Link
 
     int fd_ = -1;
     std::string buffer_, error_;
-    bool payload_sent_ = false;
-    unsigned long long next_try_ = 0, give_up_ = 0;
+    bool payload_sent_ = false, fresh_ = false;
+    unsigned long long next_try_ = 0, give_up_ = 0, first_fail_ = 0;
 };
 
 // Parses one "status ..." answer; false if it is not one.

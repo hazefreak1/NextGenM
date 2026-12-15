@@ -5,6 +5,15 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
+### Added
+- The official central account server runs at `195.20.239.157` (UDP 27460 for consoles; website API at `https://195-20-239-157.sslip.io`). Clients use it and pin its key; game servers accept its tickets by default. Deploy files: `deploy/central/` (systemd unit, nginx block).
+
+### Fixed
+- PS5 launcher: the character-name step was blocked while connected (only Circle reached the menu); the menu now always takes the buttons.
+- PS5 launcher: after a payload restart the app opens the menu again, which also drops an autoconnect connection ([#11](https://github.com/skbenni/NextGenM/issues/11)).
+- PS5: a second NextGenM payload no longer starts. Before, the app could load its own copy next to a running one; both joined with the same account and kicked each other. The launcher port is now the lock (tried for 10 s), and the app loads its copy only after 3 s without an answer.
+- PS5: a teleport (e.g. the server's spawn point) that arrives before GTA VI has loaded is done once the player has been there for 5 s, instead of being dropped. Joining through the launcher always hits this.
+
 ## [2.1.0] – 2026-12-15
 
 **Protocol version 6** (encryption, more sync, central accounts): update server and payload together.

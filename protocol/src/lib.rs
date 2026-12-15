@@ -570,9 +570,9 @@ pub const MAX_LIST_ENTRIES: usize = 3;
 /// account name, as for AUTH).
 pub const CENTRAL_SALT: [u8; AUTH_SALT_LEN] = *b"NextGenM central";
 /// Public Ed25519 key (hex) of the official central account server: game
-/// servers accept its tickets by default (`central_key`). Empty until the
-/// project's central server runs; see docs/CENTRAL.md.
-pub const OFFICIAL_CENTRAL_KEY: &str = "";
+/// servers accept its tickets by default (`central_key`); see deploy/central.
+pub const OFFICIAL_CENTRAL_KEY: &str =
+    "b6b07df8ca07f8dd1f16ed0a33215d5c2c9d1a7a0fcb3eccf48f544d7280d431";
 /// Default UDP port of the central account server.
 pub const CENTRAL_PORT: u16 = 27460;
 

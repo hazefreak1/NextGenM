@@ -251,6 +251,8 @@ void frame(const yap::PadState &pad, Surface &s, unsigned long long now)
     if (g_link.ensure(now) && now >= g_next_poll)
     {
         g_next_poll = now + 150;
+        if (g_link.fresh())
+            g_opened = false; // a (re)started payload: open its menu, which also drops autoconnect
         if (!g_opened)
             g_opened = g_link.command("open");
         Status st;
@@ -278,7 +280,7 @@ void frame(const yap::PadState &pad, Surface &s, unsigned long long now)
             g_kb = Keyboard{};
         if (g_kb.open)
             keyboard_input(pad);
-        else if (!busy || pad.circle)
+        else // the menu may need the player while connected (e.g. a character name)
             menu_input(pad);
     }
 
@@ -307,7 +309,10 @@ void frame(const yap::PadState &pad, Surface &s, unsigned long long now)
         hint(s, right, "TYPE", 'x');
     }
     else if (busy)
-        hint(s, right, "CANCEL", 'o');
+    {
+        right = hint(s, right, "BACK", 'o');
+        hint(s, right, "SELECT", 'x');
+    }
     else
     {
         right = hint(s, right, "BACK", 'o');

@@ -131,23 +131,29 @@ static int g_autoconnect_off; /* the launcher took over */
 static int g_launch_pending; /* the launcher is up: start the game once a server is joined (see launch_poll) */
 static int g_launched;        /* this session started the game */
 
-static void ipc_open(void) {
+/* The launcher port is also the "one payload" lock: a second NextGenM payload
+   would join with the same account and both would keep kicking each other.
+   A payload that was just stopped may hold the port a moment, so try for 10 s. */
+static int ipc_open(void) {
     struct sockaddr_in a;
-    int one = 1;
-    g_ipc_listen = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_ipc_listen < 0) return;
-    setsockopt(g_ipc_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    int one = 1, tries;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
     a.sin_port = htons(NGM_IPC_PORT);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* never reachable from the network */
-    if (bind(g_ipc_listen, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(g_ipc_listen, 2) != 0) {
-        printf("[NextGenM] launcher port %d not available\n", NGM_IPC_PORT);
+    for (tries = 0; tries < 10; tries++) {
+        if (tries) sleep(1);
+        g_ipc_listen = socket(AF_INET, SOCK_STREAM, 0);
+        if (g_ipc_listen < 0) continue;
+        setsockopt(g_ipc_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (bind(g_ipc_listen, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(g_ipc_listen, 2) == 0) {
+            fcntl(g_ipc_listen, F_SETFL, fcntl(g_ipc_listen, F_GETFL) | O_NONBLOCK);
+            return 0;
+        }
         close(g_ipc_listen);
         g_ipc_listen = -1;
-        return;
     }
-    fcntl(g_ipc_listen, F_SETFL, fcntl(g_ipc_listen, F_GETFL) | O_NONBLOCK);
+    return -1;
 }
 
 static void ipc_answer(const char *line) {
@@ -283,6 +289,10 @@ int main(void) {
     int hooks;
 
     mkdir(NGM_DATA_DIR, 0755);
+    if (ipc_open() != 0) { /* before the log and pid file: they belong to the running one */
+        fprintf(stderr, "[NextGenM] already running (port %d in use): not started twice\n", NGM_IPC_PORT);
+        return 1;
+    }
     if (freopen(NGM_LOG_FILE, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0); /* no console log on PS5 */
     {
         FILE *f = fopen(NGM_PID_FILE, "w");
@@ -322,8 +332,6 @@ int main(void) {
 
     read_line(NGM_AUTOCONNECT_FILE, autoconnect, sizeof(autoconnect));
     if (autoconnect[0]) autoconnect_try(client, autoconnect);
-
-    ipc_open();
 
     for (;;) {
         uint64_t t = now_ms();

@@ -14,12 +14,11 @@
 extern "C" {
 #endif
 
-/* The official central server. Set both when it runs (see docs/CENTRAL.md):
-   the address and its server key (64 hex digits, "ngm-central --print-keys").
-   With a key the client refuses any other server at that address. ".invalid"
-   never resolves, so until then central login is simply unavailable. */
-#define NGM_CENTRAL_ADDRESS "central.invalid"
-#define NGM_CENTRAL_KEY ""
+/* The official central server (deploy/central): its address and server key
+   (64 hex digits, "ngm-central --print-keys"). With the key the client
+   refuses any other server at that address. */
+#define NGM_CENTRAL_ADDRESS "195.20.239.157"
+#define NGM_CENTRAL_KEY "105fa08d0fbeb1b0b18ef686bd69793249f58f8f68f553ce75c2287618df7748"
 #define NGM_CENTRAL_MAX_LIST 64
 
 typedef enum ngm_central_state {

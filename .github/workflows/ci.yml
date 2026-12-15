@@ -24,6 +24,11 @@ jobs:
       - name: Build server and central server
         run: cargo build --release -p ngm-server -p ngm-central
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ngm-central-linux-x86_64
+          path: target/release/ngm-central
+
       - name: Build C client
         run: |
           cmake -S client -B client/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Werror"

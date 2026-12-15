@@ -1555,7 +1555,8 @@ fn central_without_key_falls_back_to_server_accounts() {
     let mut cfg = Config::default();
     cfg.base_dir = d.0.clone();
     cfg.data_dir = "data".into();
-    assert!(cfg.central_key.is_empty() && cfg.accounts == Accounts::Central);
+    cfg.central_key = String::new(); // e.g. a server set up without the official key
+    assert_eq!(cfg.accounts, Accounts::Central);
     let (mut l, now) = lobby_accounts(cfg);
     let out = l.handle_datagram(addr(1), &hello("x", 1), now);
     assert!(msgs(&out, addr(1)).iter().any(|m| matches!(
