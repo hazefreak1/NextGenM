@@ -5,6 +5,9 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
+### Added
+- The official central account server runs at `195.20.239.157` (UDP 27460 for consoles; website API at `https://195-20-239-157.sslip.io`). Clients use it and pin its key; game servers accept its tickets by default. Deploy files: `deploy/central/` (systemd unit, nginx block).
+
 ### Fixed
 - PS5 launcher: the character-name step was blocked while connected (only Circle reached the menu); the menu now always takes the buttons.
 - PS5 launcher: after a payload restart the app opens the menu again, which also drops an autoconnect connection ([#11](https://github.com/skbenni/NextGenM/issues/11)).
