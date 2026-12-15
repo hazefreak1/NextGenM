@@ -1,0 +1,21 @@
+[Unit]
+Description=NextGenM central account server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ngm-central
+Group=ngm-central
+ExecStart=/opt/ngm-central/ngm-central --data /var/lib/ngm-central --udp 0.0.0.0:27460 --http 127.0.0.1:27470 --origin https://skbenni.github.io
+Restart=on-failure
+RestartSec=3
+StateDirectory=ngm-central
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ngm-central
+
+[Install]
+WantedBy=multi-user.target
