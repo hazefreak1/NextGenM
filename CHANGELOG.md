@@ -7,6 +7,8 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ### Added
 - The official central account server runs at `195.20.239.157` (UDP 27460 for consoles; website API at `https://195-20-239-157.sslip.io`). Clients use it and pin its key; game servers accept its tickets by default. Deploy files: `deploy/central/` (systemd unit, nginx block).
+- Research notes: added `docs/research/PSXNET-GAME-INTERFACE.md` with psxnet's GTA VI game-interface facts (fingerprints, pose/CNPC layout, time/weather codec) marked proven or hypothesis, and translated `docs/research/PSXNET-0.5.0-BETA-RE.md` to English.
+- Research notes: documented the embedded PSXNET bridge ELF and GTA VI game-interface findings in `docs/research/PSXNET-BRIDGE.md`.
 
 ### Fixed
 - PS5 launcher: the character-name step was blocked while connected (only Circle reached the menu); the menu now always takes the buttons.
