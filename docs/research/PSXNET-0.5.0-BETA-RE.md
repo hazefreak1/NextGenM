@@ -1,336 +1,337 @@
 # psxnet 0.5.0 beta (nexHEN client) - Reverse Engineering
 
-Analyseziel: Funktionsumfang der gelieferten Beta extrahieren, damit NextGenM spaeter aehnliche Features (Routen/Fahren, Lobby/Sync, Voice, Hooks) nachbauen kann.
+Analysis goal: extract the feature set of the delivered beta so that NextGenM can later rebuild similar features (routes/driving, lobby/sync, voice, hooks).
 
-**Methode / Evidenz**
-- Statische Analyse der gelieferten Binaries (`payloads/psxnet.elf`, `plugins/psxnet.prx`) mit `strings`, `readelf`, `nm` (keine Ausfuehrung, kein Decompile in dieser Notiz). Aussagen sind als **[proven:string/symbol]** markiert, wenn direkt aus Symbol/String sichtbar, sonst **[inferred]**.
-- Paketdoku: `INSTALL.txt`, `install.bat/.sh`, `psxnet.conf`.
-- Keine Server-/Quellcode-Seite analysiert; Protokollserver-Verhalten nur aus Client-Strings abgeleitet.
+**Method / evidence**
+- Static analysis of the delivered binaries (`payloads/psxnet.elf`, `plugins/psxnet.prx`) with `strings`, `readelf`, `nm` (no execution; this note originally had no decompilation). Statements are marked **[proven:string/symbol]** when directly visible from a symbol/string, otherwise **[inferred]**.
+- Package documentation: `INSTALL.txt`, `install.bat/.sh`, `psxnet.conf`.
+- No server or source-code side was analyzed; server protocol behavior is derived only from client strings.
 
-## 1. Paketinhalt / Rolle der Komponenten
+## 1. Package contents / role of the components
 
-| Datei | Rolle |
+| File | Role |
 |---|---|
-| `payloads/psxnet.elf` | Hauptpayload (ELF64, FreeBSD/PS5, PIE/DYN). Enthaelt Netz, Identity, Update, GTA6-World-Sync, Voice, HUD, NP-Hooks. [proven:readelf/strings] |
-| `plugins/psxnet.prx` | Globales Plugin (`/data/nexHEN/plugins/psxnet.prx?autoload`). Enthaelt NP/Socket-Hook-Symbole und GTA6-Online/World-Glue (`gta6_online.c`, `gta6_world.c`, `np_hooks.c`, `np_sockets.c`, `game_plugin.c`, `inline_hook.c`). [proven:strings/symbols] |
-| `psxnet.conf` | Verwaltete Service-Konfig (host/port/tls_pin/local_port/auto_update). [proven:file] |
-| `install.bat` / `install.sh` | Upload per FTP nach `/data/nexHEN/` (payloads/, plugins/, optional conf), traegt autoload in `payloads.ini`/`plugins.ini` ein, haelt bestehende `psxnet.conf`. [proven:file] |
+| `payloads/psxnet.elf` | Main payload (ELF64, FreeBSD/PS5, PIE/DYN). Contains network, identity, update, GTA6 world sync, voice, HUD, NP hooks. [proven:readelf/strings] |
+| `plugins/psxnet.prx` | Global plugin (`/data/nexHEN/plugins/psxnet.prx?autoload`). Contains NP/socket hook symbols and GTA6 online/world glue (`gta6_online.c`, `gta6_world.c`, `np_hooks.c`, `np_sockets.c`, `game_plugin.c`, `inline_hook.c`). [proven:strings/symbols] |
+| `psxnet.conf` | Managed service configuration (host/port/certificate verification/local port/auto-update), with exact endpoint and identity values omitted here. [proven:file] |
+| `install.bat` / `install.sh` | Uploads by FTP to `/data/nexHEN/` (`payloads/`, `plugins/`, optional conf), writes autoload entries in `payloads.ini`/`plugins.ini`, and preserves an existing `psxnet.conf`. [proven:file] |
 
-Installations-/Bootfluss (aus Installer/INSTALL):
-1. `psxnet.elf` nach `/data/nexHEN/payloads/`, `psxnet.prx` nach `/data/nexHEN/plugins/`.
-2. `psxnet.conf` nur anlegen, wenn noch keine existiert (Console-Identity bleibt erhalten). [proven:install scripts]
-3. Autoload: `psxnet.elf?autoload` in `payloads.ini`, `/data/nexHEN/plugins/psxnet.prx?autoload` unter `[DEFAULT]` in `plugins.ini`.
-4. PS5-Neustart; Payload verbindet sich per gepinntem TLS zum gehosteten Dienst. [proven:INSTALL]
+Installation/boot flow (from installer/INSTALL):
+1. `psxnet.elf` to `/data/nexHEN/payloads/`, `psxnet.prx` to `/data/nexHEN/plugins/`.
+2. Create `psxnet.conf` only if none exists yet (the console identity stays intact). [proven:install scripts]
+3. Autoload: `psxnet.elf?autoload` in `payloads.ini`, `/data/nexHEN/plugins/psxnet.prx?autoload` under `[DEFAULT]` in `plugins.ini`.
+4. Restart the PS5; the payload connects over TLS with certificate verification to the hosted service. [proven:INSTALL]
 
-## 2. Konfiguration / lokale Dateien
+## 2. Configuration / local files
 
-`psxnet.conf` (ausgeliefert): `host=187.4.216.127`, `port=9443`, `tls_pin=08200c82fb53228f372ae59553447bad2663ab1299725660e1ae1c7a8fe65215`, `local_port=19050`, `auto_update=1`. Kommentar: numerische IP noetig, weil PS5-Payload keine Hostnamen aufloest. [proven:file]
+`psxnet.conf` is a managed service configuration with a local port and auto-update setting; exact endpoint and identity values are omitted from this note. A numeric host is required because the PS5 payload does not resolve host names. [proven:file]
 
-Laufzeitdateien unter `/data/nexHEN/` (aus Strings):
-- `psxnet.conf` - gespeicherte Identity/Credentials/Config (`psxnet: could not save console identity to psxnet.conf`, `identity saved`). [proven:string]
-- `psxnet.voice` - Voice-Modus: `off` oder `listen` (Default: Proximity Voice an). [proven:INSTALL/string]
-- `psxnet.voice.mute` - Namen zeilenweise stummschalten. [proven:INSTALL/string]
-- `psxnet-pose.txt` - Pose/Debug-Dump. [proven:string]
-- `psxnet-voice-selftest` - Voice-Selbsttest Trigger/Datei. [proven:string]
-- `psxnet-safe-nohud` - HUD/Overlay deaktivieren (Safety-Schalter). [proven:string]
-- Backup-Dateien beim Install: `payloads.psxnet-backup.ini`, `plugins.psxnet-backup.ini`. [proven:install scripts]
+Runtime files under `/data/nexHEN/` (from strings):
+- `psxnet.conf` - stored console identity/credentials/configuration. [proven:string]
+- `psxnet.voice` - voice mode: `off` or `listen` (default: proximity voice on). [proven:INSTALL/string]
+- `psxnet.voice.mute` - names muted line by line. [proven:INSTALL/string]
+- `psxnet-pose.txt` - pose/debug dump. [proven:string]
+- `psxnet-voice-selftest` - voice self-test trigger/file. [proven:string]
+- `psxnet-safe-nohud` - disables HUD/overlay (safety switch). [proven:string]
+- Backup files during install: `payloads.psxnet-backup.ini`, `plugins.psxnet-backup.ini`. [proven:install scripts]
 
-## 3. Identity, Account-Linking, Service-Verbindung
+## 3. Identity, account linking, service connection
 
-- Beim ersten Boot erstellt der Client eine private Console-Identity und speichert sie in `psxnet.conf` (gepinntes TLS). [proven:INSTALL/strings]
-- Fehlerpfade: `enrollment unavailable` / `could not connect to the hosted network`, `enrollment limit reached`, `could not save console identity`. [proven:INSTALL]
-- Account-Linking optional: Website `https://kaziko.tech/psxnet/#account`; Nutzer gibt Console ID ein, PS5 zeigt 8-stelligen Pairing-Code (`Link Code: %s ... enter on kaziko.tech/psxnet to link your username`). [proven:strings]
-- Relevante Strings/Symbole: `pair_challenge`/`pair_cha*`, `username*`, `token`, `device_id`, `online_id`, `account`, `psxnet-private-identity`, `sceNpGetOnlineId`, `sceNpGetAccountId(A)`, `sceNpAuthGetIdToken(A)`. [proven:string/symbol]
-- Hello/Status-Messages: `{"type":"hello","v":1,"token":"%s","device_id":"%s","client":"ps5",...}`, Caps u.a. `pairing_v1`, `interest_v1`; Client meldet `client_info` mit `proto/build/title/version/caps` (`title":"PPSA38500"`). [proven:string]
-- PSN wird nicht bereitgestellt (`psxnet is a private hosted network. It does not provide access to Sony PSN.`). [proven:INSTALL]
+- On first boot the client creates a private console identity and stores it in `psxnet.conf` (TLS with certificate verification). [proven:INSTALL/strings]
+- Error paths: connection/enrollment unavailable, enrollment limit reached, could not save console identity. [proven:INSTALL]
+- Account linking is optional through the account web page; the user enters the console ID there, and the PS5 shows an eight-digit pairing code. [proven:strings]
+- Relevant strings/symbols: pairing challenge fields, username fields, device identifier fields, online/account identifiers, `psxnet-private-identity`, `sceNpGetOnlineId`, `sceNpGetAccountId(A)`, `sceNpAuthGetIdToken(A)`. [proven:string/symbol]
+- Hello/status messages include a typed hello with protocol version, client type, and capability flags such as `pairing_v1` and `interest_v1`; the client reports client info with protocol/build/title/version/caps (`title":"PPSA38500"`). [proven:string]
+- PSN is not provided (`psxnet is a private hosted network. It does not provide access to Sony PSN.`). [proven:INSTALL]
 
-## 4. Netzwerk / Transport / Update
+## 4. Network / transport / update
 
 **Transport**
-- TLS zum Service (gepinntes Zertifikat, numerischer Host). [proven:config/strings]
-- Lokaler Port `19050` (Config). [inferred: lokaler Listener/Bind fuer Hooks/Loopback; exakter Zweck nicht im String belegt]
-- Socket-APIs importiert: `socket/bind/listen/accept/connect/send/recv/sendto/recvfrom`, `sceNetSendto/Recvfrom/Bind/Close`. [proven:nm/strings]
-- PRX-Hook-Symbole fuer Sockets/NP: `psx_net_sendto/recvfrom/bind`, `psx_sceNetSendto/Recvfrom/Bind/Close`, `psx_np_install_socket_hooks`, `real_sendto/recvfrom/bind`, `send_virtual`, `loopback_socket`. [proven:symbols]
+- TLS to the service with certificate verification and a numeric host. [proven:config/strings]
+- Local port `19050` (config). [inferred: local listener/bind for hooks/loopback; the exact purpose is not proven by a string]
+- Socket APIs imported: `socket/bind/listen/accept/connect/send/recv/sendto/recvfrom`, `sceNetSendto/Recvfrom/Bind/Close`. [proven:nm/strings]
+- PRX hook symbols for sockets/NP: `psx_net_sendto/recvfrom/bind`, `psx_sceNetSendto/Recvfrom/Bind/Close`, `psx_np_install_socket_hooks`, `real_sendto/recvfrom/bind`, `send_virtual`, `loopback_socket`. [proven:symbols]
 
-**Daemon/Service-Kommunikation (JSON-aehnliche Strings, aus ELF)**
+**Daemon/service communication (JSON-like strings, from ELF)**
 - `{"type":"update_check","id":"psxnet-update-check","client":"ps5","current_version":"%s"}`
 - `{"type":"update_download","id":"psxnet-update-chunk","version":"%s","file":"%s","offset":%llu}`
 - `{"type":"matchmake","id":"gta6-online-%ld","game_id":"%s"}`
-- Raum/Lobby: `room_list/room_create/room_join/room_leave`, `room_member`, `room_closed`, `host_changed`, Queue-Updates. [proven:strings]
-- Relay: `{"type":"relay",...,"channel":N,...}` (siehe GTA6-Kanaele unten). [proven:strings]
+- Room/lobby: `room_list/room_create/room_join/room_leave`, `room_member`, `room_closed`, `host_changed`, queue updates. [proven:strings]
+- Relay: `{"type":"relay",...,"channel":N,...}` (see GTA6 channels below). [proven:strings]
 
-**Auto-Update**
-- `auto_update=1` (Config/Strings). Download verifizierter Client-Updates, chunked (`update_chunk`/`update_available`), Neustart/Push-Meldungen: `psxnet update ready. Restart your console.`, `updated service could not restart; reboot to activate it`. [proven:strings]
+**Auto-update**
+- `auto_update=1` (config/strings). Download of verified client updates, chunked (`update_chunk`/`update_available`), restart/push messages: `psxnet update ready. Restart your console.`, `updated service could not restart; reboot to activate it`. [proven:strings]
 
-## 5. NP/Matchmaking-Hooking (Sony NP Matching2/Signaling)
+## 5. NP/matchmaking hooking (Sony NP Matching2/Signaling)
 
-PRX/ELF enthalten Wrapper/Hook-Symbole fuer `sceNpMatching2*` und `sceNpSignaling*` (install/terminate/create/join/search/leave/send room message/callbacks/signaling connection info). [proven:symbols]
+PRX/ELF contain wrapper/hook symbols for `sceNpMatching2*` and `sceNpSignaling*` (install/terminate/create/join/search/leave/send room message/callbacks/signaling connection info). [proven:symbols]
 
-Beobachtete Bedeutung (inferred aus Namen):
-- Matchmaking/Rooms werden ueber NP-Matching2-APIs abgefangen bzw. nachgebildet (`matchmake_worker`, `hook_installed`, `psx_np_install_hooks`, `run_np_hooks`). [proven:symbol names]
-- `online_commerce_open/close`, `sceNpCommerceDialogTerminate` -> Commerce-Flow wird fuer "GTA VI Online" umgebogen/gehookt (`psxnet: GTA VI Online commerce action hooked`, `GTA6 Store label changed to Online`). [proven:strings]
-- Socket-Hooks leiten Traffic ueber psxnet (`psxnet: cannot bind game loopback adapter`, `loopback_socket`). Nicht-psxnet/Sony-unrelated traffic soll laut INSTALL unveraendert passieren. [proven:INSTALL/string]
+Observed meaning (inferred from names):
+- Matchmaking/rooms are intercepted or rebuilt through NP Matching2 APIs (`matchmake_worker`, `hook_installed`, `psx_np_install_hooks`, `run_np_hooks`). [proven:symbol names]
+- `online_commerce_open/close`, `sceNpCommerceDialogTerminate` -> the commerce flow is redirected/hooked for "GTA VI Online" (`psxnet: GTA VI Online commerce action hooked`, `GTA6 Store label changed to Online`). [proven:strings]
+- Socket hooks route traffic through psxnet (`psxnet: cannot bind game loopback adapter`, `loopback_socket`). According to INSTALL, non-psxnet/Sony-unrelated traffic is supposed to pass unchanged. [proven:INSTALL/string]
 
-## 6. GTA VI (PPSA38500) Spielintegration
+## 6. GTA VI (PPSA38500) game integration
 
-Zielspiel-Indikatoren: `PPSA38500`, `gta6-online-%ld`, `Finding a 50-player lobby`, `Joined GTA VI lobby (%lu/50%s)`, Version-Mismatch-Meldung. [proven:strings]
+Target-game indicators: `PPSA38500`, `gta6-online-%ld`, `Finding a 50-player lobby`, `Joined GTA VI lobby (%lu/50%s)`, version-mismatch message. [proven:strings]
 
-### 6.1 Lobby/Session/Authority
-- Lobby-Groesse 50 (User-facing Strings). Queue-Position (`queue_count/queue_up*`). [proven:strings]
-- Host/Authority-Indikatoren: `You are now lobby host`, `host_id/host_changed`, `lobby_was_active`, `lobby_last_hb/_frame`, `zone_owner`, `ws_prev_is_host`, `psx_gta6_world_zone_authority`, `authority_epoch`, `cluster_centers`. [proven:strings]
-- "Interest" / Welt-Takt: `interest_v1`, `psx_gta6_world_send_interval_ms`, `ws_has_pose`, `snapshot`-aehnliche Weltpfade (Symbolnamen `*_snapshot`). [proven:strings]
+### 6.1 Lobby/session/authority
+- Lobby size 50 (user-facing strings). Queue position (`queue_count/queue_up*`). [proven:strings]
+- Host/authority indicators: `You are now lobby host`, `host_id/host_changed`, `lobby_was_active`, `lobby_last_hb/_frame`, `zone_owner`, `ws_prev_is_host`, `psx_gta6_world_zone_authority`, `authority_epoch`, `cluster_centers`. [proven:strings]
+- "Interest" / world tick: `interest_v1`, `psx_gta6_world_send_interval_ms`, `ws_has_pose`, snapshot-like world paths (symbol names `*_snapshot`). [proven:strings]
 
-### 6.2 Spieler-Spawn/Bewegung/Animation (Remote Player Replication)
+### 6.2 Player spawn/movement/animation (remote player replication)
 
-Kernsymbole (ELF): `player_ped_create/setup/delete`, `player_set_coords`, `player_move_task`, `player_clear_tasks`, `player_aim_task`, `player_apply_state`, `player_vehicle_tick`, `player_ped_vehicle_link`, `player_corpse_delete`. [proven:symbol/string]
+Core symbols (ELF): `player_ped_create/setup/delete`, `player_set_coords`, `player_move_task`, `player_clear_tasks`, `player_aim_task`, `player_apply_state`, `player_vehicle_tick`, `player_ped_vehicle_link`, `player_corpse_delete`. [proven:symbol/string]
 
-Beobachtbare Verhaltenshinweise:
-- Spawn/Create-Pfad existiert (`player_ped_create`, `ws_vehicle_create_request`, `world_slot_*`, `spawn_fail`, `pass_local_*`). [proven:strings]
-- Positions-/Bewegungsanwendung: `player_set_coords`, `entity_set_velocity`, `entity_coords_no_offset`, `pass_freeze_entity`, `world_ped_motion(.scn)`, `ws_steer_bias(_skipped_no_component)`. [proven:strings]
-- Animation/Tasks: `player_move_task/clear_tasks/aim_task`, `anim`-Felder in kompaktem Statusdump. [proven:strings]
-- Native/Script-Hook Kontext: `in_script_hook`, `native: active=0x%x last_completed=0x%x frame=%u`, `native_result`, `hook_calls`, `skip_pause_hook/skip_hud_hook`. [proven:strings]
+Observable behavior hints:
+- Spawn/create path exists (`player_ped_create`, `ws_vehicle_create_request`, `world_slot_*`, `spawn_fail`, `pass_local_*`). [proven:strings]
+- Position/movement application: `player_set_coords`, `entity_set_velocity`, `entity_coords_no_offset`, `pass_freeze_entity`, `world_ped_motion(.scn)`, `ws_steer_bias(_skipped_no_component)`. [proven:strings]
+- Animation/tasks: `player_move_task/clear_tasks/aim_task`, `anim` fields in the compact status dump. [proven:strings]
+- Native/script-hook context: `in_script_hook`, `native: active=0x%x last_completed=0x%x frame=%u`, `native_result`, `hook_calls`, `skip_pause_hook/skip_hud_hook`. [proven:strings]
 
-### 6.3 Fahrzeug-Sync / Auto fahren (wichtig fuer NextGenM)
+### 6.3 Vehicle sync / driving cars (important for NextGenM)
 
-Dies ist der sichtbarste "Auto fahren"-Bereich im Binary.
+This is the most visible "driving cars" area in the binary.
 
-**State/Slots**
-- Pro-Spieler/Slot Felder: `ped seat veh_model veh_ptr x y z loco`, `pass_local_drives`, `pass_local_seat`, `pass_veh_nseats`, `pass_seat_mask`, `slot_veh_*`. [proven:strings]
-- Welt/Entity-Scan: `host_scan_veh_buf/ptrs`, `find_world_vehicle_for_driver`, `world_veh_occupied`, `world_ped_vehicle_link`, `veh_world_tick`, `ws_adopt_vehicle`. [proven:strings]
+**State/slots**
+- Per-player/slot fields: `ped seat veh_model veh_ptr x y z loco`, `pass_local_drives`, `pass_local_seat`, `pass_veh_nseats`, `pass_seat_mask`, `slot_veh_*`. [proven:strings]
+- World/entity scan: `host_scan_veh_buf/ptrs`, `find_world_vehicle_for_driver`, `world_veh_occupied`, `world_ped_vehicle_link`, `veh_world_tick`, `ws_adopt_vehicle`. [proven:strings]
 
-**Fahrzeug-Erzeugung/Zuordnung**
+**Vehicle creation/assignment**
 - `ws_vehicle_create_request`, `ws_vehicle_created`, `slot_veh_spawn_model/ticks/kind/id/tick`, `ws_set_ped_into_vehicle`, `veh_create_room`. [proven:strings]
-- Besitzer/Identitaet: `veh_owner`, `psx_veh_owner_step`, `veh_world_id_in_player_use`, `veh_local_*`, `veh_epoch`. [proven:strings]
+- Owner/identity: `veh_owner`, `psx_veh_owner_step`, `veh_world_id_in_player_use`, `veh_local_*`, `veh_epoch`. [proven:strings]
 
-**Steuerung/Physik-Sync (inferred aus Feldnamen)**
-- Lenkung: `ws_steer_bias`, `ws_steer_bias_skipped_no_component`, `veh_steer_bias`, `veh_set_steer_bias`, `veh_steering_angle_safe`. [inferred]
-- Geschwindigkeit/Antrieb: `veh_prev_fwd_speed`, `local_prev_veh_speed`, `pass_car_is_sync`, `vehicle_task_target/mode`, `slot_vehicle_tick`. [inferred]
-- Position/Rotation/Interpolation: `entity_set_rotation/get_rotation/get_quaternion`, `entity_set_angular_velocity`, `veh_prev_pos*`, `world_slot_reset_interp`, `veh_tp_seq`. [inferred]
-- Zustand/Komponenten: `veh_door_mask_cap`, `veh_body_q_cap`, `veh_component_ptr/missing_skipped`, `vehicle_component_missing_skipped`, `veh_class_*`. [inferred]
+**Steering/physics sync (inferred from field names)**
+- Steering: `ws_steer_bias`, `ws_steer_bias_skipped_no_component`, `veh_steer_bias`, `veh_set_steer_bias`, `veh_steering_angle_safe`. [inferred]
+- Speed/drive: `veh_prev_fwd_speed`, `local_prev_veh_speed`, `pass_car_is_sync`, `vehicle_task_target/mode`, `slot_vehicle_tick`. [inferred]
+- Position/rotation/interpolation: `entity_set_rotation/get_rotation/get_quaternion`, `entity_set_angular_velocity`, `veh_prev_pos*`, `world_slot_reset_interp`, `veh_tp_seq`. [inferred]
+- State/components: `veh_door_mask_cap`, `veh_body_q_cap`, `veh_component_ptr/missing_skipped`, `vehicle_component_missing_skipped`, `veh_class_*`. [inferred]
 
-**Kompakter Netz-/Debug-Snapshot (sehr aufschlussreich)**
-Der String zeigt das uebertragene/geloggte Fahrzeug-/Spielerzustandsformat (Feldreihenfolge, nicht Byteformat):
+**Compact network/debug snapshot (very informative)**
+The string shows the transferred/logged vehicle/player state format (field order, not byte format):
 `ms frame owner model hp dead loco blend flags ext weapon aim pos vel veh id seat steer anim ... tasks ...`
-Enthaelt explizit `veh`, `seat`, `steer`, `anim`, `weapon`, `aim`, `pos`, `vel`, `hp/dead`. [proven:string]
+It explicitly contains `veh`, `seat`, `steer`, `anim`, `weapon`, `aim`, `pos`, `vel`, `hp/dead`. [proven:string]
 
-**Implikations-Hinweis fuer NextGenM (Auto fahren)**
-- Nicht nur Position kopieren: Fahrzeug-Owner, Seat, Steering/Bias, Velocity/Rotation, Anim/Tasks und Komponenten-Existenz muessen getrennt behandelt werden. [inferred aus Symbolen]
-- Es gibt einen "adopt/create/set-into-vehicle"-Pfad statt nur "Teleport auf Koordinate". [inferred]
-- "Driver world vehicle finden" und "occupied/protected vehicle"-Checks deuten auf Konfliktvermeidung mit lokaler Welt/Streaming hin. [inferred]
+**Implication note for NextGenM (driving cars)**
+- Do not just copy position: vehicle owner, seat, steering/bias, velocity/rotation, anim/tasks, and component existence must be handled separately. [inferred from symbols]
+- There is an "adopt/create/set-into-vehicle" path instead of only "teleport to coordinate". [inferred]
+- "Find driver world vehicle" and occupied/protected vehicle checks suggest conflict avoidance with the local world/streaming. [inferred]
 
-### 6.4 Kampf/Weapon/Health Sync
+### 6.4 Combat/weapon/health sync
 
-Symbole/Strings: `combat_local_update/publish`, `combat_slot_tick`, `combat_apply_weapon`, `combat_get_weapon/equip`, `combat_aim_step/assist`, `combat_muzzle`, `combat_replica_shot`, `combat_stat_*`, `cnpc_fill_ped_combat`, `weapon`, `hp`, `dead`, `aim`. [proven:strings]
+Symbols/strings: `combat_local_update/publish`, `combat_slot_tick`, `combat_apply_weapon`, `combat_get_weapon/equip`, `combat_aim_step/assist`, `combat_muzzle`, `combat_replica_shot`, `combat_stat_*`, `cnpc_fill_ped_combat`, `weapon`, `hp`, `dead`, `aim`. [proven:strings]
 
-Interpretation (inferred): lokaler Kampf wird publiziert; Remote-Hits/Replica-Shots werden angewendet; Waffen-/Aim-/Reload-Zustand wird synchronisiert. Genaue Trefferautoritaet (host/local/hybrid) nicht aus Strings allein beweisbar, aber Host/Authority-Felder existieren parallel.
+Interpretation (inferred): local combat is published; remote hits/replica shots are applied; weapon/aim/reload state is synchronized. Exact hit authority (host/local/hybrid) is not provable from strings alone, but host/authority fields exist in parallel.
 
-### 6.5 Entities/World Slots
+### 6.5 Entities/world slots
 
-- `world slots (...) kind net model ptr x y z` / `player slots (...)` Debug-Layouts. [proven:string]
-- `entity_*` Helpers: coords/velocity/rotation/quaternion/angular velocity/mission/alive/delete/status/place/pending_delete. [proven:strings]
-- `world_aoi_centers`, `pass_freeze_entity`, `world_last_tick/world_slot_tick` deuten auf AOI/Slot-basiertes Streaming/Update. [inferred]
+- `world slots (...) kind net model ptr x y z` / `player slots (...)` debug layouts. [proven:string]
+- `entity_*` helpers: coords/velocity/rotation/quaternion/angular velocity/mission/alive/delete/status/place/pending_delete. [proven:strings]
+- `world_aoi_centers`, `pass_freeze_entity`, `world_last_tick/world_slot_tick` suggest AOI/slot-based streaming/update. [inferred]
 
-## 7. Voice Chat (Proximity)
+## 7. Voice chat (proximity)
 
-- Default an: "Proximity voice chat is on by default. Your mic only opens when you talk near other players". [proven:INSTALL/string]
-- Steuerung: `/data/nexHEN/psxnet.voice` (`off`/`listen`), Mute-Datei `psxnet.voice.mute`. [proven:INSTALL/strings]
-- Audio-Imports: `sceAudioIn*`, `sceAudioOut*`, `libSceAudioIn/Out/System/AudioIn/Out*.sprx`, `sceVoice*`-bezogene Lib. [proven:nm/strings]
-- Status/Debug: `VOICE: %s`, `MIC LIVE`, `voice` counters in nb-Line (`voice=%u/%u`), Selftest-Datei. [proven:strings]
+- Default on: "Proximity voice chat is on by default. Your mic only opens when you talk near other players". [proven:INSTALL/string]
+- Control: `/data/nexHEN/psxnet.voice` (`off`/`listen`), mute file `psxnet.voice.mute`. [proven:INSTALL/strings]
+- Audio imports: `sceAudioIn*`, `sceAudioOut*`, `libSceAudioIn/Out/System/AudioIn/Out*.sprx`, `sceVoice*`-related library. [proven:nm/strings]
+- Status/debug: `VOICE: %s`, `MIC LIVE`, voice counters in the nb line (`voice=%u/%u`), self-test file. [proven:strings]
 
-## 8. HUD / UI / Nutzerfeedback
+## 8. HUD / UI / user feedback
 
-- In-Game/Overlay-Hinweise ueber `sceKernelSendNotificationRequest` (importiert) und viele `psxnet:` Statusstrings. [proven:nm/strings]
-- Playerlist/HUD-Symbole: `gta6_playerlist_hud.c`, `psx_playerlist_hud_build`, `psx_online_hud_*`, `hud_font/alloc/shape`. [proven:symbols]
-- Sichtbare Texte: `Online: %lu/%d Players%s%s`, `PLAYERS`, Queue/Lobby/Host/Link-Meldungen, Update-Hinweise. [proven:strings]
-- Safety: `psxnet-safe-nohud` und `skip_hud_hook`. [proven:strings]
+- In-game/overlay hints through `sceKernelSendNotificationRequest` (imported) and many `psxnet:` status strings. [proven:nm/strings]
+- Playerlist/HUD symbols: `gta6_playerlist_hud.c`, `psx_playerlist_hud_build`, `psx_online_hud_*`, `hud_font/alloc/shape`. [proven:symbols]
+- Visible texts: `Online: %lu/%d Players%s%s`, `PLAYERS`, queue/lobby/host/link messages, update hints. [proven:strings]
+- Safety: `psxnet-safe-nohud` and `skip_hud_hook`. [proven:strings]
 
-## 9. Sicherheit / Grenzen / Betriebsnotizen
+## 9. Security / limits / operational notes
 
-- TLS-Pinning (`tls_pin`) + numerische Host-Adresse (kein DNS im Payload). [proven:config/INSTALL]
-- Console-Identity lokal in `psxnet.conf`; soll privat bleiben. [proven:INSTALL]
-- Keine PSN-Zugangsfunktion; privates gehostetes Netz. [proven:INSTALL]
-- Beta-Hinweise: PSN-Coverage unvollstaendig, keine Retail-Game-Zertifizierung, globale PRX fuer Titelprozesse, ShellUI/Sony-Services nicht abgedeckt. [proven:INSTALL]
-- Nicht verwandter Socket-Traffic soll unveraendert durchlaufen. [proven:INSTALL]
+- TLS with certificate verification plus a numeric host address (no DNS in the payload). [proven:config/INSTALL]
+- Console identity is local in `psxnet.conf`; it should stay private. [proven:INSTALL]
+- No PSN access function; private hosted network. [proven:INSTALL]
+- Beta notes: PSN coverage incomplete, no retail game certification, global PRX for title processes, ShellUI/Sony services not covered. [proven:INSTALL]
+- Unrelated socket traffic is supposed to pass unchanged. [proven:INSTALL]
 
-## 10. Konkrete Uebernahme-Punkte fuer NextGenM
+## 10. Concrete takeaways for NextGenM
 
-Direkt nutzbare Design-Ideen (nicht Code kopieren, sondern Verhalten nachbauen):
+Directly usable design ideas (do not copy code, rebuild the behavior):
 
-1. **Fahrzeug-Replikation als Owner+Seat+State-Modell**: Owner-Entity, Passenger-Seating, veh-id/model/seat/steer/vel/rot getrennt syncen; "adopt existing world vehicle" vor Spawn. (Quelle: psxnet vehicle/world symbols)
-2. **Script-/Game-Thread-Marshalling**: Spielnatives nur im Spielthread ausfuehren; Payload/Netzthread nur Kommandos/State. (NextGenM hat bereits mailbox; psxnet zeigt aehnliche Trennung ueber hook/native/task Strings.)
-3. **Slot/AOI-basierter Welt-Sync**: world/player slots + AOI centers + tick/heartbeat + authority/zone owner.
-4. **Robuste Lobby-Zustaende**: queue, join/leave/closed, host changed, reconnect/update checks, klare User-Notices.
-5. **Lokale Debug-Artefakte**: pose dump / safe-nohud / voice selftest toggles als Dateien fuer Konsole ohne UI.
-6. **Auto-Update + Config-Migration**: config behalten, backup ini, auto_update, chunked download.
+1. **Vehicle replication as an owner+seat+state model**: synchronize owner entity, passenger seating, vehicle id/model/seat/steer/velocity/rotation separately; "adopt existing world vehicle" before spawn. (Source: psxnet vehicle/world symbols)
+2. **Script/game-thread marshalling**: run game natives only on the game thread; payload/network thread only carries commands/state. (NextGenM already has a mailbox; psxnet shows a similar split through hook/native/task strings.)
+3. **Slot/AOI-based world sync**: world/player slots + AOI centers + tick/heartbeat + authority/zone owner.
+4. **Robust lobby states**: queue, join/leave/closed, host changed, reconnect/update checks, clear user notices.
+5. **Local debug artifacts**: pose dump / safe-nohud / voice selftest toggles as files for a console without UI.
+6. **Auto-update + config migration**: keep config, backup ini, auto-update, chunked download.
 
-## 11. Offene Punkte / Stand nach Deep-RE
+## 11. Open points / status after deep RE
 
-- [resolved] Relays sind Base64-kapselte Binärpayloads; Kanäle sind weitgehend zugeordnet (siehe 14.3).
-- [resolved] `local_port` ist ein lokaler Loopback-Adapter des Payloads, nicht der Remote-Serverport.
-- [resolved] Fahrzeugpfad enthält explizite `ws_adopt_vehicle`- und `ws_vehicle_create_request`-Schritte mit Ownership-/Slot-Tracking.
-- [partial] CNPC- und Voice-Payload-Header sind rekonstruiert; Event-/Interaktions-/Environment-Codecs sind nur über ihre Symbole/Strings belegt.
-- [open] Exakte C-Structs von `w`, `sync_state`, `crash_dbg` und die Half-Disassembly-Features von PS5-Natives brauchen einen Decompiler mit FreeBSD-x64/PS5-Profil.
-- [open] Serververhalten (Relay-Fanout, Authority-Entscheidungen) bleibt ohne Servercode `[inferred]`.
-- [open] NextGenM und psxnet hooken denselben Titel `PPSA38500`; parallele In-Process-Hooks/Trampolines koennten sich gegenseitig ueberschreiben.
+- [resolved] Relays are Base64-wrapped binary payloads; the channels are largely assigned (see 14.3).
+- [resolved] `local_port` is a local loopback adapter of the payload, not the remote server port.
+- [resolved] The vehicle path contains explicit `ws_adopt_vehicle` and `ws_vehicle_create_request` steps with ownership/slot tracking.
+- [partial] CNPC and voice payload headers are reconstructed; event/interaction/environment codecs are proven only through their symbols/strings.
+- [open] Exact C structs of `w`, `sync_state`, `crash_dbg` and the half-disassembly features of PS5 natives need a decompiler with a FreeBSD-x64/PS5 profile.
+- [open] Server behavior (relay fan-out, authority decisions) remains `[inferred]` without server code.
+- [open] NextGenM and psxnet hook the same title `PPSA38500`; parallel in-process hooks/trampolines could overwrite each other.
 
-## 12. Deep Binary Analysis: Methodik und Artefakte
+## 12. Deep binary analysis: methodology and artifacts
 
-- Statisch, ohne Ausfuehrung: `readelf -h/-S/-s/-r`, `nm -C`, `strings -a -t x`, `objdump -d -M intel`, plus Python/Capstone fuer Adress-Xrefs und Callgraphs.
-- Adressen unten sind PIE-Virtuelladressen aus `psxnet.elf`; fuer geladene Segmente gilt `file_offset = vaddr - 0x4000`.
-- Reproduzierbare Extra-Artefakte (nicht Teil des Repos): `elf_info.txt`, `prx_info.txt`, `elf_funcs.txt`, `prx_funcs.txt`, `elf_objects.txt`, `elf_strings_addr.txt`, `elf_string_xrefs.txt`, `elf_callgraph.txt`, `elf_relocs.txt`, `elf_dis_full.txt` und gezielte `dis_*.txt`-Ausschnitte.
-- Zaehlwerte: ELF `.symtab` 1550 Eintraege, 1006 definierte FUNC-Symbole, 313 OBJECT-Symbole; PRX `.symtab` 533 Eintraege, 420 definierte FUNC-Symbole. Alle `psx*`-Funktionen kommen in beiden Dateien vor. [proven:symbols]
-- ELF-Sektionen: `.text @0x0` (off `0x4000`, size `0x51414`), `.rodata @0x5d840` (off `0x61840`, size `0x4074b`), `.data @0xa8000`, `.bss @0xa90c0` (size `0x32fefc`). PRX `.text @0x0` (off `0x4000`, size `0x15434`), `.rodata @0x1c060`. [proven:readelf]
+- Static, without execution: `readelf -h/-S/-s/-r`, `nm -C`, `strings -a -t x`, `objdump -d -M intel`, plus Python/Capstone for address xrefs and callgraphs.
+- Addresses below are PIE virtual addresses from `psxnet.elf`; for loaded segments `file_offset = vaddr - 0x4000`.
+- Reproducible extra artifacts (not part of the repo): `elf_info.txt`, `prx_info.txt`, `elf_funcs.txt`, `prx_funcs.txt`, `elf_objects.txt`, `elf_strings_addr.txt`, `elf_string_xrefs.txt`, `elf_callgraph.txt`, `elf_relocs.txt`, `elf_dis_full.txt` and targeted `dis_*.txt` excerpts.
+- Counts: ELF `.symtab` 1550 entries, 1006 defined FUNC symbols, 313 OBJECT symbols; PRX `.symtab` 533 entries, 420 defined FUNC symbols. All `psx*` functions occur in both files. [proven:symbols]
+- ELF sections: `.text @0x0` (off `0x4000`, size `0x51414`), `.rodata @0x5d840` (off `0x61840`, size `0x4074b`), `.data @0xa8000`, `.bss @0xa90c0` (size `0x32fefc`). PRX `.text @0x0` (off `0x4000`, size `0x15434`), `.rodata @0x1c060`. [proven:readelf]
 
-### 12.1 Grosse/leitende Funktionen (ELF)
+### 12.1 Large/leading functions (ELF)
 
-| Funktion | Adresse | Groesse | Rolle |
+| Function | Address | Size | Role |
 |---|---:|---:|---|
-| `psxnet_gta6_payload_run` | `0xDCF0` | `15684` | Haupt-Loop/Orchestrierung |
-| `psxnet_agent_run` | `0xC760` | `5513` | lokaler TCP-Agent + TLS-Upstream |
-| `pump_session_socket` | `0x123B0` | `4652` | Session-JSON, Events, Voice, World |
-| `psx_gta6_world_build_entity_line` | `0x1A530` | `4546` | Entity-/Fahrzeug-Relay bauen |
-| `psx_gta6_bridge_sync_slots` | `0x2BA10` | `4031` | Spiel-/Welt-Slots synchronisieren |
-| `psx_gta6_world_on_event` | `0x17320` | `3954` | Relay-Event-Dispatch |
-| `psx_gta6_voice_jitter_pop` | `0x20910` | `3768` | Voice-Jitter-Buffer |
-| `voice_sync` | `0x22BB0` | `3175` | Voice-Sync/Speaker-Setup |
-| `handle_relay_locked` | `0x18300` | `2784` | zentraler Relay-Handler |
-| `build_tick_locked` | `0x199D0` | `2622` | Pose-/Fahrzeug-Tick bauen |
-| `psxnet_transport_connect` | `0x2E0D0` | `2759` | TLS-Handshake (BearSSL) |
-| `psx_gta6_voice_mix` | `0x217D0` | `2251` | raeumliches Voice-Mixing |
-| `psx_gta6_env_encode` | `0x25D50` | `2006` | Environment-Snapshot |
-| `psx_np_udp_send` | `0x31A90` | `2636` | NP-UDP-/Signal-Relay |
-| `psx_np_check_callback` | `0x30B30` | `2835` | NP-Callback-Pump |
+| `psxnet_gta6_payload_run` | `0xDCF0` | `15684` | main loop/orchestration |
+| `psxnet_agent_run` | `0xC760` | `5513` | local TCP agent + TLS upstream |
+| `pump_session_socket` | `0x123B0` | `4652` | session JSON, events, voice, world |
+| `psx_gta6_world_build_entity_line` | `0x1A530` | `4546` | build entity/vehicle relay |
+| `psx_gta6_bridge_sync_slots` | `0x2BA10` | `4031` | synchronize game/world slots |
+| `psx_gta6_world_on_event` | `0x17320` | `3954` | relay event dispatch |
+| `psx_gta6_voice_jitter_pop` | `0x20910` | `3768` | voice jitter buffer |
+| `voice_sync` | `0x22BB0` | `3175` | voice sync/speaker setup |
+| `handle_relay_locked` | `0x18300` | `2784` | central relay handler |
+| `build_tick_locked` | `0x199D0` | `2622` | build pose/vehicle tick |
+| `psxnet_transport_connect` | `0x2E0D0` | `2759` | TLS handshake |
+| `psx_gta6_voice_mix` | `0x217D0` | `2251` | spatial voice mixing |
+| `psx_gta6_env_encode` | `0x25D50` | `2006` | environment snapshot |
+| `psx_np_udp_send` | `0x31A90` | `2636` | NP UDP/signaling relay |
+| `psx_np_check_callback` | `0x30B30` | `2835` | NP callback pump |
 
-### 12.2 Zentrale Globals (ELF, Auswahl)
+### 12.2 Central globals (ELF, selection)
 
-`w @0x18AEC8` (75088) ist der grosse World-/Sync-Kontext; `sync_state @0xA8088` (4124); `config @0xA9A10` (536); `psx_hooks @0x1A34F0` (13312); `interact_ctx @0xB4418` (20728); `crash_dbg @0x1747F0` (16976); `env_receiver @0x17AA58` (5528); `spk_fifo @0x17DA70` (4864); `voice_mutes @0x174310` (1025); `psx_gta6_bridge_read_crash_context.snap @0x19D4C8` (24576); `net_fast_tick.members @0x183800` (30400); `net_fast_tick.lines @0x17F7F0` (16384). [proven:symbols]
+`w @0x18AEC8` (75088) is the large world/sync context; `sync_state @0xA8088` (4124); `config @0xA9A10` (536); `psx_hooks @0x1A34F0` (13312); `interact_ctx @0xB4418` (20728); `crash_dbg @0x1747F0` (16976); `env_receiver @0x17AA58` (5528); `spk_fifo @0x17DA70` (4864); `voice_mutes @0x174310` (1025); `psx_gta6_bridge_read_crash_context.snap @0x19D4C8` (24576); `net_fast_tick.members @0x183800` (30400); `net_fast_tick.lines @0x17F7F0` (16384). [proven:symbols]
 
-## 13. Session-, Agent- und Netzwerk-Loop
+## 13. Session, agent, and network loop
 
-### 13.1 Loopback-Architektur
+### 13.1 Loopback architecture
 
-- `psxnet_agent_run` bindet `0x100007f` (= `127.0.0.1`) auf Port `config+0x100` (`local_port`), `listen`, `accept`; Client-Slots sind `0x10018` Bytes gross (vier Slots sichtbar). [proven:disassembly]
-- `open_session_socket` erzeugt `AF_INET/SOCK_STREAM`, setzt `sin_addr=0x100007f`, Port aus `ctx+0x100` via `movbe WORD PTR`, `connect`, danach nichtblockierend via `fcntl`. Das Spiel verbindet sich also lokal zum Agenten, nicht direkt zum Remote-Server. [proven:disassembly]
-- `close_session_socket` sendet `{"type":"room_leave","id":"gta6-exit","room_id":"%s"}` und raeumt die Session. [proven:disassembly/string]
-- Der Agent nutzt `psxnet_transport_init/connect/send/recv/close` mit BearSSL (`br_ssl_client_init_full`, `br_ssl_engine_*`, `br_x509_minimal_run`) und dem konfigurierten `tls_pin`. [proven:symbols/callgraph]
-- Hello: `{"type":"hello","v":1,"token":"%s","device_id":"%s","client":"ps5","caps":["pairing_v1"]}\n`; Antworten/Status: `welcome`, `pair_challenge`, `username_set`, `server_update`, `admin_notice`, `pong`, `adapter_ready`, `psxnet connected`, `Console ID: ... Link your username at https://kaziko.tech/psxnet/#account`. [proven:strings]
-- Fehler-/Zustandsantworten: `restart_required`, `offline` (`psxnet is reconnecting`), `upstream_lost`, `disconnected`, `psxnet: cannot bind loopback adapter`, `psxnet: server disconnected; retrying`. [proven:strings]
-- Config-Format aus dem Binary: `# psxnet managed client. Credentials were created automatically on first boot.\nhost=%s\nport=%u\ntoken=%s\ndevice_id=%s\ntls_pin=%s\nonline_id=%s\nlocal_port=%u\nauto_update=%d\n`. [proven:string]
+- `psxnet_agent_run` binds `0x100007f` (= `127.0.0.1`) on port `config+0x100` (`local_port`), `listen`, `accept`; client slots are `0x10018` bytes each (four slots visible). [proven:disassembly]
+- `open_session_socket` creates `AF_INET/SOCK_STREAM`, sets `sin_addr=0x100007f`, port from `ctx+0x100` via `movbe WORD PTR`, `connect`, then non-blocking via `fcntl`. The game therefore connects locally to the agent, not directly to the remote server. [proven:disassembly]
+- `close_session_socket` sends `{"type":"room_leave","id":"gta6-exit","room_id":"%s"}` and cleans up the session. [proven:disassembly/string]
+- The agent uses `psxnet_transport_init/connect/send/recv/close` with BearSSL and the configured certificate verification. [proven:symbols/callgraph]
+- Hello/status responses include `welcome`, pairing challenge, username set, server update, admin notice, `pong`, adapter ready, connected text, and a console-link prompt. Exact identity/account values are omitted here. [proven:strings]
+- Error/state responses: `restart_required`, `offline` (`psxnet is reconnecting`), `upstream_lost`, `disconnected`, `psxnet: cannot bind loopback adapter`, `psxnet: server disconnected; retrying`. [proven:strings]
+- The managed configuration format stores identity/account fields plus host/port/local port/auto-update; exact endpoint and identity values are omitted from this note. [proven:string]
 
 ### 13.2 `pump_session_socket`
 
-- Liest zeilenorientiertes JSON via `poll`/`recv`; parst mit `psx_json_value`, `psx_json_string`, `psx_json_u64`, `psx_base64_decode`. [proven:callgraph/disassembly]
-- Ruft u.a. `psx_gta6_world_on_event`, `psx_gta6_world_on_room_joined`, `psx_gta6_world_admin_destination`, `psx_gta6_world_leave`, `psx_gta6_world_member_handle`, `psx_gta6_env_apply`, `psx_gta6_event_decode`, `psx_gta6_event_guard_accept`, `psx_gta6_interact_init/receive_relay`, `psx_gta6_bridge_push_event`, `psx_gta6_bridge_status`, `psx_gta6_bridge_teleport`, `voice_receive`, `voice_parse_setting`, `voice_set_relay_multi`. [proven:callgraph]
-- Wichtige JSON-Keys: `type`, `error`, `code`, `channel`, `data`, `room_id`, `from`, `to`, `account`, `joined`, `host_id`, `handle`, `local`, `position`, `queue_count`, `relay_multi`, `limits`, `console_id`. [proven:strings]
-- Link-Erinnerungen laufen ueber `next_link_reminder` + `psxnet_agent_link_prompt`; Pairing-Fenster meldet `psxnet: WARNING plaintext development transport`. [proven:strings/symbol]
+- Reads line-oriented JSON via `poll`/`recv`; parses with `psx_json_value`, `psx_json_string`, `psx_json_u64`, `psx_base64_decode`. [proven:callgraph/disassembly]
+- Calls among others `psx_gta6_world_on_event`, `psx_gta6_world_on_room_joined`, `psx_gta6_world_admin_destination`, `psx_gta6_world_leave`, `psx_gta6_world_member_handle`, `psx_gta6_env_apply`, `psx_gta6_event_decode`, `psx_gta6_event_guard_accept`, `psx_gta6_interact_init/receive_relay`, `psx_gta6_bridge_push_event`, `psx_gta6_bridge_status`, `psx_gta6_bridge_teleport`, `voice_receive`, `voice_parse_setting`, `voice_set_relay_multi`. [proven:callgraph]
+- Important JSON keys: `type`, `error`, `code`, `channel`, `data`, `room_id`, `from`, `to`, `account`, `joined`, `host_id`, `handle`, `local`, `position`, `queue_count`, `relay_multi`, `limits`, `console_id`. [proven:strings]
+- Link reminders run through `next_link_reminder` + `psxnet_agent_link_prompt`; the pairing window reports `psxnet: WARNING plaintext development transport`. [proven:strings/symbol]
 
-## 14. GTA-VI Welt-, Fahrzeug- und Kampf-Logik
+## 14. GTA VI world, vehicle, and combat logic
 
-### 14.1 Haupt-Loop (`psxnet_gta6_payload_run`)
+### 14.1 Main loop (`psxnet_gta6_payload_run`)
 
-Reihenfolge der relevanten Theilschritte aus Callgraph + Strings:
+Order of the relevant steps from callgraph + strings:
 
-1. `psx_gta6_bridge_install` / `psx_gta6_bridge_status`; Meldungen `bridge_install`, `bridge_ready`, `attach`, `fingerprints`, `psxnet: Starting up, retrying...`, `psxnet: Startup failed (%s). Restart GTA VI.`. [proven:strings/callgraph]
-2. dynamisches Laden und Patchen: `dlopen`/`dlsym` auf `libSceNpAuth.sprx`, `libSceNpCommerce.sprx`, `libSceUserService.sprx`, `libSceAudioIn/Out.sprx`; `install_commerce_hook`, `patch_jmp`, `patch_stub`; Safety-Flags `psxnet-safe-nomenu`, `psxnet-safe-nonp`. [proven:strings/callgraph]
-3. Session oeffnen (`open_session_socket`), `psx_gta6_world_set_local_pose/entities/combat`, `psx_gta6_bridge_sync_roster/slots/world/world_update`, `psx_gta6_bridge_clock_tick`. [proven:callgraph]
-4. Netz-Ticks: `psx_netbudget_take/force`, `psx_netbudget_pose_cap_hz`, `psx_gta6_world_send_interval_ms`, `send_lines_nb`, `b64_encode`. [proven:callgraph/symbol]
-5. Bridge-Reads: `psx_gta6_bridge_read_pose/entities/combat`, `read_local_pose`, `store_probe_table`, `crash_dbg_sample/note/write`. [proven:callgraph]
-6. Events/Interaktion/Voice/Environment: `psx_gta6_event_build_relay_json`, `psx_gta6_interact_pop/set_local_position/set_peer_position/tick`, `voice_tick/sync`, `voice_mic_wanted/output_wanted/parse_setting/set_mutes/set_relay_multi`, `pump_session_socket`. [proven:callgraph]
+1. `psx_gta6_bridge_install` / `psx_gta6_bridge_status`; messages `bridge_install`, `bridge_ready`, `attach`, `fingerprints`, `psxnet: Starting up, retrying...`, `psxnet: Startup failed (%s). Restart GTA VI.`. [proven:strings/callgraph]
+2. Dynamic loading and patching: `dlopen`/`dlsym` on `libSceNpAuth.sprx`, `libSceNpCommerce.sprx`, `libSceUserService.sprx`, `libSceAudioIn/Out.sprx`; `install_commerce_hook`, `patch_jmp`, `patch_stub`; safety flags `psxnet-safe-nomenu`, `psxnet-safe-nonp`. [proven:strings/callgraph]
+3. Open session (`open_session_socket`), `psx_gta6_world_set_local_pose/entities/combat`, `psx_gta6_bridge_sync_roster/slots/world/world_update`, `psx_gta6_bridge_clock_tick`. [proven:callgraph]
+4. Network ticks: `psx_netbudget_take/force`, `psx_netbudget_pose_cap_hz`, `psx_gta6_world_send_interval_ms`, `send_lines_nb`, `b64_encode`. [proven:callgraph/symbol]
+5. Bridge reads: `psx_gta6_bridge_read_pose/entities/combat`, `read_local_pose`, `store_probe_table`, `crash_dbg_sample/note/write`. [proven:callgraph]
+6. Events/interaction/voice/environment: `psx_gta6_event_build_relay_json`, `psx_gta6_interact_pop/set_local_position/set_peer_position/tick`, `voice_tick/sync`, `voice_mic_wanted/output_wanted/parse_setting/set_mutes/set_relay_multi`, `pump_session_socket`. [proven:callgraph]
 
-Statusstrings im Loop: `psxnet: Still starting up, try Online again in a few seconds.`, `psxnet: Online could not start (%s). Restart GTA VI.`, `psxnet: Account linked. Joining GTA VI Online...`, `psxnet: In GTA VI lobby (%lu/50%s)`, `psxnet: Interaction (%u) from %.32s`, `psxnet: Proximity voice ON (mic only near players)...`, `psxnet: Proximity voice is listen-only`, `Online: %lu/%d Players%s%s`. [proven:strings]
+Status strings in the loop: `psxnet: Still starting up, try Online again in a few seconds.`, `psxnet: Online could not start (%s). Restart GTA VI.`, `psxnet: Account linked. Joining GTA VI Online...`, `psxnet: In GTA VI lobby (%lu/50%s)`, `psxnet: Interaction (%u) from %.32s`, `psxnet: Proximity voice ON (mic only near players)...`, `psxnet: Proximity voice is listen-only`, `Online: %lu/%d Players%s%s`. [proven:strings]
 
-### 14.2 Welt-/Authority-Zustand
+### 14.2 World/authority state
 
-- `psx_gta6_world_on_event` parst `type`, `room_id`, `from`, `channel`, `data`, `account`, `joined`, `host_id`, `handle`; Dispatch ueber `handle_relay_locked`, `find_member_locked`, `upsert_member_locked`, `refresh_host_flags_locked`. [proven:disassembly/callgraph]
-- Receive-Pfade: `rx_pose_v5_locked`, `unpack_pose`, `unpack_entity32`, `unpack_entity_v3_desc`, `apply_entity_v3_delta`, `entity_sane`, `pose_sane`, `refresh_zone_leader_locked`. [proven:symbols/disassembly]
-- Authority/Zone: `psx_gta6_world_zone_authority`, `psx_gta6_world_rx_generation`, `psx_gta6_world_cluster_centers`, `psx_gta6_world_combat_resolve`, `psx_gta6_bridge_set_host/set_lobby/sync_world_owner`. [proven:symbols]
-- `gta6_region_labels @0x63440` enthaelt 17 Regionen: `KELLY COUNTY`, `LEONARD COUNTY`, `LUMMOX COUNTY`, `MARIANA COUNTY`, `GRASSRIVERS`, `VICE CITY AIRPORT`, `VICE CITY`, `WATSON BAY`, `CRUDE ISLANDS`, `FEATHERSTONE ISLANDS`, `FRAMPTON ISLANDS`, `SAINT ATTAWAY ISLANDS`, `ZEPHYR ISLANDS`, `BAYSIDE`, `PEACOCK BAY`, `PORT VICE CITY`, `RIALTO ISLANDS`. Danach folgen 76 `int16`-Koordinatenpaare (x/y, Schritt 4 Bytes), die `psx_gta6_bridge_sync_roster` per quadrierter Distanz zur naechsten Region/Zone auswertet. [proven:disassembly/data]
+- `psx_gta6_world_on_event` parses `type`, `room_id`, `from`, `channel`, `data`, `account`, `joined`, `host_id`, `handle`; dispatch through `handle_relay_locked`, `find_member_locked`, `upsert_member_locked`, `refresh_host_flags_locked`. [proven:disassembly/callgraph]
+- Receive paths: `rx_pose_v5_locked`, `unpack_pose`, `unpack_entity32`, `unpack_entity_v3_desc`, `apply_entity_v3_delta`, `entity_sane`, `pose_sane`, `refresh_zone_leader_locked`. [proven:symbols/disassembly]
+- Authority/zone: `psx_gta6_world_zone_authority`, `psx_gta6_world_rx_generation`, `psx_gta6_world_cluster_centers`, `psx_gta6_world_combat_resolve`, `psx_gta6_bridge_set_host/set_lobby/sync_world_owner`. [proven:symbols]
+- `gta6_region_labels @0x63440` contains 17 regions: `KELLY COUNTY`, `LEONARD COUNTY`, `LUMMOX COUNTY`, `MARIANA COUNTY`, `GRASSRIVERS`, `VICE CITY AIRPORT`, `VICE CITY`, `WATSON BAY`, `CRUDE ISLANDS`, `FEATHERSTONE ISLANDS`, `FRAMPTON ISLANDS`, `SAINT ATTAWAY ISLANDS`, `ZEPHYR ISLANDS`, `BAYSIDE`, `PEACOCK BAY`, `PORT VICE CITY`, `RIALTO ISLANDS`. It is followed by 76 `int16` coordinate pairs (x/y, step 4 bytes), which `psx_gta6_bridge_sync_roster` evaluates by squared distance to the nearest region/zone. [proven:disassembly/data]
 
-### 14.3 Relay-Kanäle (Stand Deep-RE)
+### 14.3 Relay channels (deep-RE status)
 
-| Kanal | Erzeuger | Inhalt |
+| Channel | Producer | Contents |
 |---:|---|---|
-| `0` | `psx_np_udp_send` | NP-/UDP-/Signaling-Relay, `id":"np-%u"` |
-| `1` | `psx_np_udp_send` | NP-Relay mit `to`-Feld, `id":"np-%u"` |
-| `2` | `build_tick_locked` | Pose/Queue, `id":"gta6-p-%u"` / `gta6-q-%u` |
-| `3` | `build_tick_locked`, `psx_gta6_world_build_entity_line`, `psx_gta6_world_build_combat_line` | Fahrzeug-/Spatial-Entity- und Kampf-Zeilen (`gta6-w-`, `gta6-b-`, `gta6-es-`, `gta6-eb-`, `gta6-n-`) |
-| `4` | `voice_tick`, `append_frame`, `voice_receive` | Voice, `id":"gta6-v-%u"` |
-| `5` | Interaktionspfad | direkte Interaktion mit `to`, `id":"gta6-i-%u-%u-%u"` |
-| dynamisch | `psx_gta6_event_build_relay_json` | Events `gta6-ev-%u`, mit/ohne `to` |
+| `0` | `psx_np_udp_send` | NP/UDP/signaling relay, `id":"np-%u"` |
+| `1` | `psx_np_udp_send` | NP relay with `to` field, `id":"np-%u"` |
+| `2` | `build_tick_locked` | pose/queue, `id":"gta6-p-%u"` / `gta6-q-%u` |
+| `3` | `build_tick_locked`, `psx_gta6_world_build_entity_line`, `psx_gta6_world_build_combat_line` | vehicle/spatial entity and combat lines (`gta6-w-`, `gta6-b-`, `gta6-es-`, `gta6-eb-`, `gta6-n-`) |
+| `4` | `voice_tick`, `append_frame`, `voice_receive` | voice, `id":"gta6-v-%u"` |
+| `5` | interaction path | direct interaction with `to`, `id":"gta6-i-%u-%u-%u"` |
+| dynamic | `psx_gta6_event_build_relay_json` | events `gta6-ev-%u`, with/without `to` |
 
-Alle `data`-Felder sind Base64. Kampf/Entity-Ticks nutzen zusaetzlich den CNPC-Binärcodec (15.1). Voice nutzt ein eigenes 10-Byte-Headerformat (15.2). [proven:strings/disassembly]
+All `data` fields are Base64. Combat/entity ticks additionally use the CNPC binary codec (15.1). Voice uses its own 10-byte header format (15.2). [proven:strings/disassembly]
 
-### 14.4 Fahrzeuge und Kampf
+### 14.4 Vehicles and combat
 
-- Step-Namen zeigen eine explizite Zustandsmaschine: `ws_adopt_vehicle`, `ws_vehicle_create_request`, `ws_vehicle_created`, `ws_set_ped_into_vehicle`, `ws_steer_bias`, `ws_brake_lights`, `ws_task_go_straight`, `player_vehicle_tick/spawn`, `ambient_ped_vehicle_query`, `host_scan`, `local_sample`, `adopt_rejected`, `vehicle_component_missing_skipped`, `frame_budget_skip`. [proven:data table/disassembly]
-- Slot-Struktur (aus Crash-/Sync-Dumps): `idx want state kind net model ptr x y z`, Spieler-Slots `idx want state ped seat veh_model veh_ptr x y z loco`; Ownership ueber `veh_owner`, `veh_epoch`, `psx_veh_owner_step`. [proven:strings]
-- Kampf: `psx_gta6_world_build_combat_line` ruft `psx_cnpc_encode` + `psx_base64_encode`, setzt channel `3`, nutzt `psx_cnpc_encode(..., 0x2000)` mit max `0x23fd`; Receive ueber `psx_gta6_world_combat_snapshot/resolve`, `combat_apply_weapon`, `combat_replica_shot`. [proven:disassembly/symbols]
+- Step names show an explicit state machine: `ws_adopt_vehicle`, `ws_vehicle_create_request`, `ws_vehicle_created`, `ws_set_ped_into_vehicle`, `ws_steer_bias`, `ws_brake_lights`, `ws_task_go_straight`, `player_vehicle_tick/spawn`, `ambient_ped_vehicle_query`, `host_scan`, `local_sample`, `adopt_rejected`, `vehicle_component_missing_skipped`, `frame_budget_skip`. [proven:data table/disassembly]
+- Slot structure (from crash/sync dumps): `idx want state kind net model ptr x y z`, player slots `idx want state ped seat veh_model veh_ptr x y z loco`; ownership through `veh_owner`, `veh_epoch`, `psx_veh_owner_step`. [proven:strings]
+- Combat: `psx_gta6_world_build_combat_line` calls `psx_cnpc_encode` + `psx_base64_encode`, sets channel `3`, uses `psx_cnpc_encode(..., 0x2000)` with max `0x23fd`; receive through `psx_gta6_world_combat_snapshot/resolve`, `combat_apply_weapon`, `combat_replica_shot`. [proven:disassembly/symbols]
 
-## 15. Binäre Payload-Formate
+## 15. Binary payload formats
 
-### 15.1 CNPC-Encode (Pose/Fahrzeug/Kampf)
+### 15.1 CNPC encode (pose/vehicle/combat)
 
-`psx_cnpc_encode` baut einen Header plus `count` Eintraege zu je `0x38` Bytes; der Empfaenger `psx_cnpc_receive` validiert die Magic-Bytes `4e 01` (LE `0x014e`) und `count <= 12`. [proven:disassembly]
+`psx_cnpc_encode` builds a header plus `count` entries of `0x38` bytes each; the receiver `psx_cnpc_receive` validates the magic bytes `4e 01` (LE `0x014e`) and `count <= 12`. [proven:disassembly]
 
-Header (Offsets relativ zum Payload-Anfang):
+Header (offsets relative to payload start):
 
-| Offset | Typ | Bedeutung |
+| Offset | Type | Meaning |
 |---:|---|---|
-| `0x00` | u16 | `0x014e` Magic/Version |
-| `0x02` | u8 | Anzahl Eintraege |
-| `0x03` | u8 | Flags (aus ctx+`0x240a`) |
-| `0x04` | u32 | inkrementierender Counter (ctx+`0x240c`) |
-| `0x08` | u32 | vom Caller uegebener Wert (z.B. Zeit/Sequenz) |
-| `0x0c` | u16 | Extra-Feld (ctx+`0x2414`) |
-| `0x44` | ... | Eintraege beginnen hier |
+| `0x00` | u16 | `0x014e` magic/version |
+| `0x02` | u8 | number of entries |
+| `0x03` | u8 | flags (from ctx+`0x240a`) |
+| `0x04` | u32 | incrementing counter (ctx+`0x240c`) |
+| `0x08` | u32 | caller-provided value (e.g. time/sequence) |
+| `0x0c` | u16 | extra field (ctx+`0x2414`) |
+| `0x44` | ... | entries begin here in the documented layout |
 
-Eintrag (`0x38` Bytes, Quellstride im Kontext `0x40`):
+Entry (`0x38` bytes, source stride in context `0x40`):
 
-| Offset | Typ | Bedeutung |
+| Offset | Type | Meaning |
 |---:|---|---|
-| `0x00` | u32 | Entity-/Slot-ID |
-| `0x04` | u8[4] | Flags/Status (model/hp/loco/aehnlich) |
-| `0x08`, `0x0c` | u32/u32 | Zustandsfelder |
-| `0x10`, `0x14`, `0x18` | f32 | Position x/y/z |
-| `0x1c` | i16 | Heading, auf `[-pi,pi]` gewrappt und mit `10000` quantisiert |
-| `0x1e`, `0x22` | i16,i16,i16 | Velocity x/y/z mit `100` quantisiert |
-| `0x24`, `0x28` | u32,u32 | zusaetzliche Zustandsfelder |
-| `0x2c` | u8[4] | Flags/Anim/Kompression |
-| `0x30`, `0x32`, `0x34` | u16,u16,u16 | Tasks/Blend/Animation |
-| `0x36` | ... | Rest des 0x38-Blocks |
+| `0x00` | u32 | entity/slot ID |
+| `0x04` | u8[4] | flags/status (model/hp/loco-like) |
+| `0x08`, `0x0c` | u32/u32 | state fields |
+| `0x10`, `0x14`, `0x18` | f32 | position x/y/z |
+| `0x1c` | i16 | heading, wrapped to `[-pi,pi]` and quantized with `10000` |
+| `0x1e`, `0x22` | i16,i16,i16 | velocity x/y/z quantized with `100` |
+| `0x24`, `0x28` | u32,u32 | additional state fields |
+| `0x2c` | u8[4] | flags/anim/compression |
+| `0x30`, `0x32`, `0x34` | u16,u16,u16 | tasks/blend/animation |
+| `0x36` | ... | rest of the 0x38 block |
 
-Konstanten: `fmodf`-Wrap mit `2*pi`, `pi`, `-2*pi`; Heading-Scale `10000.0`, Velocity-Scale `100.0`. [proven:rodata constants/disassembly]
+Constants: `fmodf` wrap with `2*pi`, `pi`, `-2*pi`; heading scale `10000.0`, velocity scale `100.0`. [proven:rodata constants/disassembly]
 
-### 15.2 Voice-Paket (Kanal 4)
+### 15.2 Voice packet (channel 4)
 
-`psx_gta6_voice_packet_write/read` verwenden einen 10-Byte-Header:
+`psx_gta6_voice_packet_write/read` use a 10-byte header:
 
-| Offset | Typ | Bedeutung |
+| Offset | Type | Meaning |
 |---:|---|---|
-| `0` | u8 | Version, muss `1` sein |
-| `1` | u8 | Speaker-/Kanal-Index (Read akzeptiert <2) |
-| `2` | u16 | Sequenz/Zeit |
-| `4` | u8 | Flags/Mode, <`0x10` |
-| `5` | u8 | Codec: `0`=PCM16, `1`=ADPCM |
-| `6` | u8 | Sample-Rate-Index, erlaubt `{8,16,24,32,48}` |
-| `7` | u8 | Frame-ms-Index, erlaubt `{10,20,40}` |
-| `8` | u16 | Sample-Count |
-| `10` | ... | Audio-Payload |
+| `0` | u8 | version, must be `1` |
+| `1` | u8 | speaker/channel index (read accepts <2) |
+| `2` | u16 | sequence/time |
+| `4` | u8 | flags/mode, <`0x10` |
+| `5` | u8 | codec: `0`=PCM16, `1`=ADPCM |
+| `6` | u8 | sample-rate index, allowed `{8,16,24,32,48}` |
+| `7` | u8 | frame-ms index, allowed `{10,20,40}` |
+| `8` | u16 | sample count |
+| `10` | ... | audio payload |
 
-Sample-Count: PCM16 = `2*rate*frame_ms`; ADPCM = `rate*frame_ms/2 + 4`; max `0x780` Samples. `psx_gta6_voice_adpcm_size` liefert `samples/2+4`. Der Relay-Wrapper base64-kodiert diesen Block. [proven:disassembly/constants]
-Weitere Voice-Komponenten: `psx_gta6_voice_adpcm_encode/decode`, `jitter_push/pop`, `psx_gta6_voice_rms`, `vad_init/process`, `spatial_gain`, `listener_heading`, `mix`, `upsample`, `ps5_step`. [proven:symbols]
+Sample count: PCM16 = `2*rate*frame_ms`; ADPCM = `rate*frame_ms/2 + 4`; max `0x780` samples. `psx_gta6_voice_adpcm_size` returns `samples/2+4`. The relay wrapper Base64-encodes this block. [proven:disassembly/constants]
 
-## 16. Bridge-Install, Hooks, Crash-/Debug-Tabellen
+Further voice components: `psx_gta6_voice_adpcm_encode/decode`, `jitter_push/pop`, `psx_gta6_voice_rms`, `vad_init/process`, `spatial_gain`, `listener_heading`, `mix`, `upsample`, `ps5_step`. [proven:symbols]
 
-### 16.1 Bridge/Hook-Install
+## 16. Bridge install, hooks, crash/debug tables
 
-`psx_gta6_bridge_install` ruft `connect_debugger`, `dbg_alloc/dbg_free`, `find_native_lock_call`, `find_tramp_cave`, `inproc_alloc`, `install_hud_batches`, `install_pause_hook`, `kernel_get_vmem_protection`, `kernel_mprotect`, `kernel_proc_copyin/copyout`, `mdbg_copyout`, `psx_gta6_proc_read`. [proven:callgraph]
-Fehler-/Schalterstrings: `fail_read_saved`, `fail_elf_hdr`, `fail_image_size`, `fail_elf_end`, `fail_call_site`, `dbg_alloc_bogus`, `fail_protect_image`, `fail_alloc_image`, `tramp_cave`, `fail_write_image`, `fail_write_tramp`, `fail_tramp_cave`, `fail_reprotect`, `fail_patch_call`, `fail_not_exec`, `skip_hud_hook`, `skip_pause_hook`. [proven:strings]
-Safety-/Debug-Dateien: `/data/nexHEN/psxnet-safe-nohud`, `psxnet-safe-nopause`, `psxnet-safe-nomenu`, `psxnet-safe-nonp`, `psxnet-trace.once`, `psxnet-pose.txt`, `psxnet-voice-selftest`, `psxnet.voice.mute`. [proven:strings]
+### 16.1 Bridge/hook install
 
-### 16.2 Step-Namen-Tabelle
+`psx_gta6_bridge_install` calls `connect_debugger`, `dbg_alloc/dbg_free`, `find_native_lock_call`, `find_tramp_cave`, `inproc_alloc`, `install_hud_batches`, `install_pause_hook`, `kernel_get_vmem_protection`, `kernel_mprotect`, `kernel_proc_copyin/copyout`, `mdbg_copyout`, `psx_gta6_proc_read`. [proven:callgraph]
+Error/switch strings: `fail_read_saved`, `fail_elf_hdr`, `fail_image_size`, `fail_elf_end`, `fail_call_site`, `dbg_alloc_bogus`, `fail_protect_image`, `fail_alloc_image`, `tramp_cave`, `fail_write_image`, `fail_write_tramp`, `fail_tramp_cave`, `fail_reprotect`, `fail_patch_call`, `fail_not_exec`, `skip_hud_hook`, `skip_pause_hook`. [proven:strings]
+Safety/debug files: `/data/nexHEN/psxnet-safe-nohud`, `psxnet-safe-nopause`, `psxnet-safe-nomenu`, `psxnet-safe-nonp`, `psxnet-trace.once`, `psxnet-pose.txt`, `psxnet-voice-selftest`, `psxnet.voice.mute`. [proven:strings]
 
-`psx_gta6_bridge_step_name @0x27EE0` nutzt eine Tabelle bei `0x63EC0` mit 76 Eintraegen (i32-Offsets relativ zur Tabelle); unbesetzte Indizes liefern `?`. [proven:disassembly/data]
+### 16.2 Step-name table
+
+`psx_gta6_bridge_step_name @0x27EE0` uses a table at `0x63EC0` with 76 entries (i32 offsets relative to the table); unoccupied indexes return `?`. [proven:disassembly/data]
 
 ```text
 0  ws_resolve                    1  ws_set_coords
@@ -360,23 +361,23 @@ Safety-/Debug-Dateien: `/data/nexHEN/psxnet-safe-nohud`, `psxnet-safe-nopause`, 
 74 engine_call                  75 adopt_rejected
 ```
 
-### 16.3 Stability-/Crash-Kontext
+### 16.3 Stability/crash context
 
-`psx_gta6_bridge_format_crash_context` arbeitet auf einem 24576-Byte-Snapshot (`psx_gta6_bridge_read_crash_context.snap`):
+`psx_gta6_bridge_format_crash_context` works on a 24576-byte snapshot (`psx_gta6_bridge_read_crash_context.snap`):
 
-- `+0x1c/+0x58/+0x64/+0xbc`: Statuszahlen; `+0x20..0x2c`: lokale x/y/z als f32.
-- `+0x34a0`: Anzahl Step-Eintraege (max 32); `+0x34b0`: Ring 32 * `0x20` Bytes mit Frame, Slot, Step-ID, State/Kind, Pointern/Model und Distanz.
-- `+0x4ec0`: 32 u32-Zaehler; Namenstabelle `psx_stability_format.names.rel @0x63350`.
+- `+0x1c/+0x58/+0x64/+0xbc`: status numbers; `+0x20..0x2c`: local x/y/z as f32.
+- `+0x34a0`: number of step entries (max 32); `+0x34b0`: ring 32 * `0x20` bytes with frame, slot, step ID, state/kind, pointers/model, and distance.
+- `+0x4ec0`: 32 u32 counters; name table `psx_stability_format.names.rel @0x63350`.
 
-Zaehler (Index -> Name): `0 ver`, `1 frames`, `2 natives`, `3 max_calls`, `4 max_cost`, `5 budget_skips`, `6 stale`, `7 pending`, `8 wrong_type`, `9 replaced`, `10 deletes`, `11 released`, `12 refused`, `13 del_fallback`, `14 busy_orphan`, `15 busy_stuck`, `16 spawn_fail`, `17 model_req`, `18 model_rel`, `19 comp_skip`, `20 amb_del`, `21 adopt_reject`, `22 err_step`, `23 err_frame`, `24 reentry`, `25 slow_frames`, `26 start_frame`, `27 veh_gate`, `28 veh_mgr_max`, `29 r29`, `30 r30`, `31 r31`. [proven:data/disassembly]
+Counters (index -> name): `0 ver`, `1 frames`, `2 natives`, `3 max_calls`, `4 max_cost`, `5 budget_skips`, `6 stale`, `7 pending`, `8 wrong_type`, `9 replaced`, `10 deletes`, `11 released`, `12 refused`, `13 del_fallback`, `14 busy_orphan`, `15 busy_stuck`, `16 spawn_fail`, `17 model_req`, `18 model_rel`, `19 comp_skip`, `20 amb_del`, `21 adopt_reject`, `22 err_step`, `23 err_frame`, `24 reentry`, `25 slow_frames`, `26 start_frame`, `27 veh_gate`, `28 veh_mgr_max`, `29 r29`, `30 r30`, `31 r31`. [proven:data/disassembly]
 
-## 17. Priorisierte NextGenM-Umsetzung
+## 17. Prioritized NextGenM implementation
 
-1. **Transport/Adapter trennen:** lokaler Loopback-Agent mit `local_port`, JSON-Zeilenprotokoll, TLS-Upstream; Spiel/Mod spricht nur lokal. Dieses psxnet-Design ist direkt uebertragbar.
-2. **Kanalplan uebernehmen:** 0/1 NP, 2 Pose, 3 Entity/Vehicle/Combat, 4 Voice, 5 Interaction, dynamisch Events; Base64 + Binärcodec statt grosser JSON-Strukturen.
-3. **CNPC-aehnlichen Kompaktcodec nachbauen:** Header + 0x38-Eintraege, quantisierte Heading/Velocity, Ownership-/Slot-ID; nicht nur Position senden.
-4. **Fahrzeug-Ownership:** `adopt` vor `create`, Owner+Seat+Steer+Velocity+Rotation+Component-Validierung trennen; Step-Namen als Zustandsmaschine/Vergleich heranziehen.
-5. **Voice-Pipeline:** 10-Byte-Header, PCM16/ADPCM, Jitter-Buffer, VAD/RMS, raeumlicher Gain, Mute-Datei; mic nur bei Nahe anderer Spieler.
-6. **Crash-/Stability-Telemetrie:** 32 Zaehler + Ring der letzten 32 Hook-/Native-Schritte; das ist ein niedrigschwelliges Instrument fuer NextGenM-Debugging.
-7. **Safety-Flags:** getrennte Schalter fuer HUD/Pause/Menu/NP/Voice statt eines einzelnen Global-Switches.
-8. **Nicht kopieren:** keine psxnet-Binaries, keine TLS-Pins/Identitaeten, kein Hosting-Code; nur Verhalten/Struktur nachbauen.
+1. **Separate transport/adapter:** local loopback agent with `local_port`, JSON line protocol, TLS upstream; game/mod talks only locally. This psxnet design transfers directly.
+2. **Adopt channel plan:** 0/1 NP, 2 pose, 3 entity/vehicle/combat, 4 voice, 5 interaction, dynamic events; Base64 + binary codec instead of large JSON structures.
+3. **Rebuild a CNPC-like compact codec:** header + 0x38 entries, quantized heading/velocity, ownership/slot ID; do not send only position.
+4. **Vehicle ownership:** `adopt` before `create`, separate owner+seat+steer+velocity+rotation+component validation; use step names as a state machine/comparison.
+5. **Voice pipeline:** 10-byte header, PCM16/ADPCM, jitter buffer, VAD/RMS, spatial gain, mute file; mic only near other players.
+6. **Crash/stability telemetry:** 32 counters + ring of the last 32 hook/native steps; a low-threshold instrument for NextGenM debugging.
+7. **Safety flags:** separate switches for HUD/pause/menu/NP/voice instead of one global switch.
+8. **Do not copy:** no psxnet binaries, no copied service identity material, no hosting code; rebuild only behavior/structure.
