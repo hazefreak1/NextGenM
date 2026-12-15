@@ -15,7 +15,6 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/ngm-central
 
 [Install]
 WantedBy=multi-user.target
