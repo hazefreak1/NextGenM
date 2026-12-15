@@ -110,6 +110,7 @@ bool Link::ensure(unsigned long long now)
     {
         buffer_.clear();
         error_.clear();
+        fresh_ = true;
         return true;
     }
     if (!payload_sent_)
