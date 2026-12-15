@@ -50,6 +50,17 @@ int gta6_ped_turn(int pid, const gta6_offsets *o, const gta6_ref *r, float headi
 /* Puts a ped directly at pos facing heading (for large corrections). */
 int gta6_ped_snap(int pid, const gta6_offsets *o, const gta6_ref *r, const float pos[3], float heading);
 
+/* Jump and crouch. gta6_pose_ready: 1 when the natives and the ped pool
+   match this game (checked once per process). */
+int gta6_pose_ready(int pid, const gta6_offsets *o);
+/* Whether a ped is jumping (IS_PED_JUMPING) / crouched (its collision is
+   low). ped is its address. 0 on success. */
+int gta6_ped_pose(int pid, const gta6_offsets *o, const gta6_ref *r, uint64_t ped, int *jumping, int *ducking);
+/* Makes a ped jump. Works only while it moves; see game_ps5.c for standing. */
+int gta6_ped_jump(int pid, const gta6_offsets *o, const gta6_ref *r);
+/* Forces a motion state (GTA6_MOTION_*): crouch_idle crouches, idle stands up. */
+int gta6_ped_motion(int pid, const gta6_offsets *o, const gta6_ref *r, uint32_t state);
+
 /* Removes a ped from the game. 0 when the game reported it removed. */
 int gta6_ped_delete(int pid, const gta6_offsets *o, uint64_t ped);
 
@@ -71,7 +82,8 @@ uint64_t gta6_veh_find(int pid, const gta6_offsets *o, uint64_t model, const flo
                        const uint64_t *skip, int nskip);
 
 /* Reads a vehicle's position, heading (atan2 convention), pitch and roll
- * (radians) and model key from its memory. 0 on success. */
+ * (radians) and model key from its memory; heading, pitch, roll and model
+ * may be NULL. 0 on success. */
 int gta6_veh_read(int pid, uint64_t veh, float pos[3], float *heading, float *pitch, float *roll, uint64_t *model);
 
 /* The vehicle a ped is in (0 when on foot) and its seat (-1 = driver). */
@@ -81,9 +93,21 @@ int gta6_ped_vehicle(int pid, const gta6_offsets *o, const gta6_ref *ped, uint64
 int gta6_ped_into(int pid, const gta6_offsets *o, const gta6_ref *ped, const gta6_ref *veh, int seat);
 
 /* Sets a vehicle's rotation (pitch, roll, heading; heading in atan2
- * convention) and velocity; with pos != NULL it is first placed there. */
+ * convention) and velocity; with pos != NULL it is first placed there. A
+ * heading that is not finite leaves the rotation alone. */
 int gta6_veh_move(int pid, const gta6_offsets *o, const gta6_ref *veh, const float *pos, float pitch, float roll,
                   float heading, const float vel[3]);
+
+/* Whether the engine, forward speed and steer natives are bound. */
+int gta6_veh_can_look(int pid);
+/* Starts a vehicle's engine at once. */
+int gta6_veh_engine(int pid, const gta6_offsets *o, const gta6_ref *veh);
+/* Drives a vehicle forward at speed (m/s, through its wheels: they turn)
+   with the front wheels at steer (-1..1, + = left [hypothesis]). */
+int gta6_veh_wheels(int pid, const gta6_offsets *o, const gta6_ref *veh, float speed, float steer);
+
+/* Model key of an entity (ped or vehicle), 0 when unreadable. */
+uint64_t gta6_entity_model(int pid, uint64_t ent);
 
 /* Last error text (for the payload log). */
 const char *gta6_ped_error(void);

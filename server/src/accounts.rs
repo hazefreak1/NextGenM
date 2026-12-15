@@ -12,11 +12,17 @@
 //! but does not reveal the password. Without an encrypted connection, the
 //! one message that creates an account can be read on the way – use a
 //! password used nowhere else.
+//!
+//! With `accounts = "central"` players log in with their NextGenM account
+//! (a ticket of the central server); the store then only maps the central
+//! account to this server's id ([`AccountStore::link_central`]). Modded
+//! servers also keep each account's character name here.
 
 use hmac::{Hmac, Mac};
 use ngm_protocol::{is_valid_account_name, AUTH_SALT_LEN};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -81,6 +87,16 @@ pub struct Account {
     pub created: u64,
     #[serde(default)]
     pub last_login: u64,
+    /// Id at the central account server (0 = an account of this server).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub central: u32,
+    /// Character name on this server ("First Last", modded servers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character: String,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,11 +111,20 @@ pub struct AccountStore {
     salt: [u8; AUTH_SALT_LEN],
     next_id: u32,
     accounts: Vec<Account>,
+    /// Wrong passwords per account id: (count, locked until unix time).
+    fails: HashMap<u32, (u32, u64)>,
 }
+
+/// Wrong passwords before an account is locked; the lock starts at
+/// `LOCK_SECS` and doubles with every further wrong password.
+const FREE_TRIES: u32 = 10;
+const LOCK_SECS: u64 = 30;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
     WrongPassword,
+    /// Too many wrong passwords: no logins for a while.
+    Locked,
     Unknown,
     NameTaken,
     InvalidName,
@@ -117,6 +142,7 @@ impl AccountStore {
                             salt,
                             next_id: f.next_id.max(1),
                             accounts: f.accounts,
+                            fails: HashMap::new(),
                         };
                     }
                     tracing::error!(file = %path.display(), "bad salt in the account file");
@@ -133,6 +159,7 @@ impl AccountStore {
             salt: rand::random(),
             next_id: 1,
             accounts: vec![],
+            fails: HashMap::new(),
         };
         s.save();
         s
@@ -156,7 +183,52 @@ impl AccountStore {
 
     fn find(&self, name: &str) -> Option<&Account> {
         let n = name.to_lowercase();
-        self.accounts.iter().find(|a| a.name.to_lowercase() == n)
+        self.accounts
+            .iter()
+            .find(|a| a.central == 0 && a.name.to_lowercase() == n)
+    }
+
+    /// This server's account of central account `central` (created on the
+    /// first join; the name follows the central account).
+    pub fn link_central(&mut self, central: u32, name: &str, now: u64) -> &Account {
+        let idx = match self.accounts.iter().position(|a| a.central == central) {
+            Some(i) => i,
+            None => {
+                self.accounts.push(Account {
+                    id: self.next_id,
+                    name: String::new(),
+                    key: String::new(),
+                    created: now,
+                    last_login: now,
+                    central,
+                    character: String::new(),
+                });
+                self.next_id += 1;
+                self.accounts.len() - 1
+            }
+        };
+        let a = &mut self.accounts[idx];
+        a.name = name.to_string();
+        a.last_login = now;
+        self.save();
+        &self.accounts[idx]
+    }
+
+    /// Sets the character name of account `id` ("First Last"). Err(true) if
+    /// another account on this server has it already.
+    pub fn set_character(&mut self, id: u32, full: &str) -> Result<(), bool> {
+        let lower = full.to_lowercase();
+        if self
+            .accounts
+            .iter()
+            .any(|a| a.id != id && a.character.to_lowercase() == lower)
+        {
+            return Err(true);
+        }
+        let a = self.accounts.iter_mut().find(|a| a.id == id).ok_or(false)?;
+        a.character = full.to_string();
+        self.save();
+        Ok(())
     }
 
     pub fn register(
@@ -179,6 +251,8 @@ impl AccountStore {
             key: hex(key),
             created: now,
             last_login: now,
+            central: 0,
+            character: String::new(),
         });
         self.save();
         Ok(self.accounts.last().unwrap())
@@ -193,13 +267,22 @@ impl AccountStore {
         now: u64,
     ) -> Result<&Account, AuthError> {
         let acc = self.find(name).ok_or(AuthError::Unknown)?;
+        let id = acc.id;
+        if self.fails.get(&id).is_some_and(|f| now < f.1) {
+            return Err(AuthError::Locked);
+        }
         let key = unhex::<32>(&acc.key).ok_or(AuthError::WrongPassword)?;
         let want = login_proof(&key, nonce, token);
         // compare without leaking where they differ
         if want.iter().zip(proof).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+            let f = self.fails.entry(id).or_insert((0, 0));
+            f.0 += 1;
+            if f.0 >= FREE_TRIES {
+                f.1 = now + (LOCK_SECS << (f.0 - FREE_TRIES).min(10));
+            }
             return Err(AuthError::WrongPassword);
         }
-        let id = acc.id;
+        self.fails.remove(&id);
         let a = self.accounts.iter_mut().find(|a| a.id == id).unwrap();
         a.last_login = now;
         self.save();
@@ -260,6 +343,31 @@ mod tests {
     }
 
     #[test]
+    fn wrong_passwords_lock_the_account_for_a_while() {
+        let d = std::env::temp_dir().join(format!("ngm-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut s = AccountStore::load(d.join("accounts.json"));
+        let key = account_key("right", &s.salt(), "Benni");
+        s.register("Benni", &key, 1).unwrap();
+        let good = login_proof(&key, &[1; 32], 7);
+        for _ in 0..FREE_TRIES {
+            assert_eq!(
+                s.login("Benni", &[1; 32], 7, &[0; 32], 100).unwrap_err(),
+                AuthError::WrongPassword
+            );
+        }
+        // even the right password waits now
+        assert_eq!(
+            s.login("Benni", &[1; 32], 7, &good, 100).unwrap_err(),
+            AuthError::Locked
+        );
+        assert!(s
+            .login("Benni", &[1; 32], 7, &good, 100 + LOCK_SECS)
+            .is_ok());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn register_login_and_persist() {
         let d = std::env::temp_dir().join(format!("ngm-acc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -308,6 +416,32 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains("broken")));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn central_links_and_characters() {
+        let d = std::env::temp_dir().join(format!("ngm-central-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let mut s = AccountStore::load(d.join("accounts.json"));
+        let key = account_key("pw-local", &s.salt(), "Benni");
+        s.register("Benni", &key, 1).unwrap();
+        let id = s.link_central(500, "Benni", 2).id;
+        assert_eq!(id, 2, "own id, separate from the local account");
+        assert_eq!(s.link_central(500, "Benni2", 3).id, id, "stable");
+        assert_eq!(s.get(id).unwrap().name, "Benni2");
+        // a central account cannot be used for a local login
+        assert_eq!(
+            s.login("Benni2", &[0; 32], 0, &[0; 32], 4).unwrap_err(),
+            AuthError::Unknown
+        );
+        let other = s.link_central(501, "Lucia", 5).id;
+        s.set_character(id, "Jason Duval").unwrap();
+        assert_eq!(s.set_character(other, "jason duval"), Err(true));
+        s.set_character(other, "Lucia Caminos").unwrap();
+        let s = AccountStore::load(d.join("accounts.json"));
+        assert_eq!(s.get(id).unwrap().character, "Jason Duval");
+        assert_eq!(s.get(other).unwrap().central, 501);
         fs::remove_dir_all(d).unwrap();
     }
 }

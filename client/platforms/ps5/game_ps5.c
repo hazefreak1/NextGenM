@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef NGM_PS5 /* real console build */
 #include <sys/types.h>
@@ -112,12 +113,51 @@ static int game_read(uint64_t addr, void *buf, size_t len) { (void)addr; (void)b
 static void find_game(void) {}
 #endif
 
+/* shortcut: the first table is the one supported build; read the installed
+   version from param.json once a second build is supported. */
+uint32_t ps5_game_supported_version(void) { return GTA6_OFFSETS[0].game_version; }
+
+#ifdef NGM_PS5
+typedef struct app_launch_ctx {
+    uint32_t structsize;
+    uint32_t user_id;
+    uint32_t app_opt;
+    uint64_t crash_report;
+    uint32_t check_flag;
+} app_launch_ctx_t;
+int sceUserServiceInitialize(void *);
+int sceUserServiceGetForegroundUser(uint32_t *user_id);
+int sceSystemServiceLaunchApp(const char *title_id, char **argv, app_launch_ctx_t *ctx);
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+int sceSystemServiceKillApp(int app_id, int how, int reason, int core_dump);
+
+int ps5_game_launch(void) {
+    static int init = -1;
+    app_launch_ctx_t ctx;
+    char *argv[1] = {NULL};
+    int err, app;
+    if (init != 0) init = sceUserServiceInitialize(NULL);
+    memset(&ctx, 0, sizeof(ctx));
+    if ((err = sceUserServiceGetForegroundUser(&ctx.user_id)) != 0) return err;
+    app = sceSystemServiceGetAppIdOfRunningBigApp(); /* the launcher app: one big app at a time */
+    if (app > 0) {
+        if ((err = sceSystemServiceKillApp(app, -1, 0, 0)) != 0) return err;
+        sleep(2);
+    }
+    err = sceSystemServiceLaunchApp(GTA6_OFFSETS[0].title_id, argv, &ctx);
+    return err < 0 ? err : 0;
+}
+#else
+int ps5_game_launch(void) { return -1; }
+#endif
+
 uint32_t ps5_game_version(void) {
     if (!g_game.off) find_game();
     return g_game.off ? g_game.off->game_version : 0;
 }
 
 static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], float *heading);
+static void local_pose(uint64_t now, ngm_player_state *out);
 
 /* Reads the local player. Position comes straight from the game; velocity
  * and heading are derived from consecutive samples until the player entity
@@ -172,9 +212,8 @@ static int ps5_get_local_state(void *user, ngm_player_state *out) {
             memset(out->vel, 0, sizeof(out->vel)); /* teleport/respawn */
         if (!(out->flags & NGM_FLAG_IN_VEHICLE) && out->vel[0] * out->vel[0] + out->vel[1] * out->vel[1] > 30.0f)
             out->flags |= NGM_FLAG_SPRINTING;
-        /* rising fast on foot: a jump (a guess from the movement, no game flag) */
-        if (!(out->flags & NGM_FLAG_IN_VEHICLE) && out->vel[2] > 2.5f) out->flags |= NGM_FLAG_JUMPING;
     }
+    local_pose(now, out);
     out->heading = g_game.heading;
     memcpy(g_game.prev, pos, sizeof(pos));
     g_game.prev_ms = now;
@@ -205,6 +244,10 @@ typedef struct remote_ped {
     uint64_t car, car_model;
     gta6_ref car_ref;
     uint64_t car_try_ms; /* last creation attempt */
+    uint64_t snap_log_ms; /* vehicle copy set in place: counted, logged every 10 s */
+    float yaw_rate;       /* the sender's turn rate (rad/s), from its last two states */
+    int engine_on;        /* engine of the copy started */
+    int snaps;
     int car_fails;
     /* the vehicle we seated the ped in (0 = on foot) */
     uint64_t seated;
@@ -215,6 +258,11 @@ typedef struct remote_ped {
     ngm_player_state last;
     uint64_t last_ms, step_ms;
     int have_last;
+    /* jump and crouch */
+    int was_jumping, was_crouching;
+    uint64_t jump_ms, duck_ms, pose_ms;
+    int stand_jump; /* jump from standing: 1 run state set, 2 the game reports it jumping, 3 landed */
+    int pose_seen; /* what the ped reports: bit 0 jumping, bit 1 ducking, bit 2 read once (logged on change) */
 } remote_ped;
 
 /* The local player's vehicle, polled every 500 ms (natives). */
@@ -226,7 +274,9 @@ static struct {
     gta6_ref veh_ref;
     int seat;
     uint64_t poll_ms;
-} g_local = {-1, 0, {{0}}, 0, {{0}}, 0, 0};
+    uint64_t pose_ms; /* jump/crouch polled every 100 ms */
+    int jumping, ducking;
+} g_local = {-1, 0, {{0}}, 0, {{0}}, 0, 0, 0, 0, 0};
 
 static uint16_t g_my_id; /* our player id on the server (for "riding in our car") */
 
@@ -250,7 +300,9 @@ static void entities_save(void) {
     if (!f) return;
     fprintf(f, "pid %d\n", g_game.pid);
     for (i = 0; i < MAX_PEDS; i++) {
-        if (g_peds[i].ped) fprintf(f, "ped %llx\n", (unsigned long long)g_peds[i].ped);
+        if (g_peds[i].ped)
+            fprintf(f, "ped %llx %llx\n", (unsigned long long)g_peds[i].ped,
+                    (unsigned long long)gta6_entity_model(g_game.pid, g_peds[i].ped));
         if (g_peds[i].car) fprintf(f, "veh %llx %llx\n", (unsigned long long)g_peds[i].car,
                                    (unsigned long long)g_peds[i].car_model);
     }
@@ -279,14 +331,20 @@ static void leftovers_remove(void) {
     }
     while (fscanf(f, "%7s %llx", kind, &a) == 2) {
         if (!strcmp(kind, "ped")) {
-            if (a && a != player && gta6_ped_delete(g_game.pid, g_game.off, a) == 0) peds++;
+            /* only if that slot still holds a ped of the model we made (an old
+               address deleted blindly killed the payload); lines without a
+               model (older payloads) are skipped */
+            if (fscanf(f, "%*[ ]%llx", &model) == 1 && model && a && a != player &&
+                gta6_entity_model(g_game.pid, a) == model && gta6_ped_delete(g_game.pid, g_game.off, a) == 0)
+                peds++;
         } else if (!strcmp(kind, "veh") && fscanf(f, " %llx", &model) == 1) {
             uint64_t m = 0;
             float p[3], h;
             /* only if that slot still holds our model, and never the one we sit in */
-            if (a && a != player_veh && gta6_veh_read(g_game.pid, a, p, &h, NULL, NULL, &m) == 0 && m == model &&
-                gta6_veh_delete(g_game.pid, g_game.off, a) == 0)
-                vehs++;
+            if (a && a != player_veh && gta6_veh_read(g_game.pid, a, p, &h, NULL, NULL, &m) == 0 && m == model) {
+                printf("[NextGenM] leftover vehicle 0x%llx at %.0f %.0f: deleting\n", a, p[0], p[1]);
+                if (gta6_veh_delete(g_game.pid, g_game.off, a) == 0) vehs++;
+            }
         }
     }
     fclose(f);
@@ -365,7 +423,23 @@ static int ps5_remote_spawn(void *user, uint16_t id, const char *name, uint8_t p
     g_models[id % MAX_PEDS] = model;
     g_entities_dirty = 1;
     ngm_loco_reset(&r->loco);
-    if (g_natives_ok > 0) r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
+    if (g_natives_ok > 0) {
+        /* a fresh ped can take a moment to get its script reference; without
+           one it is not touched (writing into a ped the game is still setting
+           up is the likeliest cause of a crash seen once after a model change) */
+        int tries;
+        for (tries = 0; tries < 5 && !r->have_ref; tries++) {
+            if (tries) usleep(100 * 1000);
+            r->have_ref = gta6_ped_ref(g_game.pid, g_game.off, r->ped, &r->ref) == 0;
+        }
+        if (!r->have_ref) {
+            printf("[NextGenM] #%u %s: new ped 0x%llx has no reference, removed: %s\n", id, name,
+                   (unsigned long long)r->ped, gta6_ped_error());
+            gta6_ped_delete(g_game.pid, g_game.off, r->ped);
+            memset(r, 0, sizeof(*r));
+            return -1;
+        }
+    }
     printf("[NextGenM] #%u %s (%s): ped 0x%llx%s\n", id, name, ngm_platform_name(platform),
            (unsigned long long)r->ped, r->have_ref ? "" : " (no reference: placed directly)");
     return 0;
@@ -393,6 +467,7 @@ static void car_forget(remote_ped *r, int remove) {
         printf("[NextGenM] #%u: vehicle not deleted: %s\n", r->id, gta6_ped_error());
     r->car = 0;
     r->car_model = 0;
+    r->engine_on = 0;
     g_entities_dirty = 1;
 }
 
@@ -451,6 +526,14 @@ static void local_vehicle(uint64_t now, ngm_player_state *out, float pos[3], flo
     }
 }
 
+/* A moving copy slows down between our pushes, so it is pushed more often
+ * than a walking ped is steered; its rotation is only set when it points
+ * more than this far (radians) off, one call less per step. */
+#define STEP_VEH_MS 50
+#define VEH_TURN_SET 0.1f
+#define VEH_WHEELBASE 2.7f /* m, a typical car: turn rate -> front wheel angle */
+#define VEH_MAX_LOCK 0.6f  /* rad, full steer [hypothesis] */
+
 /* Handles a remote player who is in a vehicle. Returns 1 when the ped is (or
  * is being) seated, 0 to let it walk instead. */
 static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age_ms) {
@@ -504,8 +587,28 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
         }
         if (gta6_veh_read(pid, r->car, cpos, &h, &pitch, &roll, NULL) == 0) {
             int a = ngm_drive_step(cpos, s, (float)age_ms / 1000.0f, &c);
-            if (a != NGM_DRIVE_NONE &&
-                gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll, c.heading, c.vel) != 0 &&
+            if (a == NGM_DRIVE_SNAP) r->snaps++;
+            if (now - r->snap_log_ms >= 10000) {
+                if (r->snaps) printf("[NextGenM] #%u: vehicle set in place %d times in 10 s\n", r->id, r->snaps);
+                r->snaps = 0;
+                r->snap_log_ms = now;
+            }
+            float turn = c.heading - h;
+            while (turn > 3.14159265f) turn -= 6.2831853f;
+            while (turn < -3.14159265f) turn += 6.2831853f;
+            if (gta6_veh_can_look(pid) && !r->engine_on && gta6_veh_engine(pid, o, &r->car_ref) == 0) r->engine_on = 1;
+            if (a == NGM_DRIVE_PUSH && fabsf(turn) < VEH_TURN_SET && gta6_veh_can_look(pid)) {
+                /* pointing the right way: drive it through its wheels (they turn and
+                   steer) instead of pushing the body */
+                float fwd = c.vel[0] * cosf(h) + c.vel[1] * sinf(h), v = fabsf(fwd);
+                float steer = atanf(VEH_WHEELBASE * r->yaw_rate / (v > 1.0f ? v : 1.0f)) / VEH_MAX_LOCK;
+                if (fwd < 0) steer = -steer;
+                steer = steer > 1.0f ? 1.0f : steer < -1.0f ? -1.0f : steer;
+                if (gta6_veh_wheels(pid, o, &r->car_ref, fwd, steer) != 0 && r->fails++ == 0)
+                    printf("[NextGenM] #%u: vehicle order failed: %s\n", r->id, gta6_ped_error());
+            } else if (a != NGM_DRIVE_NONE &&
+                gta6_veh_move(pid, o, &r->car_ref, a == NGM_DRIVE_SNAP ? c.pos : NULL, c.pitch, c.roll,
+                              a == NGM_DRIVE_PUSH && fabsf(turn) < VEH_TURN_SET ? NAN : c.heading, c.vel) != 0 &&
                 r->fails++ == 0)
                 printf("[NextGenM] #%u: vehicle order failed: %s\n", r->id, gta6_ped_error());
         }
@@ -546,6 +649,66 @@ static int remote_vehicle(remote_ped *r, const ngm_player_state *s, uint32_t age
 
 static void remote_step(remote_ped *r, uint32_t age_ms);
 
+#define JUMP_HOLD_MS 700 /* no walk orders this long after a jump */
+#define CROUCH_CHECK_MS 1000 /* how often a crouching ped is checked (and crouched again) */
+#define STAND_SPEED 1.0f /* m/s: below this a jump counts as one from standing */
+#define STAND_JUMP_MS 1200 /* longest a standing jump keeps the run state */
+
+/* Jump and crouch of a ped on foot, from the player's flags. Returns 1 while
+   a fresh jump should not get a walk order.
+   TASK_JUMP works only on a ped that moves [proven: standing peds did not
+   jump, walking/running/sprinting ones did]. From standing, the ped is put in
+   the run state for the jump and back to idle when it lands [proven on a
+   remote ped: jump flag, +0.16 m, 0.07 m moved; idle before the landing
+   cancels the jump]. */
+static int remote_pose(remote_ped *r, const ngm_player_state *s) {
+    int jumping = !!(s->flags & NGM_FLAG_JUMPING), crouching = !!(s->flags & NGM_FLAG_CROUCHING);
+    uint64_t now = r->step_ms;
+    if (!gta6_pose_ready(g_game.pid, g_game.off)) return 0;
+    if (jumping && !r->was_jumping) {
+        int standing = hypotf(s->vel[0], s->vel[1]) < STAND_SPEED;
+        if (standing) gta6_ped_motion(g_game.pid, g_game.off, &r->ref, GTA6_MOTION_RUN);
+        if (gta6_ped_jump(g_game.pid, g_game.off, &r->ref) == 0) {
+            r->jump_ms = now;
+            r->stand_jump = standing;
+        } else {
+            printf("[NextGenM] #%u: jump failed: %s\n", r->id, gta6_ped_error());
+            if (standing) gta6_ped_motion(g_game.pid, g_game.off, &r->ref, GTA6_MOTION_IDLE);
+        }
+    }
+    if (crouching != r->was_crouching) {
+        printf("[NextGenM] #%u: %s\n", r->id, crouching ? "crouches" : "stands up");
+        gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+        r->duck_ms = now;
+    }
+    r->was_jumping = jumping;
+    r->was_crouching = crouching;
+    if (now - r->pose_ms >= (jumping || r->stand_jump ? 50u : 250u)) {
+        int j = 0, d = 0, seen;
+        r->pose_ms = now;
+        if (gta6_ped_pose(g_game.pid, g_game.off, &r->ref, r->ped, &j, &d) == 0) {
+            if ((seen = j | d << 1 | 4) != r->pose_seen) { /* log what the game reports for the ped (proof) */
+                printf("[NextGenM] #%u: ped reports jumping=%d ducking=%d\n", r->id, j, d);
+                r->pose_seen = seen;
+            }
+            if (r->stand_jump == 1 && j) r->stand_jump = 2;
+            if (r->stand_jump == 2 && !j) r->stand_jump = 3; /* landed */
+            /* crouch lost (a snap, a jump): crouch again; standing up likewise */
+            if (!j && !r->stand_jump && d != crouching && now - r->duck_ms >= CROUCH_CHECK_MS) {
+                gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+                r->duck_ms = now;
+            }
+        }
+    }
+    /* landed, or no landing seen in time: out of the run state */
+    if (r->stand_jump == 3 || (r->stand_jump && now - r->jump_ms > STAND_JUMP_MS)) {
+        gta6_ped_motion(g_game.pid, g_game.off, &r->ref, crouching ? GTA6_MOTION_CROUCH_IDLE : GTA6_MOTION_IDLE);
+        r->stand_jump = 0;
+        r->duck_ms = now;
+    }
+    return r->stand_jump || (r->jump_ms && now - r->jump_ms < JUMP_HOLD_MS);
+}
+
 static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s) {
     remote_ped *r;
     (void)user;
@@ -559,6 +722,13 @@ static void ps5_remote_update(void *user, uint16_t id, const ngm_player_state *s
         last_try[id % MAX_PEDS] = now;
         ps5_remote_spawn(user, id, "(again)", NGM_PLATFORM_UNKNOWN, g_models[id % MAX_PEDS], s);
         return;
+    }
+    if (r->have_last) { /* turn rate for the copy's steering */
+        uint64_t dt = mono_ms() - r->last_ms;
+        float d = s->heading - r->last.heading;
+        while (d > 3.14159265f) d -= 6.2831853f;
+        while (d < -3.14159265f) d += 6.2831853f;
+        if (dt > 0 && dt < 1000) r->yaw_rate = d * 1000.0f / (float)dt;
     }
     r->last = *s;
     r->last_ms = mono_ms();
@@ -580,6 +750,7 @@ static void remote_step(remote_ped *r, uint32_t age_ms) {
         return;
     }
     if (g_vehicles_ok > 0 && remote_vehicle(r, s, age_ms)) return; /* seated: the vehicle moves it */
+    if (remote_pose(r, s)) return; /* mid-jump: a walk order now would cut the jump short [hypothesis] */
     switch (ngm_loco_step(&r->loco, pos, heading, s, age_ms, (uint32_t)r->step_ms, &c)) {
     case NGM_LOCO_WALK:
         rc = gta6_ped_walk(g_game.pid, g_game.off, &r->ref, c.target, c.blend, c.heading);
@@ -648,6 +819,28 @@ static int local_ref(void) {
     g_local.ped = ped;
     g_local.veh = 0; /* polled again by local_vehicle */
     return 0;
+}
+
+/* Our own jump (IS_PED_JUMPING) and crouch (collision height), polled
+   every 100 ms. Without them: a jump guessed from rising fast, no crouch. */
+static void local_pose(uint64_t now, ngm_player_state *out) {
+    if (out->flags & NGM_FLAG_IN_VEHICLE) return;
+    if (g_natives_ok > 0 && gta6_pose_ready(g_game.pid, g_game.off)) {
+        if (now - g_local.pose_ms >= 100 && local_ref() == 0) {
+            int j = 0, d = 0;
+            g_local.pose_ms = now;
+            if (gta6_ped_pose(g_game.pid, g_game.off, &g_local.ref, g_local.ped, &j, &d) == 0) {
+                if (j != g_local.jumping || d != g_local.ducking)
+                    printf("[NextGenM] we: jumping=%d ducking=%d\n", j, d);
+                g_local.jumping = j;
+                g_local.ducking = d;
+            }
+        }
+        if (g_local.jumping) out->flags |= NGM_FLAG_JUMPING;
+        if (g_local.ducking) out->flags |= NGM_FLAG_CROUCHING;
+        return;
+    }
+    if (out->vel[2] > 2.5f) out->flags |= NGM_FLAG_JUMPING; /* a guess from the movement */
 }
 
 /* ngm:teleport from a server script: the player, or the vehicle it drives. */
@@ -751,7 +944,8 @@ void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
     if (g_game.off)
         for (i = 0; i < MAX_PEDS; i++) {
             remote_ped *r = &g_peds[i];
-            if (r->ped && r->have_last && now - r->step_ms >= STEP_MS && now - r->last_ms < STEP_MAX_AGE_MS)
+            if (r->ped && r->have_last && now - r->step_ms >= (r->car && r->seated == r->car ? STEP_VEH_MS : STEP_MS) &&
+                now - r->last_ms < STEP_MAX_AGE_MS)
                 remote_step(r, (uint32_t)(now - r->last_ms));
         }
     /* TODO(game): drain a lock-free queue filled by the game-thread hooks:

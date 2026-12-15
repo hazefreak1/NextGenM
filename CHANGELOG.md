@@ -5,14 +5,33 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
-**Protocol version 5** (encryption, more sync): update server and payload together.
+## [2.1.0] – 2026-12-15
+
+**Protocol version 6** (encryption, more sync, central accounts): update server and payload together.
+
+### Known issues
+- PS5 launcher app: if the payload was already on a server through `autoconnect.txt`, opening the app could go straight back to the home screen and start GTA VI ([#11](https://github.com/skbenni/NextGenM/issues/11)). A fix is in this release but not yet tested on a console; delete `/data/nextgenm/autoconnect.txt` before using the app to be safe.
+- The central account server is not online yet. Until it is, servers use their own accounts (`accounts = "local"`) automatically, and the website's account page says so.
+
+### Security
+- Client scripts: `load` accepted precompiled Lua bytecode, which Lua does not check – a server could reach any memory of a client. `load` now takes text only.
+- Client scripts: the 2 s stop could be caught with `pcall`/`xpcall`/`coroutine.resume`, so a loop around `pcall` froze the client. The stop now passes through them (test included).
+- Server: the per-IP rate counters were never removed, so packets with faked sender addresses grew the server's memory without end. Only the last second is kept now.
+- Server: one player could fill the shared script event queue and so drop everyone else's events; each player may now send 50 script events per second.
+- Server: after 10 wrong passwords an account refuses logins for 30 s, doubling with every further wrong one (before, a guesser could simply reconnect after the kick at 5 tries).
+- Client: a server could make a client store any amount of files; a client now stores at most 512 MiB per server.
 
 ### Added
+- **Central accounts** (`central/`, `ngm-central`): one NextGenM account for every server. The console logs in once and gets a signed ticket (Ed25519) that game servers check, so no server password is needed. `accounts = "central"` is the default, with a fallback to server accounts while no `central_key` is set. Modded servers let every player choose a first and last name (`character_names`).
+- **Official server list**: owners add their servers from the website; the list comes from the central server.
+- **Website** (`site/`, GitHub Pages): install guide for players and hosts, source code download, every release with its own changelog and direct downloads, the official server list, and an account page (create account, log in, add your server, change password). The password is turned into a key in the browser and never sent.
+- PS5: **NextGenM launcher app** (title PPSA99450, `client/platforms/ps5-launcher/`). It shows login and server list in the style of GTA VI's pause menu, with its own on-screen keyboard. After a join it shows "Preparing assets and scripts" with the server's download, then starts GTA VI already joined. If the payload is not running, the app loads it through the ELF loader. Starting GTA VI normally stays single player. Install the title folder with ShadowMountPlus.
+- Payload: line protocol for the launcher on 127.0.0.1:27461 (`ngm_ipc.h`: status, view, open, key, text, cancel, join, leave), with tests.
 - **Encryption.** Everything after joining is encrypted and protected against changes: X25519 key exchange in HELLO/WELCOME, then ChaCha20-Poly1305 for every packet (new `SEALED` packet), per-direction keys, counters and a replay window. This covers account creation and login, chat, admin passwords and positions. The server has a long-term key (`data_dir/server_key`, created on first start, fingerprint in the log); clients remember it per server (`known_servers.txt`, like SSH) and refuse a changed key with a warning – in the menu pressing the server again trusts the new key, the simulator has `ngm-sim trust`. HELLO is padded to 1100 bytes (no amplification). Crypto in C for the console (`ngm_crypto.c`, X25519, ChaCha20-Poly1305, no dependencies), RustCrypto on the server; both tested against the RFC 7748/8439 vectors, against each other with fixed bytes, and with 400 random inputs against Python's `cryptography`.
 - **More sync.** `PlayerState` carries the weapon in hand, health, armour, aim pitch, flags for aiming, shooting, crouching, reloading and dead, and for vehicles engine, lights, high beam, siren, horn, open door, destroyed, body and engine condition (255 = unknown).
 - **View distance** for full servers: players within `near_distance` (300 m) get every update, up to `stream_distance` (1500 m) every `far_every`-th tick (4), farther ones none. `stream_distance = 0` turns it off.
 - **Scripts:** `GetPlayerHealth`, `GetPlayerArmour`, `GetPlayerWeapon`, `IsPlayerAiming/Shooting/Jumping/Crouching/Reloading/Dead/InVehicle`, `GetPlayerVehicleState` on the server and (for players the client sees) in client scripts; events `ngm:playerDied`, `ngm:playerEnteredVehicle`, `ngm:playerLeftVehicle`.
-- PS5: jumping is detected from the movement. Health, weapon, aiming and vehicle lights are sent as "unknown" until their game addresses are found.
+- PS5: **jump and crouch sync.** The payload sends the player's jump (`IS_PED_JUMPING`) and crouch (the height of the ped's collision in the ped pool; `IS_PED_DUCKING` does not see it), every 100 ms. Other players' peds crouch and stand up with `FORCE_PED_MOTION_STATE` (checked every second, kept while walking) and jump with `TASK_JUMP` while they move; from standing they are put in the run state for the jump and back to idle when the game reports the landing. Without these natives (other game version) a jump is still guessed from the movement. Health, weapon, aiming and vehicle lights are sent as "unknown" until their game addresses are found.
 - Simulator: `--known FILE`, `--weapon HEX`, prints the server's fingerprint and what it sees of others.
 - CI: the interop test records the traffic and checks that a password, a chat line and the admin password are not readable on the wire, that the client's fingerprint is the server's, that a changed server key is refused and accepted after `trust`, and that weapon, health and car lights reach other players. Example configs are loaded in the tests.
 
@@ -35,6 +54,13 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ### Changed (protocol 4)
 - The release workflow attaches its files to a release that was made by hand, and can be started by hand.
+
+### Fixed
+- `kick` also takes a player's name (`kick Jason`, `kick name:Jason`, case ignored, one player online must match); before only the id worked, which chat users do not see.
+- PS5: the payload no longer dies at start when an earlier run left a vehicle behind. Removing leftovers read the vehicle with `gta6_veh_read(..., NULL, NULL, ...)`, which wrote through the NULL pitch/roll pointers. Proven on the console: with such an `entities.txt` every payload (also 2.0) died right after "Logging in"; without its vehicle line it started. `gta6_veh_read` now takes NULL for any output. Leftover peds are now also saved with their model and only deleted when that slot still holds it (as vehicles already were); lines from older payloads are skipped.
+- PS5: a newly made ped without a script reference is removed and made again later instead of being moved by writing into it. Seen once right after a model change (`SetPlayerModel`), followed by a game crash; the cause is not proven.
+- PS5: other players' cars drive like cars: the copy's engine runs, and while it points the right way it is driven through its wheels (`SET_VEHICLE_FORWARD_SPEED`, the wheels turn) with the front wheels steered from the sender's turn rate (`SET_VEHICLE_STEER_BIAS`), instead of the body being pushed. Only when it points more than about 6° off is it set as before. The steering direction (+ = left) is a hypothesis until seen on screen.
+- PS5: other players' cars lag less and jump less. Measured on the console, a copy following a car at 12 m/s on a 60 m curve made only 7.6 m/s on average and jumped (set in place) 24 times in 20 s: it slows down between our pushes. Moving copies are now pushed every 50 ms instead of 100 ms, are only set in place when they are more than 6 m or 0.75 s of the sender's travel off (was a fixed 6 m, half a second at 12 m/s), and their rotation is only set when they point more than about 6° off. (The game's driver AI, `TASK_VEHICLE_DRIVE_TO_COORD` / `TASK_VEHICLE_DRIVE_WANDER`, did not move our copies in tests, so it is not used.)
 
 ## [2.0.0] – 2026-12-14
 
@@ -147,5 +173,7 @@ First foundation: server, protocol and client core.
 ### Known limitations
 - No encryption (planned for protocol v2).
 
-[Unreleased]: https://github.com/skbenni/NextGenM/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/skbenni/NextGenM/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/skbenni/NextGenM/compare/v2.0.0...v2.1.0
+[2.0.0]: https://github.com/skbenni/NextGenM/compare/v0.1.0...v2.0.0
 [0.1.0]: https://github.com/skbenni/NextGenM/releases/tag/v0.1.0

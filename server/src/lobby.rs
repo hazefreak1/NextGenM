@@ -6,7 +6,7 @@
 
 use crate::accounts::{AccountStore, AuthError};
 use crate::admin::{self, Ban, BanList, Whitelist};
-use crate::config::{Config, ServerMode};
+use crate::config::{Accounts, Config, ServerMode};
 use crate::script::{Action, PlayerView, ScriptHost, World};
 use ngm_protocol::reliable::{ReliableIn, ReliableOut};
 use ngm_protocol::value::{decode_args, encode_args, Value};
@@ -32,6 +32,8 @@ const UNAUTH_FETCH_PER_IP_PER_SEC: u32 = 200;
 const MAX_FETCH_QUEUE: usize = 1024;
 /// Script events queued at most per round (TriggerEvent loops).
 const MAX_EVENTS_PER_ROUND: usize = 1000;
+/// Script events one player may send per second (the queue is shared).
+const EVENTS_PER_PLAYER_PER_SEC: u32 = 50;
 
 pub struct Player {
     pub id: u16,
@@ -57,6 +59,8 @@ pub struct Player {
     /// Requested chunks waiting for budget: (file id, offset).
     fetch_queue: VecDeque<(u32, u32)>,
     chat_times: VecDeque<Instant>,
+    /// Script events sent in the current second: (start of the second, count).
+    events_sent: (Instant, u32),
     overflow: bool,
     /// Admin: by identifier in the config, `/login` or the console.
     pub admin: bool,
@@ -69,6 +73,8 @@ pub struct Player {
     auth_nonce: [u8; 32],
     auth_fails: u32,
     joined: Instant,
+    /// Logged in on a modded server, but no character name yet.
+    choosing: bool,
 }
 
 /// Seconds a player has to log in.
@@ -121,6 +127,8 @@ pub struct Lobby {
     platform_mask: u8,
     players: HashMap<SocketAddr, Player>,
     server_key: [u8; KEY_LEN],
+    server_secret: [u8; KEY_LEN],
+    central_key: Option<ngm_protocol::ticket::VerifyingKey>,
     used_ids: HashSet<u16>,
     tick: u32,
     last_roster: Instant,
@@ -157,6 +165,14 @@ impl Lobby {
         now: Instant,
         token_source: Box<dyn FnMut() -> u32 + Send>,
     ) -> Lobby {
+        let mut cfg = cfg;
+        // No central server known (none is official yet): keep logins working with server accounts.
+        if cfg.accounts == Accounts::Central && cfg.central_key.is_empty() {
+            tracing::warn!(
+                "accounts = \"central\" without central_key: using server accounts (\"local\")"
+            );
+            cfg.accounts = Accounts::Local;
+        }
         let logo = match cfg.load_logo() {
             Ok(Some(data)) => {
                 tracing::info!(bytes = data.len(), "server logo loaded");
@@ -202,6 +218,8 @@ impl Lobby {
             cfg,
             players: HashMap::new(),
             server_key: [0; KEY_LEN],
+            server_secret: [0; KEY_LEN],
+            central_key: ngm_protocol::ticket::parse_public_key(&cfg_copy.central_key),
             used_ids: HashSet::new(),
             tick: 0,
             last_roster: now,
@@ -224,8 +242,7 @@ impl Lobby {
                 .filter_map(|a| admin::normalize(a))
                 .collect(),
             command_depth: 0,
-            accounts: cfg_copy
-                .accounts
+            accounts: (cfg_copy.accounts != Accounts::Off)
                 .then(|| AccountStore::load(cfg_copy.data_path("accounts.json"))),
             last_reload_check: now,
         };
@@ -444,6 +461,12 @@ impl Lobby {
     pub fn tick(&mut self, now: Instant) -> Outgoing {
         let mut out = Vec::new();
         self.tick = self.tick.wrapping_add(1);
+
+        // per-IP counters of the last second only (sender addresses can be faked)
+        let fresh =
+            |e: &mut (Instant, u32)| now.saturating_duration_since(e.0) < Duration::from_secs(1);
+        self.rate.retain(|_, e| fresh(e));
+        self.fetch_rate.retain(|_, e| fresh(e));
 
         let timeout = Duration::from_secs(self.cfg.timeout_secs);
         let expired: Vec<SocketAddr> = self
@@ -764,6 +787,7 @@ impl Lobby {
             dl_budget: self.dl_per_tick(),
             fetch_queue: VecDeque::new(),
             chat_times: VecDeque::new(),
+            events_sent: (now, 0),
             overflow: false,
             admin: is_admin,
             login_fails: 0,
@@ -772,6 +796,7 @@ impl Lobby {
             auth_nonce: rand::random(),
             auth_fails: 0,
             joined: now,
+            choosing: false,
         };
         tracing::info!(id, name = %player.name, %platform, %from, "player joined");
         out.push((from, self.welcome(&player)));
@@ -796,14 +821,12 @@ impl Lobby {
         if let Some(acc) = &self.accounts {
             // first log in (or create an account); the rest follows in on_auth
             let salt = acc.salt();
-            self.send_rel(
-                from,
-                Message::AuthChallenge {
-                    flags: 1,
-                    salt,
-                    nonce,
-                },
-            );
+            let flags = if self.cfg.accounts == Accounts::Central {
+                AUTH_FLAG_CENTRAL
+            } else {
+                AUTH_FLAG_LOCAL
+            };
+            self.send_rel(from, Message::AuthChallenge { flags, salt, nonce });
             return;
         }
         self.enter_world(from, id, name, out);
@@ -857,6 +880,10 @@ impl Lobby {
                 p.auth_fails += 1;
                 let (status, text) = match e {
                     AuthError::WrongPassword => (st::WRONG_PASSWORD, "Wrong password"),
+                    AuthError::Locked => (
+                        st::TOO_MANY_TRIES,
+                        "Too many wrong passwords for this account – try again later",
+                    ),
                     AuthError::Unknown => (
                         st::UNKNOWN_ACCOUNT,
                         "No account with this name – create one",
@@ -878,6 +905,90 @@ impl Lobby {
                 }
                 return;
             }
+        };
+        let text = if created {
+            format!("Account {name} created (id {account_id})")
+        } else {
+            format!("Welcome back, {name}")
+        };
+        tracing::info!(id, account = account_id, %name, created, "player logged in");
+        self.finish_login(from, account_id, name, &text, out);
+    }
+
+    /// AUTH_TICKET: a login with a ticket of the central account server.
+    fn on_ticket(&mut self, from: SocketAddr, ticket: &[u8], proof: &[u8; 32], out: &mut Outgoing) {
+        use ngm_protocol::auth_status as st;
+        let Some(p) = self.players.get(&from) else {
+            return;
+        };
+        if p.authed || p.choosing {
+            return;
+        }
+        let (token, nonce, id) = (p.token, p.auth_nonce, p.id);
+        let now = admin::unix_now();
+        let secret = self.server_secret;
+        let t = self
+            .central_key
+            .as_ref()
+            .and_then(|k| ngm_protocol::ticket::Ticket::verify(ticket, k))
+            .filter(|t| t.is_current(now))
+            .filter(|t| {
+                // bound to this server and session: only the holder can answer
+                ngm_protocol::secure::dh(&secret, &t.holder).is_some_and(|shared| {
+                    let want = ngm_protocol::ticket::proof(&shared, &nonce, token);
+                    want.iter().zip(proof).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+                })
+            });
+        let Some(t) = t else {
+            let text = if self.central_key.is_none() {
+                "This server has no central_key configured – tell its owner"
+            } else {
+                "Your login is no longer valid – log in again"
+            };
+            let p = self.players.get_mut(&from).unwrap();
+            p.auth_fails += 1;
+            let fails = p.auth_fails;
+            self.send_rel(
+                from,
+                Message::AuthResult {
+                    status: st::TICKET_INVALID,
+                    account_id: 0,
+                    account: String::new(),
+                    message: text.into(),
+                },
+            );
+            if fails >= MAX_AUTH_TRIES {
+                self.kick(from, "Too many login tries", out);
+            }
+            return;
+        };
+        let store = self.accounts.as_mut().unwrap();
+        let account_id = store.link_central(t.account_id, &t.account, now).id;
+        tracing::info!(id, account = account_id, central = t.account_id, name = %t.account, "player logged in");
+        let text = format!("Welcome, {}", t.account);
+        self.finish_login(from, account_id, t.account, &text, out);
+    }
+
+    /// Bans, whitelist, one session per account; then into the world (or,
+    /// on a modded server, first choose a character name).
+    fn finish_login(
+        &mut self,
+        from: SocketAddr,
+        account_id: u32,
+        name: String,
+        text: &str,
+        out: &mut Outgoing,
+    ) {
+        use ngm_protocol::auth_status as st;
+        let reply =
+            |status: u8, account_id: u32, account: String, message: &str| Message::AuthResult {
+                status,
+                account_id,
+                account,
+                message: message.into(),
+            };
+        let Some(id) = self.players.get(&from).map(|p| p.id) else {
+            return;
         };
         // the account's identifiers: bans, whitelist and admins by account
         let mut ids = admin::identifiers(from.ip(), &name);
@@ -906,19 +1017,76 @@ impl Lobby {
         for o in other {
             self.kick(o, "Logged in from another place", out);
         }
+        let character = match (&self.accounts, self.cfg.mode) {
+            (Some(store), ServerMode::Modded) if self.cfg.character_names => {
+                store.get(account_id).map(|a| a.character.clone())
+            }
+            _ => None,
+        };
         let p = self.players.get_mut(&from).unwrap();
-        p.authed = true;
         p.account_id = account_id;
         p.name = name.clone();
         p.admin |= is_admin;
-        tracing::info!(id, account = account_id, %name, created, "player logged in");
-        let text = if created {
-            format!("Account {name} created (id {account_id})")
-        } else {
-            format!("Welcome back, {name}")
-        };
-        self.send_rel(from, reply(st::OK, account_id, name.clone(), &text));
+        self.send_rel(from, reply(st::OK, account_id, name.clone(), text));
+        match character {
+            // modded server, first join: choose a character name first
+            Some(c) if c.is_empty() => {
+                self.players.get_mut(&from).unwrap().choosing = true;
+                self.send_rel(
+                    from,
+                    Message::CharacterAsk {
+                        status: character_status::CHOOSE,
+                        text: "Choose a first and last name for this server".into(),
+                    },
+                );
+            }
+            Some(c) => self.enter_as(from, id, c, out),
+            None => self.enter_as(from, id, name, out),
+        }
+    }
+
+    fn enter_as(&mut self, from: SocketAddr, id: u16, name: String, out: &mut Outgoing) {
+        let p = self.players.get_mut(&from).unwrap();
+        p.authed = true;
+        p.choosing = false;
+        p.name = truncate_utf8(&name, MAX_NAME_LEN).to_string();
+        let name = p.name.clone();
         self.enter_world(from, id, name, out);
+    }
+
+    /// CHARACTER: the first and last name chosen on a modded server.
+    fn on_character(&mut self, from: SocketAddr, first: &str, last: &str, out: &mut Outgoing) {
+        let Some(p) = self.players.get(&from).filter(|p| p.choosing) else {
+            return;
+        };
+        let (id, account_id) = (p.id, p.account_id);
+        let (first, last) = (first.trim(), last.trim());
+        let ask = |status, text: &str| Message::CharacterAsk {
+            status,
+            text: text.into(),
+        };
+        if !is_valid_character_part(first) || !is_valid_character_part(last) {
+            self.send_rel(
+                from,
+                ask(
+                    character_status::INVALID,
+                    "Names: 2–16 letters each (also space, - and ')",
+                ),
+            );
+            return;
+        }
+        let full = format!("{first} {last}");
+        let store = self.accounts.as_mut().unwrap();
+        if store.set_character(account_id, &full).is_err() {
+            self.send_rel(
+                from,
+                ask(character_status::TAKEN, "This name is taken on this server"),
+            );
+            return;
+        }
+        tracing::info!(id, account = account_id, name = %full, "character name chosen");
+        self.send_rel(from, ask(character_status::OK, &full));
+        self.enter_as(from, id, full, out);
     }
 
     fn send_manifest(&mut self, to: SocketAddr) {
@@ -969,9 +1137,11 @@ impl Lobby {
         }
     }
 
-    /// The server's long-term public key, advertised in INFO.
-    pub fn set_server_key(&mut self, key: [u8; KEY_LEN]) {
-        self.server_key = key;
+    /// The server's long-term key: the public half is advertised in INFO,
+    /// the secret checks central tickets (bound to this server).
+    pub fn set_server_secret(&mut self, secret: [u8; KEY_LEN]) {
+        self.server_secret = secret;
+        self.server_key = ngm_protocol::secure::public_key(&secret);
     }
 
     /// True while `addr` has the session `token` (the transport drops keys
@@ -1101,16 +1271,28 @@ impl Lobby {
             return;
         };
         let (id, name, authed) = (p.id, p.name.clone(), p.authed);
-        if let Message::Auth {
-            mode,
-            account,
-            proof,
-        } = &m
-        {
-            if self.accounts.is_some() {
-                self.on_auth(from, *mode, account, proof, out);
+        match &m {
+            Message::Auth {
+                mode,
+                account,
+                proof,
+            } => {
+                if self.cfg.accounts == Accounts::Local {
+                    self.on_auth(from, *mode, account, proof, out);
+                }
+                return;
             }
-            return;
+            Message::AuthTicket { ticket, proof } => {
+                if self.cfg.accounts == Accounts::Central {
+                    self.on_ticket(from, ticket, proof, out);
+                }
+                return;
+            }
+            Message::Character { first, last } => {
+                self.on_character(from, first, last, out);
+                return;
+            }
+            _ => {}
         }
         if !authed {
             return; // not in the world yet: only logging in
@@ -1143,6 +1325,17 @@ impl Lobby {
             }
             Message::Event { name: ev, args } => {
                 if self.scripts.is_none() || ev.is_empty() {
+                    return;
+                }
+                let p = self.players.get_mut(&from).unwrap();
+                if now.saturating_duration_since(p.events_sent.0) >= Duration::from_secs(1) {
+                    p.events_sent = (now, 0);
+                }
+                p.events_sent.1 += 1;
+                if p.events_sent.1 > EVENTS_PER_PLAYER_PER_SEC {
+                    if p.events_sent.1 == EVENTS_PER_PLAYER_PER_SEC + 1 {
+                        tracing::warn!(id, "player sends script events too fast: dropped");
+                    }
                     return;
                 }
                 match decode_args(&args) {
@@ -1268,23 +1461,38 @@ impl Lobby {
         out: &mut Outgoing,
     ) -> String {
         let now = admin::unix_now();
+        // A player by id ("3", "#3"); for kick also by name ("Jason", "name:Jason",
+        // case ignored) when exactly one player online has it.
         let player = |l: &Lobby, s: &str| {
             s.trim_start_matches('#')
                 .parse::<u16>()
                 .ok()
                 .and_then(|id| l.addr_of(id))
         };
+        let player_or_name = |l: &Lobby, s: &str| {
+            player(l, s).or_else(|| {
+                let name = s.strip_prefix("name:").unwrap_or(s);
+                let mut hits = l
+                    .players
+                    .values()
+                    .filter(|p| p.name.eq_ignore_ascii_case(name));
+                match (hits.next(), hits.next()) {
+                    (Some(p), None) => Some(p.addr),
+                    _ => None,
+                }
+            })
+        };
         match cmd {
             "kick" => {
                 let Some(&target) = args.first() else {
-                    return "Usage: kick <id> [reason]".into();
+                    return "Usage: kick <id|name> [reason]".into();
                 };
                 let reason = if args.len() > 1 {
                     args[1..].join(" ")
                 } else {
                     "Kicked by an admin".into()
                 };
-                match player(self, target) {
+                match player_or_name(self, target) {
                     Some(addr) => {
                         let name = self.players[&addr].name.clone();
                         tracing::info!(by, %name, %reason, "kick");
