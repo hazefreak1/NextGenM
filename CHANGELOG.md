@@ -5,7 +5,13 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 
 ## [Unreleased]
 
-**Protocol version 5** (encryption, more sync): update server and payload together.
+## [2.1.0] – 2026-12-15
+
+**Protocol version 6** (encryption, more sync, central accounts): update server and payload together.
+
+### Known issues
+- PS5 launcher app: if the payload was already on a server through `autoconnect.txt`, opening the app could go straight back to the home screen and start GTA VI ([#11](https://github.com/skbenni/NextGenM/issues/11)). A fix is in this release but not yet tested on a console; delete `/data/nextgenm/autoconnect.txt` before using the app to be safe.
+- The central account server is not online yet. Until it is, servers use their own accounts (`accounts = "local"`) automatically, and the website's account page says so.
 
 ### Security
 - Client scripts: `load` accepted precompiled Lua bytecode, which Lua does not check – a server could reach any memory of a client. `load` now takes text only.
@@ -16,6 +22,9 @@ Changes to the network format also raise the protocol version (see `docs/PROTOCO
 - Client: a server could make a client store any amount of files; a client now stores at most 512 MiB per server.
 
 ### Added
+- **Central accounts** (`central/`, `ngm-central`): one NextGenM account for every server. The console logs in once and gets a signed ticket (Ed25519) that game servers check, so no server password is needed. `accounts = "central"` is the default, with a fallback to server accounts while no `central_key` is set. Modded servers let every player choose a first and last name (`character_names`).
+- **Official server list**: owners add their servers from the website; the list comes from the central server.
+- **Website** (`site/`, GitHub Pages): install guide for players and hosts, source code download, every release with its own changelog and direct downloads, the official server list, and an account page (create account, log in, add your server, change password). The password is turned into a key in the browser and never sent.
 - PS5: **NextGenM launcher app** (title PPSA99450, `client/platforms/ps5-launcher/`). It shows login and server list in the style of GTA VI's pause menu, with its own on-screen keyboard. After a join it shows "Preparing assets and scripts" with the server's download, then starts GTA VI already joined. If the payload is not running, the app loads it through the ELF loader. Starting GTA VI normally stays single player. Install the title folder with ShadowMountPlus.
 - Payload: line protocol for the launcher on 127.0.0.1:27461 (`ngm_ipc.h`: status, view, open, key, text, cancel, join, leave), with tests.
 - **Encryption.** Everything after joining is encrypted and protected against changes: X25519 key exchange in HELLO/WELCOME, then ChaCha20-Poly1305 for every packet (new `SEALED` packet), per-direction keys, counters and a replay window. This covers account creation and login, chat, admin passwords and positions. The server has a long-term key (`data_dir/server_key`, created on first start, fingerprint in the log); clients remember it per server (`known_servers.txt`, like SSH) and refuse a changed key with a warning – in the menu pressing the server again trusts the new key, the simulator has `ngm-sim trust`. HELLO is padded to 1100 bytes (no amplification). Crypto in C for the console (`ngm_crypto.c`, X25519, ChaCha20-Poly1305, no dependencies), RustCrypto on the server; both tested against the RFC 7748/8439 vectors, against each other with fixed bytes, and with 400 random inputs against Python's `cryptography`.
@@ -164,5 +173,7 @@ First foundation: server, protocol and client core.
 ### Known limitations
 - No encryption (planned for protocol v2).
 
-[Unreleased]: https://github.com/skbenni/NextGenM/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/skbenni/NextGenM/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/skbenni/NextGenM/compare/v2.0.0...v2.1.0
+[2.0.0]: https://github.com/skbenni/NextGenM/compare/v0.1.0...v2.0.0
 [0.1.0]: https://github.com/skbenni/NextGenM/releases/tag/v0.1.0
