@@ -3,8 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NextGenM · Community servers</title>
-<meta name="description" content="NextGenM community server directory, launcher downloads and setup instructions.">
+<title>NextGenM – GTA VI multiplayer for PS5</title>
+<meta name="description" content="NextGenM is a free, open-source multiplayer mod for GTA VI on PS5. Download the launcher, join a server or host your own.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -16,19 +19,17 @@
       <a href="#servers">Servers</a>
       <a href="#releases">Changelog</a>
       <a href="account.html">Account</a>
-      <a href="launcher.html">PC Launcher</a>
     </nav>
   </header>
 
   <main>
     <div class="hero">
       <div>
-        <h1>NextGenM for PS5</h1>
-        <p class="dim">Community-hosted multiplayer servers, a PS5 launcher and setup instructions. A PC server browser is also available.</p>
+        <h1>GTA VI online on your PS5, on servers anyone can host.</h1>
+        <p class="dim">NextGenM is a free, open-source multiplayer mod. Open the NextGenM app, log in once and pick a server. GTA VI starts already on it. Started normally, the game stays single player.</p>
         <div class="actions">
           <a class="btn btn-main" id="dl-main" href="https://github.com/skbenni/NextGenM/releases/latest">Download the PS5 app</a>
           <a class="btn btn-line" id="dl-src" href="https://github.com/skbenni/NextGenM/archive/refs/heads/main.zip">Source code (.zip)</a>
-          <a class="btn btn-line" id="dl-pc" href="https://github.com/skbenni/NextGenM/releases/latest" hidden>Windows PC Launcher setup</a>
         </div>
         <p class="small dim" id="dl-note" style="margin-top:1rem">Latest release: loading…</p>
       </div>
@@ -36,7 +37,7 @@
       <div class="panel" id="servers" aria-label="Official servers">
         <div class="blade">
           <div class="logo">NextGenM</div>
-          <div class="sub">PUBLIC SERVERS</div>
+          <div class="sub">OFFICIAL SERVERS</div>
           <ul class="rows" role="listbox" aria-label="Servers" id="srv-rows"></ul>
         </div>
         <div class="detail" id="srv-detail" aria-live="polite"><p class="dim">Loading the server list…</p></div>
@@ -126,13 +127,7 @@ curl -fsSL https://raw.githubusercontent.com/skbenni/NextGenM/main/deploy/instal
   const src = (r, ext) => "https://github.com/" + NGM.repo + "/archive/refs/tags/" + encodeURIComponent(r.tag_name) + ext;
   const latest = all.find((r) => !r.prerelease) || all[0];
   const app = latest.assets.find((a) => /launcher.*\.zip$/.test(a.name));
-  const pc = latest.assets.find((a) => /\.(exe|msi)$/i.test(a.name));
   if (app) document.getElementById("dl-main").href = app.browser_download_url;
-  if (pc) {
-    const pcDownload = document.getElementById("dl-pc");
-    pcDownload.href = pc.browser_download_url;
-    pcDownload.hidden = false;
-  }
   document.getElementById("dl-src").href = src(latest, ".zip");
   note.textContent = "Latest release: " + latest.tag_name + ", " + new Date(latest.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
   box.innerHTML = all.map((r, i) => {

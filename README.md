@@ -40,7 +40,6 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | Desktop simulator (test client without the game) | ✅ |
 | PS5 payload: network, config, optional autoconnect, log file | ✅ tested on the console |
 | PS5 launcher app: add/select servers, log in, prepare downloads, start GTA VI into the selected server | ✅ implemented; see [launcher guide](client/platforms/ps5-launcher/README.md) |
-| PC launcher: official/local server browser, account login, saved servers | 🧪 native Tauri app and signed Windows installer/update workflow; GTA VI start and Vodka integration are not implemented ([docs](docs/PC-LAUNCHER.md)) |
 | PS5: read the local player (position, facing) | ✅ |
 | PS5: show other players as characters (Jason for now) | ✅ seen on the console |
 | PS5: characters walk and run with the game's own animation | ✅ tested on the console |
@@ -113,12 +112,6 @@ cargo build --release -p ngm-server
 
 On PS5, add or select the server in the **NextGenM** home-screen app before GTA VI starts. The launcher prepares the connection and downloads server files, then starts GTA VI already joined. A native **Online Mode** entry in GTA VI's main or pause menu, with in-game chat and notices, is not implemented yet and is not required for this launcher flow.
 
-The PC launcher is a Tauri desktop app whose UI is also available at
-[`site/launcher.html`](site/launcher.html). Tagged releases build a Windows
-setup file and signed GitHub auto-updates. It does not launch GTA VI or
-integrate with Vodka. See [`docs/PC-LAUNCHER.md`](docs/PC-LAUNCHER.md) for
-build, release, and signing instructions.
-
 The shared menu logic is implemented in `client/core/src/ngm_menu.c` and can be tried without a console:
 
 ```sh
@@ -137,7 +130,6 @@ protocol/            Rust: protocol (encode/decode)                 ─┐ same 
 client/core/         C: protocol, client, server list, menu, movement ─┘ tested against each other in CI
 server/              Rust: ngm-server (lobby, Lua scripting in server/src/script)
 client/platforms/
-  desktop/           Windows PC launcher (Tauri shell, setup and signed auto-updates)
   ps5/               PS5 payload (ps5-payload-sdk)
   desktop-sim/       test client and reference implementation of the game interface
 deploy/              install-standard.sh, install-modded.sh, systemd service, example configs,

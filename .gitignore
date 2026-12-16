@@ -16,6 +16,3 @@ __pycache__/
 /server_key
 /build/
 /build-win/
-/client/platforms/desktop/node_modules/
-/client/platforms/desktop/src-tauri/target/
-/client/platforms/desktop/src-tauri/gen/schemas/
