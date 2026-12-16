@@ -51,6 +51,19 @@ selection and login. The payload connects and prepares downloads first, then
 starts GTA VI into that server. A native Online Mode menu inside the game is
 still unimplemented and is not required for this flow.
 
+## PC launcher
+
+The PC launcher is a native Tauri desktop shell in
+`client/platforms/desktop/src-tauri/`, embedding the interactive website UI
+from `site/launcher.html`. It uses the central account HTTP API and server
+registry; direct server entries and favorites remain local to the webview.
+Tagged releases build a Windows per-user installer and signed update bundle.
+Automatic updates are verified against the public key in the Tauri config and
+published to the GitHub Release `latest.json`. This frontend milestone does
+not probe the UDP server protocol, start GTA VI, or integrate with Vodka.
+Build, release, and signing setup are documented in
+[`docs/PC-LAUNCHER.md`](PC-LAUNCHER.md).
+
 ## Crossplay – what is left to do
 
 For a new platform (e.g. Xbox Series or PC):

@@ -1,0 +1,21 @@
+[package]
+name = "nextgenm-pc-launcher"
+version = "2.0.0"
+description = "NextGenM PC launcher"
+authors = ["NextGenM contributors"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[workspace]
+
+[lib]
+name = "nextgenm_pc_launcher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-updater = "2"
