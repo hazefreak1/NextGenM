@@ -147,9 +147,10 @@ How the game was researched (with evidence for every claim): [docs/research/PPSA
 ## Development
 
 ```sh
-cargo test --all                                   # protocol + server
+cargo test --all                                   # protocol + server + central
 cmake -S client -B client/build && cmake --build client/build && ctest --test-dir client/build
-scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim   # server + C clients, both modes, 20 % loss
+cargo build --release -p ngm-server -p ngm-central
+scripts/interop-test.sh target/release/ngm-server client/build/ngm-sim target/release/ngm-central
 ```
 
 PS5 payloads are built in CI (GitHub Actions). Every change is listed in [CHANGELOG.md](CHANGELOG.md).
