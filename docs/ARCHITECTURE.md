@@ -13,7 +13,7 @@
             │  │  client scripts (Lua 5.4)          │            │
             │  └──────────────┬────────────────────┘            │
             └─────────────────┼─────────────────────────────────┘
-                              │ UDP, protocol v3
+                              │ UDP, protocol v6
                               │ (unreliable state + reliable messages + file chunks)
                     ┌─────────┴──────────────────┐
                     │ ngm-server (Rust)          │  ← runs on any Linux server
@@ -41,6 +41,15 @@
 - **View distance**: players close to each other get every update, those farther away every 4th, very far ones none (`stream_distance`, `near_distance`, `far_every`), so a full server does not send everyone to everyone 30 times a second.
 - **Encryption layer** (`server/src/secure.rs`): between the socket and the lobby. It finishes the key exchange when the lobby answers a HELLO, decrypts and checks every incoming packet of a session (and drops plain ones), and seals everything going out. The lobby itself only sees plain packets – its tests did not change.
 - **Bigger socket buffers** (server 4 MiB, client 1 MiB) and the server takes every waiting datagram before it answers, so bursts are queued, not dropped.
+
+## PS5 entry point
+
+The current PS5 flow starts in the separate **NextGenM** launcher app, not in
+GTA VI's main menu. The launcher and the payload communicate over local IPC
+(`client/core/include/ngm_ipc.h`); the shared client menu handles server
+selection and login. The payload connects and prepares downloads first, then
+starts GTA VI into that server. A native Online Mode menu inside the game is
+still unimplemented and is not required for this flow.
 
 ## Crossplay – what is left to do
 
@@ -76,7 +85,7 @@ For real crossplay all platforms must run **the same game content** (same coordi
 2. ✅ PS5 hooks for one game build; other players walk with the game's animation; delete; game restart.
 3. ✅ Vehicles (see others drive, ride along).
 4. ✅ Server scripts (Lua resources as in FiveM), chat, console commands, downloads, logo, standard/modded servers (v2.0).
-5. **Online Mode** menu entry in game, chat box, on-screen notices. More states: ✅ in the protocol, server and scripts; on the PS5 they still need the game's addresses (health, weapon, aiming, vehicle lights).
+5. ✅ PS5 launcher entry point with server list/add, login and join-before-launch. A native **Online Mode** menu inside GTA VI, in-game chat and on-screen notices remain unimplemented; more states are ✅ in the protocol, server and scripts, but on PS5 still need the game's addresses (health, weapon, aiming, vehicle lights).
 6. ✅ Client Lua on every client (v2.0). Next: research into GTA VI's asset streaming for new models/textures.
 7. Xbox and PC ports → crossplay.
-8. ✅ Encrypted sessions, accounts, bans. Next: server browser (master server).
+8. ✅ Encrypted sessions, accounts, bans and the central official server list.

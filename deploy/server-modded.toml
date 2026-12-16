@@ -8,10 +8,10 @@ mode = "modded"
 bind = "0.0.0.0"
 port = 27450
 
-# Shown in the in-game server list.
+# Shown in client server lists.
 name = "NextGenM Modded Server"
 description = "Scripts, commands and custom content"   # at most 255 bytes
-# Logo in the server list: PNG or JPEG, at most 256 KiB (256x256, under 64 KiB
+# Optional server-list logo: PNG or JPEG, at most 256 KiB (256x256, under 64 KiB
 # recommended). Relative to this file. "" = no logo.
 logo = ""
 

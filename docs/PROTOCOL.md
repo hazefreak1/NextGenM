@@ -1,4 +1,4 @@
-# NextGenM network protocol – version 5
+# NextGenM network protocol – version 6
 
 Transport: **UDP**, default port **27450**. One datagram = one packet.
 All integers are **little-endian**; floats are IEEE-754 `f32` little-endian.

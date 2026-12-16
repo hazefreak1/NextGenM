@@ -11,13 +11,13 @@ Supported game build: **PPSA38500 01.002.001**. Any other build is detected (ver
 | Part | Status |
 |---|---|
 | Network, server list, menu logic, movement logic (`client/core`) | done, tested (desktop + CI) |
-| Payload start, autoconnect, log file, pid file | tested on the console |
+| Payload start, optional direct-payload autoconnect, log file, pid file | tested on the console |
 | Local player: position, facing, velocity | tested on the console |
 | Other players: Jason character, walks/runs with game animation, deleted on leave | tested on the console |
 | Game restart while running: found again, characters made again | tested on the console |
 | Vehicles: see others drive, ride along | tested on the console |
 | Server features (v2.0): teleport, vehicle for the player, character model from scripts, chat in the log, resource files in the cache, **client Lua scripts** (output in `client.log`) | written against the proven functions, **not yet tested on the console** |
-| **Online Mode** entry in the main menu, chat box, on-screen notifications | planned |
+| Native **Online Mode** entry inside GTA VI, chat box, on-screen notifications | planned; the separate NextGenM launcher already provides server selection and joining |
 
 ## How it works
 
@@ -49,20 +49,22 @@ In `/data/nextgenm/`:
 |---|---|
 | `name.txt` | player name (1–32 characters), else `PS5-Player` |
 | `servers.txt` | saved servers, one address per line (managed by the menu) |
-| `autoconnect.txt` | optional: connect to this address at start (until the menu entry exists) |
+| `autoconnect.txt` | optional direct-payload mode: connect to this address at payload start; not needed when using the NextGenM launcher |
 | `client.log` | the payload's log, new at each start |
 | `client.pid` | the payload's process id (used by `tools/ps5_redeploy.py`) |
 | `chat.txt` | put lines here (e.g. over FTP): each is sent as chat or `/command`, then the file is removed |
-| `account.txt` | account name (line 1) and password (line 2): logs in, or creates the account the first time (until the menu's account screen is drawn in game) |
+| `account.txt` | optional direct-payload mode: account name (line 1) and password (line 2), used when a server requires an account; the launcher handles account prompts itself |
 | `accounts.txt` | remembered logins, one per server: a key derived from the password, never the password |
 | `known_servers.txt` | keys of servers joined before (one per server). If a server's key changes you get a warning instead of a connection; delete its line (or press the server again in the menu) only if the server owner confirms the new key |
 | `cache/` | files of modded servers and server logos, named by their SHA-256 (safe to delete) |
 
 ## Still missing
 
-1. **Menu**: an **Online Mode** entry in the main menu, drawing `ngm_menu_view` (with the server logo and details), forwarding buttons, the system keyboard for the address and the chat.
-2. **Notifications and chat box**: `ps5_notify` / `ps5_chat` → on screen.
-3. **Console tests** of the v2.0 features: `/tp`, `/car <key>`, `SetPlayerModel`.
-4. **New game assets** (own models/textures): see [docs/SCRIPTING.md](../../../docs/SCRIPTING.md).
+The launcher is the current PS5 entry point: add/select a server there, and it starts GTA VI after joining and preparing files. A separate native **Online Mode** menu inside the game's main/pause menus, plus in-game chat and notices, is not implemented; it is not required for joining through the launcher.
+
+Other work:
+
+1. **Console tests** of the v2.0 features: `/tp`, `/car <key>`, `SetPlayerModel`.
+2. **New game assets** (own models/textures): see [docs/SCRIPTING.md](../../../docs/SCRIPTING.md).
 
 The desktop simulator (`client/platforms/desktop-sim`) is a complete reference implementation of the game interface.

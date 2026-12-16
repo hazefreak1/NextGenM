@@ -10,7 +10,7 @@ A NextGenM server runs in one of two modes (`mode` in `server.toml`):
 | Install | `deploy/install-standard.sh` | `deploy/install-modded.sh` |
 | Docker | `docker build -t nextgenm .` | `docker build -t nextgenm-modded --build-arg NGM_MODE=modded .` |
 
-Both show a name, a description and a logo in the in-game server list.
+Both provide a name, description and optional logo for server lists.
 
 ## Resources
 
@@ -226,7 +226,7 @@ On the PS5 the files land in `/data/nextgenm/cache/` (name = SHA-256).
 |---|---|---|
 | **Client Lua** (`client_script`, `shared_script`) | ✅ downloaded, checked **and run** on every client (PS5 payload included) | sandboxed Lua 5.4, see *Client scripts* below |
 | Data files (JSON, text, configs) | ✅ client scripts read them with `LoadResourceFile` | `json.decode` built in |
-| Server logo in the server list | ✅ loaded, checked, cached | drawn once the in-game menu exists |
+| Server logo in the server list | ✅ downloaded, SHA-256 checked and cached | available to the menu view; the current PS5 launcher does not draw it yet |
 | Character models that **exist in the game** | ✅ `SetPlayerModel` (server) | any ped model key the game knows |
 | Vehicles that exist in the game | ✅ `SpawnVehicle` (server and client) | |
 | Positions, teleports | ✅ `GetEntityCoords`, `SetEntityCoords` (client) | |

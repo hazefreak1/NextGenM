@@ -1,12 +1,11 @@
 /* NextGenM PS5 payload entry point.
  *
- * Runs the network side of NextGenM on its own thread. Load it with a payload
- * loader on a jailbroken PS5 while the game runs.
+ * Runs the network side of NextGenM on its own thread. The launcher can start
+ * it before the game; direct payload use can also load it while the game runs.
  *
- * Until the game hooks exist (game_ps5.c), you can test networking from the
- * console: put a server address into /data/nextgenm/autoconnect.txt and the
- * payload joins that server on start (you appear in the server's player list
- * and the log shows other players). */
+ * For direct/manual testing without the launcher, put a server address into
+ * /data/nextgenm/autoconnect.txt; the payload joins it on start (you appear
+ * in the server's player list and the log shows other players). */
 #include "game_ps5.h"
 #include "gta6_ped.h"
 
@@ -70,9 +69,9 @@ static void chat_file_poll(ngm_client *client) {
     remove(NGM_CHAT_FILE);
 }
 
-/* Accounts, until the in-game menu draws the account screen: account.txt
-   holds name and password. Log in; an unknown account is created. Once it
-   worked the login is remembered (accounts.txt) and happens by itself. */
+/* Direct payload mode (without the launcher's account UI): account.txt holds
+   name and password. Log in; an unknown account is created. Once it worked the
+   login is remembered (accounts.txt) and happens by itself. */
 static void account_poll(ngm_client *client) {
     static int step;             /* 0 = nothing sent, 1 = login sent, 2 = create sent, 3 = given up */
     static int told;

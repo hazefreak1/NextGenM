@@ -170,7 +170,7 @@ NextGenM $MODE server running on UDP port $PORT.
   Config:   $CONF   (then: sudo systemctl restart nextgenm)
   Logo:     put a PNG next to the config and set logo = "logo.png"
   Logs:     journalctl -u nextgenm -f
-  In game:  Online Mode → Add server → <IP-or-domain>:$PORT
+  PS5:      open NextGenM on the home screen → + Add server → <IP-or-domain>:$PORT
 Behind a router, forward UDP $PORT to this server.
 MSG
 if [ "$MODE" = "modded" ]; then

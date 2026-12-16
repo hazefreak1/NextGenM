@@ -1,14 +1,14 @@
 # NextGenM
 
 **An open multiplayer platform for GTA VI, in the spirit of FiveM.**
-Anyone can run their own server (for example on an Ubuntu VPS). Players join through **Online Mode** in the game's main menu and share one world.
+Anyone can run their own server (for example on an Ubuntu VPS). On PS5, players open the **NextGenM** app from the home screen, add or select a server, and the launcher starts GTA VI already connected.
 
 Two kinds of server:
 
 - **Standard** – everyone in one world. Nothing to script, nothing to download.
 - **Modded** – plus Lua resources like on a FiveM server (events, commands, threads, `fxmanifest.lua`) and files that clients download, checked and cached; client scripts run on every client, also on the PS5. Guide: [docs/SCRIPTING.md](docs/SCRIPTING.md).
 
-Both show a name, a description and a logo in the server list.
+Both provide a name, description and optional logo for server lists.
 
 > [!CAUTION]
 > ## ⚠️ Unofficial fan project – not made by Rockstar Games
@@ -24,21 +24,22 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 
 | Part | Status |
 |---|---|
-| Network protocol v5 (UDP, platform neutral, reliable messages, file transfer, **encrypted**) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
+| Network protocol v6 (UDP, platform neutral, reliable messages, file transfer, **encrypted**) | ✅ done, documented ([docs/PROTOCOL.md](docs/PROTOCOL.md)) |
 | Server `ngm-server` (Rust): lobby, position relay, server list, timeouts, chat, console | ✅ done, tested |
 | Server: **standard** and **modded** mode, name, description, **logo** | ✅ done, tested |
 | Server: **Lua resources** like FiveM (fxmanifest, events, commands, threads, convars, files) | ✅ done, tested ([docs/SCRIPTING.md](docs/SCRIPTING.md)) |
 | **Downloads** of resource files: SHA-256 checked, cached, speed limit, works with packet loss | ✅ done, tested (20 % loss in CI) |
 | **Client scripts** (Lua 5.4, sandboxed) run on every client, use downloaded files (`LoadResourceFile`) | ✅ done, tested (desktop + CI), built into the PS5 payload |
-| **Accounts** on both server kinds: log in / create once before joining, fixed account ids for save games, password never sent | ✅ done, tested (CI); account screen in the menu logic, PS5: `account.txt` until the menu is drawn in game |
+| **Accounts** on both server kinds: log in / create once before joining, fixed account ids for save games, password never sent | ✅ done, tested (CI); the PS5 launcher handles account prompts; `account.txt` is only for direct payload use |
 | **Encryption**: everything after joining (X25519 + ChaCha20-Poly1305), server key remembered like SSH, warning if it changes | ✅ done, tested (CI checks that passwords and chat are unreadable on the wire) |
 | **More sync**: weapon, health, armour, aiming/shooting/crouching/dead, vehicle lights/siren/condition, view distance for many players, script functions and events for all of it | ✅ server, protocol, client core and scripts done, tested; PS5: jumping (from movement) only – the game addresses of the rest are still unknown |
 | **Admins, bans, whitelist**: `/login`, `kick`/`ban`/`unban`/`bans`/`whitelist` in chat and console, kept on disk | ✅ done, tested (CI) |
 | Scripting: `exports`, KVP store, hot reload, client commands, `BanPlayer`, `ExecuteCommand` | ✅ done, tested |
 | Install on Ubuntu (systemd) – one script per server kind, Docker | ✅ |
-| Client core (C): connect, player sync, server list with logo, Online Mode menu logic (with chat), movement logic, downloads | ✅ done, tested |
+| Client core (C): connect, player sync, server list, shared menu logic (with chat), movement logic, downloads | ✅ done, tested |
 | Desktop simulator (test client without the game) | ✅ |
-| PS5 payload: network, config, autoconnect, log file | ✅ tested on the console |
+| PS5 payload: network, config, optional autoconnect, log file | ✅ tested on the console |
+| PS5 launcher app: add/select servers, log in, prepare downloads, start GTA VI into the selected server | ✅ implemented; see [launcher guide](client/platforms/ps5-launcher/README.md) |
 | PS5: read the local player (position, facing) | ✅ |
 | PS5: show other players as characters (Jason for now) | ✅ seen on the console |
 | PS5: characters walk and run with the game's own animation | ✅ tested on the console |
@@ -46,7 +47,7 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | PS5: survives a game restart (finds the new game, makes the characters again) | ✅ tested on the console |
 | PS5: vehicles (see others drive, ride along, they ride with you) | ✅ tested on the console (creating a vehicle can still fail now and then, see research notes) |
 | PS5: teleport, vehicles and character models from scripts, chat (log + `chat.txt`), file cache | ✅ written, not yet tested on the console |
-| PS5: **Online Mode** entry in the main menu, chat box, notifications on screen | 🔜 planned (until then: `autoconnect.txt`, log) |
+| PS5: native **Online Mode** entry inside GTA VI, chat box, notifications on screen | 🔜 planned; not needed to join through the NextGenM launcher |
 | PS5: new 3D models/textures in the game | 🔜 research needed (see [docs/SCRIPTING.md](docs/SCRIPTING.md#what-the-console-can-do-with-downloaded-files--honestly)) |
 | Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
@@ -54,13 +55,12 @@ What works in game today: join a server, see the other players walk, run and dri
 
 ## Try it on a PS5
 
-1. Run a server (below) and note its address.
-2. On the console, put the address into `/data/nextgenm/autoconnect.txt` (for example over FTP), e.g. `192.168.1.10:27450`. Optional: your name in `/data/nextgenm/name.txt`.
-3. Start GTA VI, load into the world, then send `nextgenm.elf` (from the CI artifacts) to your ELF loader (port 9021).
-4. Account: put your account name (line 1) and a password (line 2) into `/data/nextgenm/account.txt` – the payload logs in, or creates the account the first time, and remembers it (`accounts.txt`). (In game this will be the account screen of the Online Mode menu.)
-5. The payload logs to `/data/nextgenm/client.log` (chat lines too). To chat or send a `/command`, put a line into `/data/nextgenm/chat.txt`.
+1. Install a server (below) and note its address, or choose one from the official server list.
+2. Install and open the **NextGenM** app from the PS5 home screen (setup and requirements: [launcher guide](client/platforms/ps5-launcher/README.md)).
+3. Choose **+ Add server** and enter its IP/domain and optional port, or select a listed server. Log in or create an account if prompted; you can continue without a central account, though a server may require its own account.
+4. The launcher connects and downloads any required files, then starts GTA VI. The game joins the selected server; starting GTA VI normally from the home screen still starts single player.
 
-Details: [client/platforms/ps5/README.md](client/platforms/ps5/README.md).
+The payload's `autoconnect.txt`, `account.txt` and `chat.txt` remain available for direct/manual payload testing, but are not needed for the launcher flow. Details: [PS5 payload guide](client/platforms/ps5/README.md).
 
 ## Install a server (Ubuntu / Debian)
 
@@ -108,14 +108,11 @@ cargo build --release -p ngm-server
 ./target/release/ngm-server --config server.toml                  # console: type help
 ```
 
-## In game (target flow)
+## Launcher and in-game menus
 
-1. Main menu → **Online Mode**
-2. **+ Add server** → enter an IP or domain (`203.0.113.5`, `play.example.com:27450`, `[2001:db8::1]:27450`)
-3. The list shows each server's logo, name, kind (Standard/Modded), description, players, ping and downloads → pick one → join (a modded server's files are downloaded first)
-4. Pause menu → **Online Mode**: player count, ping, **Chat**, **Leave server**
+On PS5, add or select the server in the **NextGenM** home-screen app before GTA VI starts. The launcher prepares the connection and downloads server files, then starts GTA VI already joined. A native **Online Mode** entry in GTA VI's main or pause menu, with in-game chat and notices, is not implemented yet and is not required for this launcher flow.
 
-The menu logic is done (`client/core/src/ngm_menu.c`) and can be tried without a console:
+The shared menu logic is implemented in `client/core/src/ngm_menu.c` and can be tried without a console:
 
 ```sh
 cmake -S client -B client/build && cmake --build client/build
