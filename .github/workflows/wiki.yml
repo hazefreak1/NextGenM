@@ -1,0 +1,49 @@
+name: Synchronize GitHub Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/wiki/**"
+      - ".github/workflows/wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Synchronize wiki pages
+        env:
+          WIKI_TOKEN: ${{ secrets.WIKI_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$WIKI_TOKEN" ]; then
+            echo "Set the repository Actions secret WIKI_TOKEN to a token with wiki write access." >&2
+            exit 1
+          fi
+
+          rm -rf /tmp/nextgenm-wiki
+          if ! git clone "https://x-access-token:${WIKI_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" /tmp/nextgenm-wiki; then
+            echo "The wiki repository has not been initialized yet." >&2
+            echo "Create the first page from the GitHub Wiki UI, then rerun this workflow." >&2
+            exit 1
+          fi
+
+          rsync -a --delete --exclude '.git' --exclude 'README.md' docs/wiki/ /tmp/nextgenm-wiki/
+
+          cd /tmp/nextgenm-wiki
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki already current"
+            exit 0
+          fi
+          git commit -m "Sync NextGenM documentation wiki"
+          git push origin HEAD
