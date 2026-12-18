@@ -4,6 +4,10 @@ Thank you for helping improve NextGenM. Bug fixes, tests, documentation,
 platform ports, protocol work, server features, and PS5 development are all
 welcome.
 
+Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). For security issues,
+use the private reporting process in [SECURITY.md](SECURITY.md), not a public
+issue.
+
 Please keep in mind that NextGenM is an unofficial fan project. Do not add
 game files, extracted game assets, copyrighted source, secrets, keys, or
 instructions for obtaining GTA VI illegally. Use legally obtained game copies

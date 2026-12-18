@@ -1,38 +1,29 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: Report a reproducible problem with NextGenM
 title: ''
 labels: ''
 assignees: ''
-
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+**Describe the problem**
+What happened? Include the component (server, central service, client core,
+desktop simulator, PS5 payload, or launcher) and the release or commit if known.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+**Steps to reproduce**
+1. ...
+2. ...
+3. ...
 
 **Expected behavior**
-A clear and concise description of what you expected to happen.
+What did you expect to happen, and what happened instead?
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Environment**
+- Platform and OS:
+- Game build (if relevant):
+- Server mode (standard or modded, if relevant):
 
-**Desktop (please complete the following information):**
- - OS: [e.g. iOS]
- - Browser [e.g. chrome, safari]
- - Version [e.g. 22]
-
-**Smartphone (please complete the following information):**
- - Device: [e.g. iPhone6]
- - OS: [e.g. iOS8.1]
- - Browser [e.g. stock browser, safari]
- - Version [e.g. 22]
-
-**Additional context**
-Add any other context about the problem here.
+**Logs or screenshots**
+Add relevant output or images if useful. Remove passwords, tokens, server keys,
+and personal information before posting. For security issues, follow
+[SECURITY.md](../../SECURITY.md) instead of opening a public issue.

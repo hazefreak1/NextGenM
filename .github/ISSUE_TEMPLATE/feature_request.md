@@ -7,14 +7,16 @@ assignees: ''
 
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+**What problem would this solve?**
+Describe the use case or limitation. If this is not tied to a problem, explain
+who would benefit and how.
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+**What would you like to happen?**
+Describe the behavior or outcome you have in mind.
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+**Alternatives considered**
+Are there other approaches or workarounds you have considered?
 
 **Additional context**
-Add any other context or screenshots about the feature request here.
+Include the relevant component, platform, examples, or screenshots. See
+[CONTRIBUTING.md](../../CONTRIBUTING.md) for project scope and conventions.
