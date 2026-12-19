@@ -42,6 +42,9 @@ static uintptr_t g_field;
 static int g_field_ready;
 static int g_last_visible;
 static uint32_t g_last_revision;
+static uint32_t g_last_rendered_revision = UINT32_MAX;
+static uint32_t g_last_revision_frame;
+static volatile uint32_t g_payload_active;
 static uint32_t g_hud_retry_frame;
 
 static int contains_text(const char *haystack, const char *needle) {
@@ -126,7 +129,7 @@ static void ensure_field(uintptr_t hud, uintptr_t movie) {
     g_last_visible = 0;
     g_field = 0;
     g_field_ready = 0;
-    g_last_revision = UINT32_MAX;
+    g_last_rendered_revision = UINT32_MAX;
 
     UiValue root, field;
     value_init(&root, 0, 0);
@@ -305,19 +308,22 @@ int pad_hook(int handle, uint32_t *pad) {
     __atomic_add_fetch(&b->pad_seq, 1, __ATOMIC_RELEASE);
 
     int combo = (buttons & 0x8002u) == 0x8002u;
-    if (combo && !g_prev_combo) {
-        __atomic_add_fetch(&b->toggle_seq, 1, __ATOMIC_RELEASE);
-        uint32_t open = __atomic_load_n(&b->menu_open, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&b->menu_open, open ? 0u : 1u, __ATOMIC_RELEASE);
+    uint32_t active = __atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE);
+    if (active) {
+        if (combo && !g_prev_combo) {
+            __atomic_add_fetch(&b->toggle_seq, 1, __ATOMIC_RELEASE);
+            uint32_t open = __atomic_load_n(&b->menu_open, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&b->menu_open, open ? 0u : 1u, __ATOMIC_RELEASE);
+        }
+
+        /* Keep the menu's controls from also activating the game. The raw
+           word has already been published to the payload for navigation. */
+        *pad &= ~0x8002u;
+        if (__atomic_load_n(&b->menu_open, __ATOMIC_ACQUIRE))
+            *pad &= ~(0x0010u | 0x0020u | 0x0040u | 0x0080u | 0x1000u |
+                      0x2000u | 0x4000u | 0x8000u);
     }
     g_prev_combo = combo;
-
-    /* Keep the menu's controls from also activating the game. The raw word
-       has already been published to the payload for menu navigation. */
-    *pad &= ~0x8002u;
-    if (__atomic_load_n(&b->menu_open, __ATOMIC_ACQUIRE))
-        *pad &= ~(0x0010u | 0x0020u | 0x0040u | 0x0080u | 0x1000u |
-                  0x2000u | 0x4000u | 0x8000u);
     return result;
 }
 
@@ -328,6 +334,23 @@ void script_hook(void) {
     if (g_script_frame == frame) return;
     g_script_frame = frame;
 
+    uint32_t revision = __atomic_load_n(&b->view_revision, __ATOMIC_ACQUIRE);
+    if (revision != g_last_revision) {
+        g_last_revision = revision;
+        g_last_revision_frame = frame;
+        __atomic_store_n(&g_payload_active, 1, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE) &&
+               (uint32_t)(frame - g_last_revision_frame) > 180) {
+        /* If the payload is unloaded or crashes, do not leave the menu open
+           or keep swallowing the player's controls indefinitely. */
+        __atomic_store_n(&g_payload_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&b->menu_open, 0, __ATOMIC_RELEASE);
+        if (g_field_ready && g_last_visible)
+            set_value((void *)g_movie, g_field, "visible", 2, 0);
+        g_last_visible = 0;
+        return;
+    }
+
     if (!__atomic_load_n(&b->view_visible, __ATOMIC_ACQUIRE)) {
         if (g_field_ready && g_last_visible) {
             set_value((void *)g_movie, g_field, "visible", 2, 0);
@@ -335,6 +358,7 @@ void script_hook(void) {
         }
         return;
     }
+    if (!__atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE)) return;
 
     if ((!g_hud && (g_hud_retry_frame == 0 || (uint32_t)(frame - g_hud_retry_frame) >= 60)) ||
         (g_hud && (uint32_t)(frame - g_hud_retry_frame) >= 60)) {
@@ -346,6 +370,7 @@ void script_hook(void) {
             g_field = 0;
             g_field_ready = 0;
             g_last_visible = 0;
+            g_last_rendered_revision = UINT32_MAX;
         }
     }
     if (!g_hud) return;
@@ -360,10 +385,9 @@ void script_hook(void) {
         set_value((void *)g_movie, g_field, "visible", 2, 1);
         g_last_visible = 1;
     }
-    uint32_t revision = __atomic_load_n(&b->view_revision, __ATOMIC_ACQUIRE);
-    if (revision != g_last_revision) {
+    if (revision != g_last_rendered_revision) {
         render_view(b);
-        g_last_revision = revision;
+        g_last_rendered_revision = revision;
     }
 }
 
