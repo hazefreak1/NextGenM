@@ -17,7 +17,8 @@ Supported game build: **PPSA38500 01.002.001**. Any other build is detected (ver
 | Game restart while running: found again, characters made again | tested on the console |
 | Vehicles: see others drive, ride along | tested on the console |
 | Server features (v2.0): teleport, vehicle for the player, character model from scripts, chat in the log, resource files in the cache, **client Lua scripts** (output in `client.log`) | written against the proven functions, **not yet tested on the console** |
-| Native **Online Mode** entry inside GTA VI, chat box, on-screen notifications | planned; the separate NextGenM launcher already provides server selection and joining |
+| In-game overlay menu (L3 + Square), controller navigation and virtual keyboard | implemented in the payload and CI-built; not yet tested on the console |
+| Native **Online Mode** entry in GTA VI's main/pause menu, on-screen notifications | still planned; the separate NextGenM launcher remains the main entry point |
 
 ## How it works
 
@@ -27,11 +28,13 @@ Supported game build: **PPSA38500 01.002.001**. Any other build is detected (ver
   - calls script natives directly (`TASK_GO_STRAIGHT_TO_COORD`, `TASK_ACHIEVE_HEADING`, `SET_ENTITY_COORDS_NO_OFFSET`, ...). Every native handler is checked at run time against its native id before it is used,
   - deletes characters with the game's own entity removal.
 - `client/core/src/ngm_loco.c` decides each update whether a character gets a new walk order (aimed 0.25 s ahead, pace blended from the player's speed), a turn, or a direct placement (more than 6 m off, or stuck for 2 s).
-- Every game address is in `gta6_offsets.h`, for one game build. Evidence for each one: [docs/research/PPSA38500.md](../../../docs/research/PPSA38500.md).
+- `ngm_menu_loader.c` embeds a small position-independent UI module, allocates its image and bridge in the game heap, validates the controller callback and script-thread call site, then publishes menu snapshots to the game. The existing `ngm_menu` core handles navigation and text submission; the in-game keyboard is controller-operated.
+- The overlay opens/closes with **L3 + Square**. It is not a native pause-menu item.
+- Every game address is for one supported game build. Evidence for the offsets: [docs/research/PPSA38500.md](../../../docs/research/PPSA38500.md).
 
 ## Build
 
-CI builds the payload (artifact `ps5-payloads`). Locally you need the [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) (Linux):
+CI builds the payload (artifact `ps5-payloads`). Locally you need the [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk), plus host `clang-18`, `lld-18` and `readelf` to build and validate the embedded menu module (Linux):
 
 ```sh
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
@@ -60,7 +63,7 @@ In `/data/nextgenm/`:
 
 ## Still missing
 
-The launcher is the current PS5 entry point: add/select a server there, and it starts GTA VI after joining and preparing files. A separate native **Online Mode** menu inside the game's main/pause menus, plus in-game chat and notices, is not implemented; it is not required for joining through the launcher.
+The launcher remains the primary PS5 entry point: add/select a server there, and it starts GTA VI after joining and preparing files. The L3 + Square in-game overlay and controller keyboard are now implemented in source and included in the CI-built payload, but still need testing on a real console. A separate native **Online Mode** item inside the game's main/pause menus and on-screen notifications are not implemented; they are not required for joining through the launcher.
 
 Other work:
 
