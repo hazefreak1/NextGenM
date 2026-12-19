@@ -14,6 +14,7 @@ typedef struct ngm_menu_bridge {
     uint64_t magic;
     uint64_t image_base;
     uint64_t image_size;
+    uint64_t module_fingerprint;
     uint64_t trampoline;
     uint64_t original_pad;
     uint64_t script_call_address;
