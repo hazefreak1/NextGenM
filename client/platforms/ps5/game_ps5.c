@@ -371,6 +371,8 @@ static void peds_process_changed(void) {
     g_peds_start_time_us = g_game.process_start_us;
     g_natives_ok = 0;
     g_vehicles_ok = 0;
+    g_leftovers_pid = -1;
+    g_entities_dirty = 0;
     memset(&g_local, 0, sizeof(g_local));
     g_local.pid = -1;
 }
