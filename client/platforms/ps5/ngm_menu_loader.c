@@ -455,6 +455,7 @@ void ps5_menu_process_reset(void) {
     g_last_pad_seq = 0;
     g_last_toggle_seq = 0;
     g_heartbeat_seq = 0;
+    g_last_heartbeat_ms = 0;
     g_prev_buttons = 0;
     g_repeat_at = 0;
     g_text_active = 0;
