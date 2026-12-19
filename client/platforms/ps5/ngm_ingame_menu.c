@@ -41,7 +41,6 @@ static uintptr_t g_movie;
 static uintptr_t g_field;
 static int g_field_ready;
 static int g_last_visible;
-static uint32_t g_last_revision;
 static uint32_t g_last_rendered_revision = UINT32_MAX;
 static uint32_t g_last_heartbeat_seq;
 static volatile uint32_t g_last_heartbeat_frame;
@@ -303,7 +302,7 @@ int pad_hook(int handle, uint32_t *pad) {
     }
     if (handle != g_first_handle) return result;
 
-    __atomic_add_fetch(&g_frame, 1, __ATOMIC_RELEASE);
+    uint32_t frame = __atomic_add_fetch(&g_frame, 1, __ATOMIC_RELEASE);
     uint32_t buttons = *pad;
     __atomic_store_n(&b->pad_buttons, buttons, __ATOMIC_RELEASE);
     __atomic_add_fetch(&b->pad_seq, 1, __ATOMIC_RELEASE);
@@ -357,6 +356,8 @@ void script_hook(void) {
         g_last_visible = 0;
         return;
     }
+
+    uint32_t revision = __atomic_load_n(&b->view_revision, __ATOMIC_ACQUIRE);
 
     if (!__atomic_load_n(&b->view_visible, __ATOMIC_ACQUIRE)) {
         if (g_field_ready && g_last_visible) {
