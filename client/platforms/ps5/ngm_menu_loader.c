@@ -26,6 +26,7 @@
 extern const uint8_t ngm_menu_elf_start[];
 extern const uint8_t ngm_menu_elf_end[];
 
+#ifdef NGM_PS5
 static int g_menu_pid = -1;
 static uint64_t g_bridge_addr;
 static uint64_t g_last_pad_seq;
@@ -42,6 +43,7 @@ static int g_kb_col;
 static int g_kb_shift;
 static uint64_t g_retry_after_ms;
 static int g_install_failed_pid = -1;
+#endif
 
 #ifdef NGM_PS5
 typedef struct menu_symbols {
