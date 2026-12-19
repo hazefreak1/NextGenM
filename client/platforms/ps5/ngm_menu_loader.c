@@ -19,6 +19,7 @@
 #define GAME_NATIVE_LOCK UINT64_C(0x00401050)
 #define MENU_PAGE_SIZE 0x4000u
 #define MENU_BRIDGE_SLOT_OFFSET 0x1F0u
+#define MENU_READ_PROT 1
 #define MENU_EXEC_PROT 4
 #define MENU_RWX_PROT 7
 #define MENU_RW_PROT 3
@@ -109,6 +110,24 @@ static int protect_image_segments(int pid, const uint8_t *elf, size_t elf_size,
             return -1;
     }
     return 0;
+}
+
+/* The controller callback slot is in the game's read-only constants
+ * mapping (page 0x0A7E8000). Temporarily make only that page writable. */
+static int write_readonly_data(int pid, uint64_t address, const void *data, size_t size) {
+    uint64_t page = address & ~(uint64_t)(MENU_PAGE_SIZE - 1);
+    uint8_t verify[128];
+    int write_rc, restore_rc;
+    if (!data || !size || size > sizeof(verify) ||
+        ((address + size - 1) & ~(uint64_t)(MENU_PAGE_SIZE - 1)) != page)
+        return -1;
+    if (kernel_mprotect(pid, (intptr_t)page, MENU_PAGE_SIZE, MENU_RW_PROT) != 0) return -1;
+    write_rc = remote_write(pid, address, data, size);
+    if (write_rc == 0 &&
+        (remote_read(pid, address, verify, size) != 0 || memcmp(verify, data, size) != 0))
+        write_rc = -1;
+    restore_rc = kernel_mprotect(pid, (intptr_t)page, MENU_PAGE_SIZE, MENU_READ_PROT);
+    return write_rc == 0 && restore_rc == 0 ? 0 : -1;
 }
 
 static int symbol_find(const uint8_t *elf, size_t elf_size, const Elf64_Ehdr *eh,
@@ -365,7 +384,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerp
 
     installed_pad = image + sym.pad_hook;
     pad_patched = 1;
-    if (remote_write(pid, GAME_PAD_CALLBACK_SLOT, &installed_pad, sizeof(installed_pad)) != 0)
+    if (write_readonly_data(pid, GAME_PAD_CALLBACK_SLOT, &installed_pad, sizeof(installed_pad)) != 0)
         goto rollback;
     script_patched = 1;
     if (write_code(pid, call_address + 1, &new_rel, sizeof(new_rel)) != 0)
@@ -391,7 +410,7 @@ rollback:
         (void)remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &zero, sizeof(zero));
     }
     if (script_patched) (void)write_code(pid, call_address + 1, &original_rel, sizeof(original_rel));
-    if (pad_patched) (void)remote_write(pid, GAME_PAD_CALLBACK_SLOT, &original_pad, sizeof(original_pad));
+    if (pad_patched) (void)write_readonly_data(pid, GAME_PAD_CALLBACK_SLOT, &original_pad, sizeof(original_pad));
     if (trampoline_written) (void)write_code(pid, trampoline, trampoline_old, sizeof(trampoline_old));
     {
         uint64_t zero = 0;
