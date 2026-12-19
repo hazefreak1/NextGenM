@@ -106,6 +106,11 @@ int gta6_veh_engine(int pid, const gta6_offsets *o, const gta6_ref *veh);
    with the front wheels at steer (-1..1, + = left [hypothesis]). */
 int gta6_veh_wheels(int pid, const gta6_offsets *o, const gta6_ref *veh, float speed, float steer);
 
+/* Allocate/free memory in the GTA VI process using its checked game allocator.
+ * Alignment must be a power of two; allocations used for mprotect need 16 KiB. */
+int gta6_game_alloc(int pid, const gta6_offsets *o, uint64_t size, uint64_t alignment, uint64_t *out);
+int gta6_game_free(int pid, const gta6_offsets *o, uint64_t address);
+
 /* Model key of an entity (ped or vehicle), 0 when unreadable. */
 uint64_t gta6_entity_model(int pid, uint64_t ent);
 
