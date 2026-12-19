@@ -283,7 +283,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     for (size_t i = 0; i < sizeof(trampoline_old); ++i) {
         if (trampoline_old[i]) {
             printf("[NextGenM] in-game menu: adjacent trampoline cave is occupied\n");
-            return NGM_ERR_STATE;
+            return NGM_ERR_VERSION;
         }
     }
     script_target = trampoline;
