@@ -44,11 +44,6 @@ static int g_last_visible;
 static uint32_t g_last_revision;
 static uint32_t g_hud_retry_frame;
 
-static void bytes_zero(void *dst, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    for (size_t i = 0; i < n; ++i) d[i] = 0;
-}
-
 static int contains_text(const char *haystack, const char *needle) {
     if (!haystack || !needle || !*needle) return 0;
     for (const char *p = haystack; *p; ++p) {
