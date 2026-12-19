@@ -41,6 +41,7 @@ static char g_text[NGM_MENU_BRIDGE_TEXT_LEN];
 static ngm_menu_bridge g_last_published;
 static int g_have_published;
 _Static_assert(NGM_MENU_MAX_LINES == NGM_MENU_BRIDGE_MAX_LINES, "menu bridge line count mismatch");
+_Static_assert(sizeof(ngm_menu_bridge) <= MENU_PAGE_SIZE, "menu bridge exceeds its allocation page");
 static int g_kb_row = 1;
 static int g_kb_col;
 static int g_kb_shift;
