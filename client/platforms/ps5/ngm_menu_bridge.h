@@ -4,10 +4,10 @@
 #define NGM_MENU_BRIDGE_H
 
 #include <stdint.h>
-#include "ngm_menu.h"
 
 #define NGM_MENU_BRIDGE_MAGIC UINT64_C(0x3149554d4d474e) /* "NGMMUI1" */
-#define NGM_MENU_BRIDGE_LINE_LEN NGM_MENU_LINE_LEN
+#define NGM_MENU_BRIDGE_MAX_LINES 68
+#define NGM_MENU_BRIDGE_LINE_LEN 128
 #define NGM_MENU_BRIDGE_TEXT_LEN 201
 
 typedef struct ngm_menu_bridge {
@@ -37,7 +37,7 @@ typedef struct ngm_menu_bridge {
     uint32_t reserved_00;
 
     char title[128];
-    char lines[NGM_MENU_MAX_LINES][NGM_MENU_BRIDGE_LINE_LEN];
+    char lines[NGM_MENU_BRIDGE_MAX_LINES][NGM_MENU_BRIDGE_LINE_LEN];
     char status[256];
     char detail[256];
     char text_prompt[128];
