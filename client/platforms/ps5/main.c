@@ -1,7 +1,9 @@
 /* NextGenM PS5 payload entry point.
  *
- * Runs the network side of NextGenM on its own thread. The launcher can start
- * it before the game; direct payload use can also load it while the game runs.
+ * Runs the network client, IPC, menu and PS5 game polling on one payload loop.
+ * This keeps the non-thread-safe client core and the game mailbox serialized.
+ * The launcher can start it before the game; direct payload use can also load
+ * it while the game runs.
  *
  * For direct/manual testing without the launcher, put a server address into
  * /data/nextgenm/autoconnect.txt; the payload joins it on start (you appear
