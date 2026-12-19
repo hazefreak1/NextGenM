@@ -233,7 +233,39 @@ static void render_view(volatile ngm_menu_bridge *b) {
         }
         append_text(g_html, sizeof(g_html), &used, "_</font><br/>");
         append_text(g_html, sizeof(g_html), &used,
-            "<font color='#91A4BE' size='18'>D-pad: move  Cross: select  Square: delete  Circle: cancel</font><br/>");
+            "<font color='#91A4BE' size='18'>D-pad: move  Cross: select  Square: delete  Circle: cancel</font><br/><br/>");
+        static const char *const keys[2][4] = {
+            {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.:_"},
+            {"!@#$%&*()/", "QWERTYUIOP", "ASDFGHJKL+", "ZXCVBNM,;?"}
+        };
+        static const char *const actions[4] = {"Shift", "Space", "Delete", "Done"};
+        int row = b->keyboard_row;
+        int col = b->keyboard_col;
+        if (row < 0) row = 0;
+        if (row > 4) row = 4;
+        int cols = row < 4 ? 10 : 4;
+        if (col < 0) col = 0;
+        if (col >= cols) col = cols - 1;
+        append_text(g_html, sizeof(g_html), &used,
+            "<font face='Arial' size='22' color='#DDE7F5'>");
+        for (int r = 0; r < 5; ++r) {
+            int n = r < 4 ? 10 : 4;
+            for (int c = 0; c < n; ++c) {
+                if (r == row && c == col)
+                    append_text(g_html, sizeof(g_html), &used, "<font color='#64D8FF'><b>[ ");
+                else
+                    append_text(g_html, sizeof(g_html), &used, "<font color='#DDE7F5'>  ");
+                if (r < 4) {
+                    char key[2] = {keys[b->keyboard_shift ? 1 : 0][r][c], 0};
+                    append_text(g_html, sizeof(g_html), &used, key);
+                } else {
+                    append_text(g_html, sizeof(g_html), &used, actions[c]);
+                }
+                append_text(g_html, sizeof(g_html), &used,
+                    (r == row && c == col) ? " ]</b></font>  " : "</font>  ");
+            }
+            append_text(g_html, sizeof(g_html), &used, "<br/>");
+        }
     } else {
         append_text(g_html, sizeof(g_html), &used,
             "<br/><font color='#91A4BE' size='18'>D-pad: move  Cross: select  Circle: back  Square: remove  Triangle: refresh</font><br/>");
