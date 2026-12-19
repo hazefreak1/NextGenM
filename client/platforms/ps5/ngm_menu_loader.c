@@ -32,6 +32,7 @@ static int g_menu_pid = -1;
 static uint64_t g_bridge_addr;
 static uint64_t g_last_pad_seq;
 static uint64_t g_last_toggle_seq;
+static uint32_t g_heartbeat_seq;
 static uint32_t g_prev_buttons;
 static uint64_t g_repeat_at;
 static int g_text_active;
@@ -296,6 +297,7 @@ static int install_existing(int pid, const gta6_offsets *off, const menu_symbols
     g_bridge_addr = bridge_addr;
     g_last_pad_seq = b.pad_seq;
     g_last_toggle_seq = b.toggle_seq;
+    g_heartbeat_seq = b.heartbeat_seq;
     g_prev_buttons = b.pad_buttons;
     return 0;
 }
@@ -419,6 +421,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerp
     g_bridge_addr = bridge_addr;
     g_last_pad_seq = 0;
     g_last_toggle_seq = 0;
+    g_heartbeat_seq = 0;
     g_prev_buttons = 0;
     g_text_active = 0;
     g_retry_after_ms = 0;
@@ -660,6 +663,11 @@ void ps5_menu_poll(int pid, const gta6_offsets *off, ngm_menu *menu, uint64_t no
         }
         return;
     }
+
+    ++g_heartbeat_seq;
+    if (remote_write(pid, g_bridge_addr + offsetof(ngm_menu_bridge, heartbeat_seq),
+                     &g_heartbeat_seq, sizeof(g_heartbeat_seq)) != 0)
+        return;
 
     uint32_t pad_seq = 0, buttons = 0, toggle_seq = 0;
     if (remote_read(pid, g_bridge_addr + offsetof(ngm_menu_bridge, pad_seq), &pad_seq, sizeof(pad_seq)) != 0 ||
