@@ -19,7 +19,14 @@ endif
 
 ELF := nextgenm.elf
 CORE := ../../core
-SRCS := main.c game_ps5.c gta6_ped.c \
+MENU_ELF := ngm_ingame_menu.elf
+MENU_OBJ := ngm_ingame_menu.o
+MENU_CC ?= clang-18
+MENU_LD ?= ld.lld-18
+MENU_CFLAGS := -target x86_64-pc-freebsd12-elf -std=c99 -O2 -Wall -Wextra -Werror \
+               -ffreestanding -fPIC -fno-builtin -fno-stack-protector -mno-red-zone \
+               -fno-unwind-tables -fno-asynchronous-unwind-tables
+SRCS := main.c game_ps5.c gta6_ped.c ngm_menu_loader.c menu_blob.S \
         $(CORE)/src/ngm_protocol.c $(CORE)/src/ngm_net.c $(CORE)/src/ngm_client.c \
         $(CORE)/src/ngm_serverlist.c $(CORE)/src/ngm_menu.c $(CORE)/src/ngm_loco.c \
         $(CORE)/src/ngm_drive.c $(CORE)/src/ngm_sha256.c $(CORE)/src/ngm_value.c $(CORE)/src/ngm_script.c $(CORE)/src/ngm_crypto.c $(CORE)/src/ngm_ipc.c
@@ -33,15 +40,21 @@ LDLIBS := -lSceSystemService -lSceUserService
 
 all: $(ELF)
 
+$(MENU_OBJ): ngm_ingame_menu.c ngm_menu_bridge.h
+	$(MENU_CC) $(MENU_CFLAGS) -c -o $@ $<
+
+$(MENU_ELF): $(MENU_OBJ)
+	$(MENU_LD) -shared -Bsymbolic --no-undefined -z max-page-size=0x4000 -e ngm_menu_module_entry -o $@ $<
+
 lua/%.o: ../../vendor/lua/%.c
 	@mkdir -p lua
 	$(CC) $(LUA_CFLAGS) -c -o $@ $<
 
-$(ELF): $(SRCS) $(LUA_OBJS)
+$(ELF): $(SRCS) $(LUA_OBJS) $(MENU_ELF)
 	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LUA_OBJS) $(LDLIBS)
 
 clean:
-	rm -f $(ELF)
+	rm -f $(ELF) $(MENU_ELF) $(MENU_OBJ)
 	rm -rf lua
 
 test: $(ELF)
