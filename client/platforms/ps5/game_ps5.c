@@ -292,6 +292,7 @@ void ps5_game_set_player_id(uint16_t id) { g_my_id = id; }
 
 static remote_ped g_peds[MAX_PEDS];
 static int g_peds_pid = -1;
+static uint64_t g_peds_start_time_us;
 static uint64_t g_models[MAX_PEDS]; /* model chosen by the server, by id (for re-creating after a restart) */
 
 /* What we created, on disk: when this payload is replaced while the game keeps
