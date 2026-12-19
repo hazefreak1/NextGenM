@@ -28,6 +28,7 @@
 #define MB_FLAG_IDLE 0u
 #define MB_FLAG_DONE 2u
 #define MB_FLAG_SCRIPT 5u
+#define MB_FLAG_RUNNING 3u /* claimed by the game thread; never reclaim on timeout */
 #define MB_ARGS 0x40
 #define MB_RET 0xC0
 #define MB_SCRATCH 0x90 /* model request handle; args stay below it */
@@ -121,6 +122,8 @@ static void rot_rows(uint8_t *rows, const uint8_t *old, float heading) {
 
 #ifdef NGM_PS5
 
+static int g_hook_pid = -1;
+
 static uint64_t ms_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -145,13 +148,22 @@ static int wr_verified(int pid, uint64_t a, const void *b, size_t n) {
 /* Writes into the execute-only code mapping: one 16 KiB page made writable,
  * written, verified and set back to execute-only. */
 static int wr_code(int pid, uint64_t a, const void *b, size_t n) {
-    uint64_t page = a & ~0x3FFFull;
-    int rc;
-    if (((a + n - 1) & ~0x3FFFull) != page) return -1;
-    if (kernel_mprotect(pid, (intptr_t)page, 0x4000, 7) != 0) return -1;
-    rc = wr_verified(pid, a, b, n);
-    kernel_mprotect(pid, (intptr_t)page, 0x4000, CODE_PROT);
-    return rc;
+    uint64_t page;
+    int write_rc, protect_rc;
+    if (!b || !n || n > 320 || a > UINT64_MAX - (uint64_t)(n - 1))
+        return set_err("code write: invalid range"), -1;
+    page = a & ~0x3FFFull;
+    if (((a + (uint64_t)n - 1) & ~0x3FFFull) != page)
+        return set_err("code write crosses a 16 KiB page"), -1;
+    if (kernel_mprotect(pid, (intptr_t)page, 0x4000, 7) != 0)
+        return set_err("code page: could not enable writes"), -1;
+    write_rc = wr_verified(pid, a, b, n);
+    protect_rc = kernel_mprotect(pid, (intptr_t)page, 0x4000, CODE_PROT);
+    if (protect_rc != 0)
+        return set_err(write_rc == 0 ? "code page protection restore failed" :
+                                      "code write failed and protection restore failed"), -1;
+    if (write_rc != 0) return set_err("code write verification failed"), -1;
+    return 0;
 }
 
 static int all_zero_or(const uint8_t *cur, const uint8_t *want, size_t n) {
@@ -186,32 +198,71 @@ static void build_cave(uint8_t *c, const gta6_offsets *o) {
 
 /* Installs hook, call stub and adapter once per game process. */
 static int ensure_hook(int pid, const gta6_offsets *o) {
-    static int hooked_pid = -1;
-    uint8_t site[6], jmp[5], cave[91], cur[244];
-    int32_t rel = (int32_t)(o->ped.script_cave - (o->ped.script_site + 5));
+    uint8_t site[6], jmp[5], cave[91];
+    uint8_t old_cave[91], old_thunk[55], old_adapter[244], old_mailbox[4];
+    uint8_t cur[244];
+    int64_t rel64 = (int64_t)o->ped.script_cave - (int64_t)(o->ped.script_site + 5);
+    int32_t rel;
     uint32_t idle = MB_FLAG_IDLE;
-    if (hooked_pid == pid) return 0;
+    int mailbox_attempted = 0, cave_attempted = 0, thunk_attempted = 0;
+    int adapter_attempted = 0, site_attempted = 0, rollback_ok = 1;
+
+    if (g_hook_pid == pid) return 0;
+    if (rel64 < INT32_MIN || rel64 > INT32_MAX)
+        return set_err("hook: code cave is outside rel32 reach"), -1;
+    rel = (int32_t)rel64;
     jmp[0] = 0xE9;
     memcpy(jmp + 1, &rel, 4);
     build_cave(cave, o);
-    if (rd(pid, o->ped.script_site, site, 6) != 0) return set_err("hook: site not readable"), -1;
-    if (memcmp(site, jmp, 5) == 0) {
-        if (rd(pid, o->ped.script_cave, cur, 91) != 0 || memcmp(cur, cave, 91) != 0)
-            return set_err("hook: foreign code in the cave"), -1;
-        hooked_pid = pid;
+
+    if (rd(pid, o->ped.script_site, site, sizeof(site)) != 0)
+        return set_err("hook: site not readable"), -1;
+    if (memcmp(site, jmp, sizeof(jmp)) == 0) {
+        if (rd(pid, o->ped.script_cave, cur, sizeof(cave)) != 0 || memcmp(cur, cave, sizeof(cave)) != 0 ||
+            rd(pid, o->ped.thunk, cur, sizeof(THUNK_CODE)) != 0 ||
+            memcmp(cur, THUNK_CODE, sizeof(THUNK_CODE)) != 0 ||
+            rd(pid, o->ped.adapter, cur, sizeof(ADAPTER_CODE)) != 0 ||
+            memcmp(cur, ADAPTER_CODE, sizeof(ADAPTER_CODE)) != 0)
+            return set_err("hook: installed site has an incomplete or foreign trampoline"), -1;
+        g_hook_pid = pid;
         return 0;
     }
-    if (memcmp(site, SITE_ORIG, 6) != 0) return set_err("hook: unexpected bytes (another patch?)"), -1;
-    if (rd(pid, o->ped.script_cave, cur, 91) != 0 || !all_zero_or(cur, cave, 91) ||
-        rd(pid, o->ped.thunk, cur, 55) != 0 || !all_zero_or(cur, THUNK_CODE, 55) ||
-        rd(pid, o->ped.adapter, cur, 244) != 0 || !all_zero_or(cur, ADAPTER_CODE, 244))
-        return set_err("hook: target area not empty"), -1;
-    if (wr(pid, o->ped.mailbox, &idle, 4) != 0 || wr_code(pid, o->ped.script_cave, cave, 91) != 0 ||
-        wr_code(pid, o->ped.thunk, THUNK_CODE, 55) != 0 || wr_code(pid, o->ped.adapter, ADAPTER_CODE, 244) != 0 ||
-        wr_code(pid, o->ped.script_site, jmp, 5) != 0) /* last: only now can the game enter the cave */
-        return set_err("hook: write failed"), -1;
-    hooked_pid = pid;
+    if (memcmp(site, SITE_ORIG, sizeof(SITE_ORIG)) != 0)
+        return set_err("hook: unexpected bytes (another patch?)"), -1;
+
+    if (rd(pid, o->ped.script_cave, old_cave, sizeof(old_cave)) != 0 ||
+        !all_zero_or(old_cave, cave, sizeof(old_cave)) ||
+        rd(pid, o->ped.thunk, old_thunk, sizeof(old_thunk)) != 0 ||
+        !all_zero_or(old_thunk, THUNK_CODE, sizeof(old_thunk)) ||
+        rd(pid, o->ped.adapter, old_adapter, sizeof(old_adapter)) != 0 ||
+        !all_zero_or(old_adapter, ADAPTER_CODE, sizeof(old_adapter)) ||
+        rd(pid, o->ped.mailbox, old_mailbox, sizeof(old_mailbox)) != 0)
+        return set_err("hook: target area not empty or not readable"), -1;
+
+    mailbox_attempted = 1;
+    if (wr(pid, o->ped.mailbox, &idle, sizeof(idle)) != 0) goto rollback;
+    cave_attempted = 1;
+    if (wr_code(pid, o->ped.script_cave, cave, sizeof(cave)) != 0) goto rollback;
+    thunk_attempted = 1;
+    if (wr_code(pid, o->ped.thunk, THUNK_CODE, sizeof(THUNK_CODE)) != 0) goto rollback;
+    adapter_attempted = 1;
+    if (wr_code(pid, o->ped.adapter, ADAPTER_CODE, sizeof(ADAPTER_CODE)) != 0) goto rollback;
+    /* Publish the entry jump last: the game cannot enter a partial trampoline. */
+    site_attempted = 1;
+    if (wr_code(pid, o->ped.script_site, jmp, sizeof(jmp)) != 0) goto rollback;
+
+    g_hook_pid = pid;
     return 0;
+
+rollback:
+    /* Restore in reverse publication order. Every restoration is verified. */
+    if (site_attempted && wr_code(pid, o->ped.script_site, site, sizeof(site)) != 0) rollback_ok = 0;
+    if (adapter_attempted && wr_code(pid, o->ped.adapter, old_adapter, sizeof(old_adapter)) != 0) rollback_ok = 0;
+    if (thunk_attempted && wr_code(pid, o->ped.thunk, old_thunk, sizeof(old_thunk)) != 0) rollback_ok = 0;
+    if (cave_attempted && wr_code(pid, o->ped.script_cave, old_cave, sizeof(old_cave)) != 0) rollback_ok = 0;
+    if (mailbox_attempted && wr(pid, o->ped.mailbox, old_mailbox, sizeof(old_mailbox)) != 0) rollback_ok = 0;
+    if (!rollback_ok) return set_err("hook install failed; rollback incomplete, do not retry in this process"), -1;
+    return set_err("hook install failed; previous memory contents restored"), -1;
 }
 
 /* fn(mailbox + 0x10) on the script thread; returns ret[0] in *out. */
@@ -223,25 +274,41 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
         uint32_t argc, nret;
     } head = {fn, mb + MB_ARGS, mb + MB_RET, (uint32_t)n, 1};
     uint32_t flag = 0, go = MB_FLAG_SCRIPT;
-    if (n * 8 > (int)sizeof(argbuf)) return -1;
-    if (rd(pid, mb, &flag, 4) != 0 || (flag != MB_FLAG_IDLE && flag != MB_FLAG_DONE))
-        return set_err("mailbox busy"), -1;
-    memcpy(argbuf, args, 8 * (size_t)n);
-    if (wr(pid, mb + MB_ARGS, argbuf, sizeof(argbuf)) != 0 || wr(pid, mb + MB_RET, ret, sizeof(ret)) != 0 ||
-        wr(pid, mb + 8, &head, sizeof(head)) != 0 || wr(pid, mb, &go, 4) != 0)
-        return set_err("mailbox: write failed"), -1;
+    if (!fn || n < 0 || n > (int)(sizeof(argbuf) / sizeof(uint64_t)) || (n && !args))
+        return set_err("mailbox: invalid call arguments"), -1;
+    if (rd(pid, mb, &flag, sizeof(flag)) != 0)
+        return set_err("mailbox: status unreadable"), -1;
+    if (flag != MB_FLAG_IDLE && flag != MB_FLAG_DONE)
+        return flag == MB_FLAG_RUNNING ? set_err("mailbox: previous call is still executing") , -1
+                                       : set_err("mailbox: unknown state, refusing to overwrite"), -1;
+    if (n) memcpy(argbuf, args, 8 * (size_t)n);
+    if (wr(pid, mb + MB_ARGS, argbuf, sizeof(argbuf)) != 0 ||
+        wr(pid, mb + MB_RET, ret, sizeof(ret)) != 0 ||
+        wr(pid, mb + 8, &head, sizeof(head)) != 0 ||
+        wr(pid, mb, &go, sizeof(go)) != 0)
+        return set_err("mailbox: request write failed"), -1;
     t0 = ms_now();
     while (ms_now() - t0 < 3000) {
-        if (rd(pid, mb, &flag, 4) != 0) return -1;
-        if (flag == MB_FLAG_DONE) return out ? rd(pid, mb + MB_RET, out, 8) : 0;
+        if (rd(pid, mb, &flag, sizeof(flag)) != 0)
+            return set_err("mailbox: status read failed while waiting"), -1;
+        if (flag == MB_FLAG_DONE) {
+            if (out && rd(pid, mb + MB_RET, out, 8) != 0)
+                return set_err("mailbox: result read failed"), -1;
+            return 0;
+        }
         idle_wait(1000);
     }
-    if (flag == MB_FLAG_SCRIPT) { /* never taken: withdraw it */
+    if (flag == MB_FLAG_SCRIPT) { /* not claimed: withdraw only this pending request */
         uint32_t idle = MB_FLAG_IDLE;
-        wr(pid, mb, &idle, 4);
+        if (wr(pid, mb, &idle, sizeof(idle)) != 0)
+            return set_err("mailbox: timeout; request was not claimed but could not be withdrawn"), -1;
+        if (rd(pid, mb, &flag, sizeof(flag)) != 0 || flag != MB_FLAG_IDLE)
+            return set_err("mailbox: timeout; withdrawal could not be verified"), -1;
         return set_err("game did not take the call (paused or in a menu?)"), -1;
     }
-    return set_err("call did not finish in the game"), -1;
+    if (flag == MB_FLAG_RUNNING)
+        return set_err("game claimed the call but did not finish; mailbox left locked to prevent overlap"), -1;
+    return set_err("mailbox: timeout with an unexpected state; mailbox left untouched"), -1;
 }
 
 static int call_fn(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *a, int n, uint64_t *out) {
@@ -648,6 +715,22 @@ static int g_veh_pid = -1;
 static int g_look_pid = -1; /* engine, forward speed and steer natives checked for this game process */
 static int g_vbuf_pid = -1;
 static uint64_t g_vbuf; /* 0x200 bytes of game memory for the creation request */
+
+/* Drop every address/PID cache when the target process changes. The caller
+ * invokes this on both game exit and game restart; it deliberately does not
+ * attempt to unhook a process that may already be gone. */
+void gta6_ped_process_reset(void) {
+    g_hook_pid = -1;
+    g_nat_pid = -1;
+    g_pose_pid = -1;
+    g_pose_bad_pid = -1;
+    g_veh_pid = -1;
+    g_look_pid = -1;
+    g_vbuf_pid = -1;
+    g_vbuf = 0;
+    memset(g_entry, 0, sizeof(g_entry));
+    g_err[0] = 0;
+}
 
 int gta6_vehicles_ready(int pid, const gta6_offsets *o) {
     const struct {
