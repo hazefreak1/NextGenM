@@ -239,7 +239,7 @@ static void render_view(volatile ngm_menu_bridge *b) {
         }
         append_text(g_html, sizeof(g_html), &used, "_</font><br/>");
         append_text(g_html, sizeof(g_html), &used,
-            "<font color='#91A4BE' size='18'>D-pad: move  Cross: select  Square: delete  Circle: cancel</font><br/><br/>");
+            "<font color='#91A4BE' size='18'>D-pad: move  Cross: select  Square: delete  Circle: cancel  Triangle: space</font><br/><br/>");
         static const char *const keys[2][4] = {
             {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.:_"},
             {"!@#$%&*()/", "QWERTYUIOP", "ASDFGHJKL+", "ZXCVBNM,;?"}
