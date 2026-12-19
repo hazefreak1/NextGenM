@@ -354,16 +354,23 @@ static void leftovers_remove(void) {
     g_entities_dirty = 1;
 }
 
+static void peds_process_changed(void) {
+    if (g_peds_pid == g_game.pid) return;
+    /* All pointers and validation results belong to the previous process,
+       even if the OS happens to reuse its PID for the next game instance. */
+    gta6_ped_process_reset();
+    memset(g_peds, 0, sizeof(g_peds));
+    g_peds_pid = g_game.pid;
+    g_natives_ok = 0;
+    g_vehicles_ok = 0;
+    memset(&g_local, 0, sizeof(g_local));
+    g_local.pid = -1;
+}
+
 static void peds_check_process(void) {
-    if (g_peds_pid != g_game.pid) { /* game restarted: old addresses are gone */
-        memset(g_peds, 0, sizeof(g_peds));
-        g_peds_pid = g_game.pid;
-        g_natives_ok = 0;
-        g_vehicles_ok = 0;
-        memset(&g_local, 0, sizeof(g_local));
-        g_local.pid = -1;
-    }
-    if (!g_natives_ok && g_game.off) {
+    peds_process_changed();
+    if (!g_game.off) return;
+    if (!g_natives_ok) {
         g_natives_ok = gta6_natives_ready(g_game.pid, g_game.off) == 0 ? 1 : -1;
         if (g_natives_ok < 0) printf("[NextGenM] natives unavailable, placing peds directly: %s\n", gta6_ped_error());
     }
@@ -963,6 +970,9 @@ int ps5_game_install_hooks(ngm_menu *menu) {
 void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
     int i;
     uint64_t now = mono_ms();
+    /* Notice process exit/restart even when no network callback is touching
+       the game. Do not install hooks here; readiness is checked on demand. */
+    peds_process_changed();
     (void)menu;
     (void)now_ms;
     if (g_entities_dirty && g_game.off && now - g_entities_saved_ms >= 1000) {
