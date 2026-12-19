@@ -319,6 +319,28 @@ static int call_fn(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
     return mb_call(pid, o, o->ped.thunk, args, 9, out);
 }
 
+/* Allocate/free page-aligned storage in the game process through its own
+ * allocator. The caller may change page permissions after checking alignment. */
+int gta6_game_alloc(int pid, const gta6_offsets *o, uint64_t size, uint64_t alignment, uint64_t *out) {
+    uint64_t args[2] = {size, alignment}, address = 0;
+    if (!out || !size || !alignment || (alignment & (alignment - 1)))
+        return set_err("game allocator: invalid size/alignment"), -1;
+    *out = 0;
+    if (ensure_hook(pid, o) != 0 || call_fn(pid, o, o->ped.alloc_fn, args, 2, &address) != 0 || !address)
+        return set_err("game allocator: allocation failed"), -1;
+    if (address & (alignment - 1))
+        return set_err("game allocator returned a misaligned address"), -1;
+    *out = address;
+    return 0;
+}
+
+int gta6_game_free(int pid, const gta6_offsets *o, uint64_t address) {
+    if (!address) return 0;
+    if (ensure_hook(pid, o) != 0 || call_fn(pid, o, o->ped.free_fn, &address, 1, NULL) != 0)
+        return set_err("game allocator: free failed"), -1;
+    return 0;
+}
+
 /* model hash -> model id through the archetype map (Basic Menu LookupModel). */
 static int model_lookup(int pid, const gta6_offsets *o, uint64_t hash, uint32_t *model) {
     uint8_t bucket[0x58];
@@ -1028,6 +1050,12 @@ int gta6_ped_place(int pid, uint64_t ped, const float pos[3], float heading) {
 }
 
 int gta6_natives_ready(int pid, const gta6_offsets *o) { (void)pid; (void)o; set_err("PS5 only"); return -1; }
+int gta6_game_alloc(int pid, const gta6_offsets *o, uint64_t size, uint64_t alignment, uint64_t *out) {
+    (void)pid; (void)o; (void)size; (void)alignment; if (out) *out = 0; set_err("PS5 only"); return -1;
+}
+int gta6_game_free(int pid, const gta6_offsets *o, uint64_t address) {
+    (void)pid; (void)o; (void)address; set_err("PS5 only"); return -1;
+}
 int gta6_ped_ref(int pid, const gta6_offsets *o, uint64_t ped, gta6_ref *out) {
     (void)pid; (void)o; (void)ped; (void)out;
     return -1;
