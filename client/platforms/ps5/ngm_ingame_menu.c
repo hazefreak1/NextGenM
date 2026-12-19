@@ -337,12 +337,12 @@ void script_hook(void) {
         (g_hud && (uint32_t)(frame - g_hud_retry_frame) >= 60)) {
         g_hud_retry_frame = frame;
         uintptr_t hud = find_hud();
-        if (hud && hud != g_hud) {
+        if (hud != g_hud) {
             g_hud = hud;
             g_movie = 0;
+            g_field = 0;
             g_field_ready = 0;
-        } else if (hud) {
-            g_hud = hud;
+            g_last_visible = 0;
         }
     }
     if (!g_hud) return;
