@@ -321,7 +321,7 @@ void script_hook(void) {
     if (g_script_frame == frame) return;
     g_script_frame = frame;
 
-    if (!b->view_visible) {
+    if (!__atomic_load_n(&b->view_visible, __ATOMIC_ACQUIRE)) {
         if (g_field_ready && g_last_visible) {
             set_value((void *)g_movie, g_field, "visible", 2, 0);
             g_last_visible = 0;
