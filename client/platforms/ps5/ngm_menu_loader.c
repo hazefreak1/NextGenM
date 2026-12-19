@@ -416,18 +416,18 @@ static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerp
     if (write_code(pid, trampoline, trampoline_code, sizeof(trampoline_code)) != 0)
         goto rollback;
 
+    slot_published = 1;
+    if (remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0 ||
+        remote_read(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &verify_slot, sizeof(verify_slot)) != 0 ||
+        verify_slot != bridge_addr)
+        goto rollback;
+
     installed_pad = image + sym.pad_hook;
     pad_patched = 1;
     if (write_readonly_data(pid, GAME_PAD_CALLBACK_SLOT, &installed_pad, sizeof(installed_pad)) != 0)
         goto rollback;
     script_patched = 1;
     if (write_code(pid, call_address + 1, &new_rel, sizeof(new_rel)) != 0)
-        goto rollback;
-
-    slot_published = 1;
-    if (remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0 ||
-        remote_read(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &verify_slot, sizeof(verify_slot)) != 0 ||
-        verify_slot != bridge_addr)
         goto rollback;
 
     g_menu_pid = pid;
