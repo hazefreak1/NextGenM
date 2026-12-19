@@ -277,7 +277,10 @@ static int install_existing(int pid, const gta6_offsets *off, const menu_symbols
         b.script_call_address > off->ped.script_site + 0x3b ||
         remote_read(pid, b.script_call_address, &opcode, sizeof(opcode)) != 0 || opcode != 0xE8 ||
         remote_read(pid, b.script_call_address + 1, &rel, sizeof(rel)) != 0 ||
-        b.script_call_address + 5 + (int64_t)rel != b.trampoline)
+        b.script_call_address + 5 + (int64_t)rel != b.trampoline ||
+        b.script_call_address + 5 + (int64_t)b.original_script_rel != GAME_NATIVE_LOCK ||
+        sym->pad_hook >= b.image_size || sym->script_hook >= b.image_size ||
+        sym->bridge_address >= b.image_size)
         return -1;
     int64_t lock_rel64 = (int64_t)GAME_NATIVE_LOCK - (int64_t)(b.trampoline + sizeof(stub));
     if (lock_rel64 < INT32_MIN || lock_rel64 > INT32_MAX) return -1;
