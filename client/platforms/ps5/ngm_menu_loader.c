@@ -656,6 +656,7 @@ static int publish_view(int pid, ngm_menu *menu) {
         if (remote_read(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_revision), &revision, sizeof(revision)) != 0)
             return -1;
         ++revision;
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         if (remote_write(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_revision), &revision, sizeof(revision)) != 0)
             return -1;
         g_last_published = b;
