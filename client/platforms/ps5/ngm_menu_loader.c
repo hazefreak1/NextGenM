@@ -17,7 +17,6 @@
 
 #define GAME_PAD_CALLBACK_SLOT UINT64_C(0x0A7EA780)
 #define GAME_NATIVE_LOCK UINT64_C(0x00401050)
-#define MENU_TRAMP_SIZE 0x4000u
 #define MENU_PAGE_SIZE 0x4000u
 #define MENU_BRIDGE_SLOT_OFFSET 0x1F0u
 #define MENU_EXEC_PROT 4
@@ -223,13 +222,14 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     size_t elf_size = (size_t)(ngm_menu_elf_end - ngm_menu_elf_start);
     menu_symbols sym = {0};
     uint8_t *local_image = NULL;
-    uint64_t image_size = 0, image = 0, trampoline = 0, bridge_addr = 0;
+    uint64_t image_size = 0, image = 0, trampoline = off->ped.script_cave + 0x100, bridge_addr = 0;
     uint64_t player = 0, original_pad = 0, installed_pad;
     uint64_t call_address = 0, script_target;
     int32_t original_rel = 0, new_rel;
     uint8_t stub[13] = {0x57, 0xff, 0x15, 0x39, 0x00, 0x00, 0x00, 0x5f, 0xe9};
+    uint8_t trampoline_old[0x48], trampoline_code[0x48] = {0};
     ngm_menu_bridge b;
-    int pad_patched = 0, script_patched = 0, slot_published = 0;
+    int pad_patched = 0, script_patched = 0, slot_published = 0, trampoline_written = 0;
 
     if (remote_read(pid, off->ped.player_ped, &player, sizeof(player)) != 0 || !player)
         return NGM_ERR_STATE;
@@ -243,7 +243,6 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     }
 
     if (gta6_game_alloc(pid, off, image_size, MENU_PAGE_SIZE, &image) != 0 ||
-        gta6_game_alloc(pid, off, MENU_TRAMP_SIZE, MENU_PAGE_SIZE, &trampoline) != 0 ||
         gta6_game_alloc(pid, off, MENU_PAGE_SIZE, MENU_PAGE_SIZE, &bridge_addr) != 0) {
         printf("[NextGenM] in-game menu: game heap allocation failed: %s\n", gta6_ped_error());
         free(local_image);
@@ -252,7 +251,6 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     if ((image & (MENU_PAGE_SIZE - 1)) || (trampoline & (MENU_PAGE_SIZE - 1)) ||
         (bridge_addr & (MENU_PAGE_SIZE - 1)) ||
         kernel_mprotect(pid, (intptr_t)image, image_size, MENU_RWX_PROT) != 0 ||
-        kernel_mprotect(pid, (intptr_t)trampoline, MENU_TRAMP_SIZE, MENU_RWX_PROT) != 0 ||
         kernel_mprotect(pid, (intptr_t)bridge_addr, MENU_PAGE_SIZE, MENU_RW_PROT) != 0) {
         printf("[NextGenM] in-game menu: could not prepare executable game memory\n");
         free(local_image);
@@ -277,6 +275,16 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
         printf("[NextGenM] in-game menu: game hook signatures did not match this build\n");
         return NGM_ERR_VERSION;
     }
+    if (remote_read(pid, trampoline, trampoline_old, sizeof(trampoline_old)) != 0) {
+        printf("[NextGenM] in-game menu: adjacent trampoline cave is unreadable\n");
+        return NGM_ERR_IO;
+    }
+    for (size_t i = 0; i < sizeof(trampoline_old); ++i) {
+        if (trampoline_old[i]) {
+            printf("[NextGenM] in-game menu: adjacent trampoline cave is occupied\n");
+            return NGM_ERR_STATE;
+        }
+    }
     script_target = trampoline;
     int64_t call_rel64 = (int64_t)script_target - (int64_t)(call_address + 5);
     int64_t lock_rel64 = (int64_t)GAME_NATIVE_LOCK - (int64_t)(trampoline + sizeof(stub));
@@ -287,6 +295,8 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     }
     new_rel = (int32_t)call_rel64;
     memcpy(stub + 9, &(int32_t){(int32_t)lock_rel64}, sizeof(int32_t));
+    memcpy(trampoline_code, stub, sizeof(stub));
+    memcpy(trampoline_code + 0x40, &(uint64_t){image + sym.script_hook}, sizeof(uint64_t));
 
     memset(&b, 0, sizeof(b));
     b.image_base = image;
@@ -297,10 +307,11 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     b.original_script_rel = original_rel;
     b.magic = NGM_MENU_BRIDGE_MAGIC;
     if (remote_write(pid, bridge_addr, &b, sizeof(b)) != 0 ||
-        remote_write(pid, image + sym.bridge_address, &bridge_addr, sizeof(bridge_addr)) != 0 ||
-        remote_write(pid, trampoline, stub, sizeof(stub)) != 0 ||
-        remote_write(pid, trampoline + 0x40, &(uint64_t){image + sym.script_hook}, sizeof(uint64_t)) != 0)
+        remote_write(pid, image + sym.bridge_address, &bridge_addr, sizeof(bridge_addr)) != 0)
         return NGM_ERR_IO;
+    trampoline_written = 1;
+    if (write_code(pid, trampoline, trampoline_code, sizeof(trampoline_code)) != 0)
+        goto rollback;
 
     installed_pad = image + sym.pad_hook;
     pad_patched = 1;
@@ -331,6 +342,7 @@ rollback:
     }
     if (script_patched) (void)write_code(pid, call_address + 1, &original_rel, sizeof(original_rel));
     if (pad_patched) (void)remote_write(pid, GAME_PAD_CALLBACK_SLOT, &original_pad, sizeof(original_pad));
+    if (trampoline_written) (void)write_code(pid, trampoline, trampoline_old, sizeof(trampoline_old));
     {
         uint64_t zero = 0;
         (void)remote_write(pid, bridge_addr, &zero, sizeof(zero));
