@@ -207,7 +207,7 @@ static void render_view(volatile ngm_menu_bridge *b) {
 
     int count = b->count;
     if (count < 0) count = 0;
-    if (count > NGM_MENU_MAX_LINES) count = NGM_MENU_MAX_LINES;
+    if (count > NGM_MENU_BRIDGE_MAX_LINES) count = NGM_MENU_BRIDGE_MAX_LINES;
     for (int i = 0; i < count; ++i) {
         if (i == b->selected)
             append_text(g_html, sizeof(g_html), &used,
