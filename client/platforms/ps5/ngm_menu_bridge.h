@@ -22,6 +22,7 @@ typedef struct ngm_menu_bridge {
     uint32_t reserved_01;
 
     volatile uint32_t pad_seq;
+    volatile uint32_t heartbeat_seq;
     volatile uint32_t pad_buttons;
     volatile uint32_t toggle_seq;
     volatile uint32_t menu_open;
