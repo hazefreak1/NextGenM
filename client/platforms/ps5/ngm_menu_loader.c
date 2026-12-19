@@ -52,6 +52,15 @@ typedef struct menu_symbols {
     uint64_t bridge_address;
 } menu_symbols;
 
+static uint64_t menu_elf_fingerprint(const uint8_t *data, size_t size) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
 static int remote_read(int pid, uint64_t address, void *out, size_t size) {
     return kernel_proc_copyout(pid, (intptr_t)address, out, size);
 }
@@ -227,13 +236,14 @@ static int find_native_lock_call(int pid, uint64_t function, uint64_t *call_addr
     return 0;
 }
 
-static int install_existing(int pid, const gta6_offsets *off, const menu_symbols *sym) {
+static int install_existing(int pid, const gta6_offsets *off, const menu_symbols *sym, uint64_t fingerprint) {
     uint64_t bridge_addr = 0, pad_ptr = 0, call_addr = 0;
     ngm_menu_bridge b;
     int32_t rel;
     if (remote_read(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0 ||
         !bridge_addr || remote_read(pid, bridge_addr, &b, sizeof(b)) != 0 ||
-        b.magic != NGM_MENU_BRIDGE_MAGIC || !b.image_base || !b.trampoline ||
+        b.magic != NGM_MENU_BRIDGE_MAGIC || b.module_fingerprint != fingerprint ||
+        !b.image_base || !b.trampoline ||
         remote_read(pid, GAME_PAD_CALLBACK_SLOT, &pad_ptr, sizeof(pad_ptr)) != 0 ||
         pad_ptr != b.image_base + sym->pad_hook ||
         !b.script_call_address ||
@@ -250,7 +260,7 @@ static int install_existing(int pid, const gta6_offsets *off, const menu_symbols
     return 0;
 }
 
-static int menu_install_fresh(int pid, const gta6_offsets *off) {
+static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerprint) {
     const uint8_t *elf = ngm_menu_elf_start;
     size_t elf_size = (size_t)(ngm_menu_elf_end - ngm_menu_elf_start);
     menu_symbols sym = {0};
@@ -340,6 +350,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     memset(&b, 0, sizeof(b));
     b.image_base = image;
     b.image_size = image_size;
+    b.module_fingerprint = fingerprint;
     b.trampoline = trampoline;
     b.original_pad = original_pad;
     b.script_call_address = call_address;
@@ -422,6 +433,7 @@ int ps5_menu_install(int pid, const gta6_offsets *off) {
     uint8_t *probe = NULL;
     uint64_t probe_size = 0;
     uint64_t bridge_addr = 0;
+    uint64_t fingerprint = menu_elf_fingerprint(elf, elf_size);
 
     if (elf_prepare(elf, elf_size, 0, &probe, &probe_size, &sym) != 0)
         return NGM_ERR_IO;
@@ -429,12 +441,12 @@ int ps5_menu_install(int pid, const gta6_offsets *off) {
 
     if (remote_read(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) == 0 &&
         bridge_addr) {
-        if (install_existing(pid, off, &sym) == 0) return NGM_OK;
+        if (install_existing(pid, off, &sym, fingerprint) == 0) return NGM_OK;
         printf("[NextGenM] in-game menu: stale or foreign hook state; restart GTA VI before retrying\n");
         g_install_failed_pid = pid;
         return NGM_ERR_STATE;
     }
-    int rc = menu_install_fresh(pid, off);
+    int rc = menu_install_fresh(pid, off, fingerprint);
     if (rc != NGM_OK && rc != NGM_ERR_STATE) g_install_failed_pid = pid;
     return rc;
 #else
