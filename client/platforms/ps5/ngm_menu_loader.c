@@ -256,21 +256,39 @@ static int find_native_lock_call(int pid, uint64_t function, uint64_t *call_addr
 }
 
 static int install_existing(int pid, const gta6_offsets *off, const menu_symbols *sym, uint64_t fingerprint) {
-    uint64_t bridge_addr = 0, pad_ptr = 0, call_addr = 0;
+    uint64_t bridge_addr = 0, pad_ptr = 0, bridge_ptr = 0;
     ngm_menu_bridge b;
-    int32_t rel;
+    int32_t rel, lock_rel;
+    uint8_t opcode = 0, actual_trampoline[0x48], expected_trampoline[0x48] = {0};
+    uint8_t stub[13] = {0x57, 0xff, 0x15, 0x39, 0x00, 0x00, 0x00, 0x5f, 0xe9};
+    uint64_t expected_trampoline_address = off->ped.script_cave + 0x100;
     if (remote_read(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0 ||
         !bridge_addr || remote_read(pid, bridge_addr, &b, sizeof(b)) != 0 ||
         b.magic != NGM_MENU_BRIDGE_MAGIC || b.module_fingerprint != fingerprint ||
-        !b.image_base || !b.trampoline ||
+        !b.image_base || !b.image_size || !b.original_pad ||
+        b.trampoline != expected_trampoline_address ||
+        b.trampoline != expected_trampoline_address)
+        return -1;
+    if (remote_read(pid, b.image_base + sym->bridge_address, &bridge_ptr, sizeof(bridge_ptr)) != 0 ||
+        bridge_ptr != bridge_addr ||
         remote_read(pid, GAME_PAD_CALLBACK_SLOT, &pad_ptr, sizeof(pad_ptr)) != 0 ||
         pad_ptr != b.image_base + sym->pad_hook ||
-        !b.script_call_address ||
+        b.script_call_address < off->ped.script_site ||
+        b.script_call_address > off->ped.script_site + 0x3b ||
+        remote_read(pid, b.script_call_address, &opcode, sizeof(opcode)) != 0 || opcode != 0xE8 ||
         remote_read(pid, b.script_call_address + 1, &rel, sizeof(rel)) != 0 ||
         b.script_call_address + 5 + (int64_t)rel != b.trampoline)
         return -1;
-    call_addr = b.script_call_address;
-    (void)call_addr;
+    int64_t lock_rel64 = (int64_t)GAME_NATIVE_LOCK - (int64_t)(b.trampoline + sizeof(stub));
+    if (lock_rel64 < INT32_MIN || lock_rel64 > INT32_MAX) return -1;
+    lock_rel = (int32_t)lock_rel64;
+    memcpy(stub + 9, &lock_rel, sizeof(lock_rel));
+    memcpy(expected_trampoline, stub, sizeof(stub));
+    memcpy(expected_trampoline + 0x40, &(uint64_t){b.image_base + sym->script_hook}, sizeof(uint64_t));
+    if (remote_read(pid, b.trampoline, actual_trampoline, sizeof(actual_trampoline)) != 0 ||
+        memcmp(actual_trampoline, expected_trampoline, sizeof(actual_trampoline)) != 0)
+        return -1;
+
     g_menu_pid = pid;
     g_bridge_addr = bridge_addr;
     g_last_pad_seq = b.pad_seq;
