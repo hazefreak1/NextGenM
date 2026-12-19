@@ -71,6 +71,32 @@ static int write_code(int pid, uint64_t address, const void *data, size_t size) 
     return write_rc == 0 && restore_rc == 0 ? 0 : -1;
 }
 
+static int protect_image_segments(int pid, const uint8_t *elf, size_t elf_size,
+                                  uint64_t image, uint64_t image_size) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)elf;
+    if (elf_size < sizeof(*eh) || eh->e_phentsize != sizeof(Elf64_Phdr) ||
+        eh->e_phoff > elf_size || (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) > elf_size - eh->e_phoff)
+        return -1;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)(elf + eh->e_phoff);
+    for (uint64_t page_off = 0; page_off < image_size; page_off += MENU_PAGE_SIZE) {
+        uint64_t page_end = page_off + MENU_PAGE_SIZE;
+        int prot = 0, mapped = 0;
+        for (uint16_t i = 0; i < eh->e_phnum; ++i) {
+            if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
+            uint64_t seg_start = ph[i].p_vaddr;
+            uint64_t seg_end = seg_start + ph[i].p_memsz;
+            if (seg_start >= page_end || seg_end <= page_off) continue;
+            mapped = 1;
+            if (ph[i].p_flags & PF_R) prot |= 1;
+            if (ph[i].p_flags & PF_W) prot |= 2;
+            if (ph[i].p_flags & PF_X) prot |= 4;
+        }
+        if (mapped && kernel_mprotect(pid, (intptr_t)(image + page_off), MENU_PAGE_SIZE, prot) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int symbol_find(const uint8_t *elf, size_t elf_size, const Elf64_Ehdr *eh,
                        const char *wanted, uint64_t *value) {
     const Elf64_Shdr *sh;
@@ -270,6 +296,10 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
         return NGM_ERR_IO;
     }
     free(local_image);
+    if (protect_image_segments(pid, elf, elf_size, image, image_size) != 0) {
+        printf("[NextGenM] in-game menu: could not apply ELF segment protections\n");
+        return NGM_ERR_IO;
+    }
 
     if (remote_read(pid, GAME_PAD_CALLBACK_SLOT, &original_pad, sizeof(original_pad)) != 0 || !original_pad ||
         find_native_lock_call(pid, off->ped.script_site, &call_address, &original_rel) != 0) {
