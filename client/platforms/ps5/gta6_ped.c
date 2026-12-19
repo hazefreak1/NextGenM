@@ -278,6 +278,8 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
         return set_err("mailbox: invalid call arguments"), -1;
     if (rd(pid, mb, &flag, sizeof(flag)) != 0)
         return set_err("mailbox: status unreadable"), -1;
+    if (flag == MB_FLAG_SCRIPT)
+        return set_err("mailbox: previous request is still pending"), -1;
     if (flag == MB_FLAG_RUNNING)
         return set_err("mailbox: previous call is still executing"), -1;
     if (flag != MB_FLAG_IDLE && flag != MB_FLAG_DONE)
@@ -299,14 +301,10 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
         }
         idle_wait(1000);
     }
-    if (flag == MB_FLAG_SCRIPT) { /* not claimed: withdraw only this pending request */
-        uint32_t idle = MB_FLAG_IDLE;
-        if (wr(pid, mb, &idle, sizeof(idle)) != 0)
-            return set_err("mailbox: timeout; request was not claimed but could not be withdrawn"), -1;
-        if (rd(pid, mb, &flag, sizeof(flag)) != 0 || flag != MB_FLAG_IDLE)
-            return set_err("mailbox: timeout; withdrawal could not be verified"), -1;
-        return set_err("game did not take the call (paused or in a menu?)"), -1;
-    }
+    if (flag == MB_FLAG_SCRIPT)
+        /* A plain remote write cannot atomically cancel the game's 5 -> 3
+           claim. Leave the request pending rather than racing the script thread. */
+        return set_err("game did not take the call; request left pending until the script thread resumes"), -1;
     if (flag == MB_FLAG_RUNNING)
         return set_err("game claimed the call but did not finish; mailbox left locked to prevent overlap"), -1;
     return set_err("mailbox: timeout with an unexpected state; mailbox left untouched"), -1;
