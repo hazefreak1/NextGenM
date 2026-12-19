@@ -25,8 +25,11 @@ typedef int (*UiMemberFn)(void *, uintptr_t, const char *, UiValue *, int, int);
 typedef int (*UiCreateFn)(void *, UiValue *, const char *, UiValue *, int, int);
 typedef int (*UiInvokeFn)(void *, uintptr_t, void *, const char *, UiValue *, int);
 
+uintptr_t ngm_menu_bridge_address;
+
 static volatile ngm_menu_bridge *bridge(void) {
-    return (volatile ngm_menu_bridge *)(uintptr_t)NGM_MENU_BRIDGE_ADDRESS;
+    if (!ngm_menu_bridge_address) return 0;
+    return (volatile ngm_menu_bridge *)ngm_menu_bridge_address;
 }
 
 static uint32_t g_frame;
@@ -75,16 +78,19 @@ static uintptr_t find_hud(void) {
     uintptr_t result = 0;
     for (uint32_t i = 0; i < count; ++i) {
         uintptr_t entry = read_ptr(entries + (uintptr_t)i * 8);
+        if (!entry) continue;
         uintptr_t obj = read_ptr(entry + 0x1348);
         if (!obj) continue;
         uintptr_t desc = read_ptr(obj + 0xc0);
+        if (!desc) continue;
         uintptr_t info = read_ptr(desc + 0x48);
+        if (!info) continue;
         uintptr_t name_ptr = read_ptr(info + 0x68);
         if (!name_ptr || !contains_text((const char *)name_ptr, ",824569,")) continue;
 
         uintptr_t score_base = read_ptr(desc + 0x58);
-        uintptr_t score_ptr = read_ptr(score_base + 0xd8);
-        score_ptr = read_ptr(score_ptr);
+        uintptr_t score_ptr = score_base ? read_ptr(score_base + 0xd8) : 0;
+        score_ptr = score_ptr ? read_ptr(score_ptr) : 0;
         uint32_t score = score_ptr ? *(volatile uint32_t *)(score_ptr + 0xe0) : 0;
         if (score >= best) {
             best = score;
@@ -120,6 +126,7 @@ static void ensure_field(uintptr_t hud, uintptr_t movie) {
     if (g_field_ready && g_hud == hud && g_movie == movie) return;
     g_hud = hud;
     g_movie = movie;
+    g_last_visible = 0;
     g_field = 0;
     g_field_ready = 0;
     g_last_revision = UINT32_MAX;
@@ -243,6 +250,7 @@ static void render_view(volatile ngm_menu_bridge *b) {
 
 int pad_hook(int handle, uint32_t *pad) {
     volatile ngm_menu_bridge *b = bridge();
+    if (!b) return 0;
     uintptr_t original = b->magic == NGM_MENU_BRIDGE_MAGIC ? (uintptr_t)b->original_pad : 0;
     int result = original ? ((PadCallback)original)(handle, pad) : 0;
     if (result || !pad || b->magic != NGM_MENU_BRIDGE_MAGIC) return result;
@@ -253,7 +261,7 @@ int pad_hook(int handle, uint32_t *pad) {
     }
     if (handle != g_first_handle) return result;
 
-    ++g_frame;
+    __atomic_add_fetch(&g_frame, 1, __ATOMIC_RELEASE);
     uint32_t buttons = *pad;
     __atomic_store_n(&b->pad_buttons, buttons, __ATOMIC_RELEASE);
     __atomic_add_fetch(&b->pad_seq, 1, __ATOMIC_RELEASE);
@@ -277,7 +285,7 @@ int pad_hook(int handle, uint32_t *pad) {
 
 void script_hook(void) {
     volatile ngm_menu_bridge *b = bridge();
-    if (b->magic != NGM_MENU_BRIDGE_MAGIC) return;
+    if (!b || b->magic != NGM_MENU_BRIDGE_MAGIC) return;
     uint32_t frame = __atomic_load_n(&g_frame, __ATOMIC_ACQUIRE);
     if (g_script_frame == frame) return;
     g_script_frame = frame;
@@ -303,6 +311,7 @@ void script_hook(void) {
     }
     if (!g_hud) return;
     uintptr_t holder = read_ptr(g_hud + 0xc0);
+    if (!holder) return;
     uintptr_t movie = read_ptr(holder + 0x18);
     if (!movie) return;
     ensure_field(g_hud, movie);
