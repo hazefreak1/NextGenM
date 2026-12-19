@@ -278,9 +278,10 @@ static int mb_call(int pid, const gta6_offsets *o, uint64_t fn, const uint64_t *
         return set_err("mailbox: invalid call arguments"), -1;
     if (rd(pid, mb, &flag, sizeof(flag)) != 0)
         return set_err("mailbox: status unreadable"), -1;
+    if (flag == MB_FLAG_RUNNING)
+        return set_err("mailbox: previous call is still executing"), -1;
     if (flag != MB_FLAG_IDLE && flag != MB_FLAG_DONE)
-        return flag == MB_FLAG_RUNNING ? set_err("mailbox: previous call is still executing") , -1
-                                       : set_err("mailbox: unknown state, refusing to overwrite"), -1;
+        return set_err("mailbox: unknown state, refusing to overwrite"), -1;
     if (n) memcpy(argbuf, args, 8 * (size_t)n);
     if (wr(pid, mb + MB_ARGS, argbuf, sizeof(argbuf)) != 0 ||
         wr(pid, mb + MB_RET, ret, sizeof(ret)) != 0 ||
