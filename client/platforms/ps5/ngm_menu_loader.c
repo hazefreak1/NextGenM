@@ -62,11 +62,16 @@ static int remote_write(int pid, uint64_t address, const void *data, size_t size
 
 static int write_code(int pid, uint64_t address, const void *data, size_t size) {
     uint64_t page = address & ~(uint64_t)(MENU_PAGE_SIZE - 1);
+    uint8_t verify[128];
     int write_rc, restore_rc;
-    if (!size || size > 128 || ((address + size - 1) & ~(uint64_t)(MENU_PAGE_SIZE - 1)) != page)
+    if (!data || !size || size > sizeof(verify) ||
+        ((address + size - 1) & ~(uint64_t)(MENU_PAGE_SIZE - 1)) != page)
         return -1;
     if (kernel_mprotect(pid, (intptr_t)page, MENU_PAGE_SIZE, MENU_RWX_PROT) != 0) return -1;
     write_rc = remote_write(pid, address, data, size);
+    if (write_rc == 0 &&
+        (remote_read(pid, address, verify, size) != 0 || memcmp(verify, data, size) != 0))
+        write_rc = -1;
     restore_rc = kernel_mprotect(pid, (intptr_t)page, MENU_PAGE_SIZE, MENU_EXEC_PROT);
     return write_rc == 0 && restore_rc == 0 ? 0 : -1;
 }
