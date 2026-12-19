@@ -203,7 +203,15 @@ static void render_view(volatile ngm_menu_bridge *b) {
     int count = b->count;
     if (count < 0) count = 0;
     if (count > NGM_MENU_BRIDGE_MAX_LINES) count = NGM_MENU_BRIDGE_MAX_LINES;
-    for (int i = 0; i < count; ++i) {
+    int start = 0, end = count;
+    if (count > 18) {
+        start = b->selected - 8;
+        if (start < 0) start = 0;
+        if (start > count - 18) start = count - 18;
+        end = start + 18;
+    }
+    if (start > 0) append_text(g_html, sizeof(g_html), &used, "<font color='#91A4BE'>    ...</font><br/>");
+    for (int i = start; i < end; ++i) {
         if (i == b->selected)
             append_text(g_html, sizeof(g_html), &used,
                 "<font color='#64D8FF'><b>  &gt; ");
@@ -213,6 +221,7 @@ static void render_view(volatile ngm_menu_bridge *b) {
         append_html(g_html, sizeof(g_html), &used, (const char *)b->lines[i]);
         append_text(g_html, sizeof(g_html), &used, "</font><br/>");
     }
+    if (end < count) append_text(g_html, sizeof(g_html), &used, "<font color='#91A4BE'>    ...</font><br/>");
 
     if (b->wants_text) {
         append_text(g_html, sizeof(g_html), &used,
@@ -324,7 +333,8 @@ void script_hook(void) {
         return;
     }
 
-    if (!g_hud || (uint32_t)(frame - g_hud_retry_frame) > 60) {
+    if ((!g_hud && (g_hud_retry_frame == 0 || (uint32_t)(frame - g_hud_retry_frame) >= 60)) ||
+        (g_hud && (uint32_t)(frame - g_hud_retry_frame) >= 60)) {
         g_hud_retry_frame = frame;
         uintptr_t hud = find_hud();
         if (hud && hud != g_hud) {
