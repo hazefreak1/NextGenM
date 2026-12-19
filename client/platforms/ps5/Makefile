@@ -45,6 +45,7 @@ $(MENU_OBJ): ngm_ingame_menu.c ngm_menu_bridge.h
 
 $(MENU_ELF): $(MENU_OBJ)
 	$(MENU_LD) -shared -Bsymbolic --no-undefined -z max-page-size=0x4000 -e ngm_menu_module_entry -o $@ $<
+	@readelf -r $@ | awk '/R_X86_64_/ && $3 != "R_X86_64_RELATIVE" && $3 != "R_X86_64_NONE" { print; bad=1 } END { exit bad }'
 
 lua/%.o: ../../vendor/lua/%.c
 	@mkdir -p lua
