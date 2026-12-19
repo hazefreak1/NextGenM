@@ -47,7 +47,8 @@ Game build supported so far: **GTA VI PPSA38500 01.002.001 on PS5** (jailbroken 
 | PS5: survives a game restart (finds the new game, makes the characters again) | ✅ tested on the console |
 | PS5: vehicles (see others drive, ride along, they ride with you) | ✅ tested on the console (creating a vehicle can still fail now and then, see research notes) |
 | PS5: teleport, vehicles and character models from scripts, chat (log + `chat.txt`), file cache | ✅ written, not yet tested on the console |
-| PS5: native **Online Mode** entry inside GTA VI, chat box, notifications on screen | 🔜 planned; not needed to join through the NextGenM launcher |
+| PS5: in-game overlay menu (L3 + Square), controller navigation and virtual keyboard | implemented in source and CI-built; not yet tested on console |
+| PS5: native **Online Mode** item in GTA VI's main/pause menu, on-screen notifications | 🔜 planned; not needed to join through the NextGenM launcher |
 | PS5: new 3D models/textures in the game | 🔜 research needed (see [docs/SCRIPTING.md](docs/SCRIPTING.md#what-the-console-can-do-with-downloaded-files--honestly)) |
 | Xbox / PC | 🔜 prepared (same protocol, same client core) |
 
@@ -110,7 +111,7 @@ cargo build --release -p ngm-server
 
 ## Launcher and in-game menus
 
-On PS5, add or select the server in the **NextGenM** home-screen app before GTA VI starts. The launcher prepares the connection and downloads server files, then starts GTA VI already joined. A native **Online Mode** entry in GTA VI's main or pause menu, with in-game chat and notices, is not implemented yet and is not required for this launcher flow.
+On PS5, add or select the server in the **NextGenM** home-screen app before GTA VI starts. The launcher prepares the connection and downloads server files, then starts GTA VI already joined. The payload now contains an in-game menu overlay, opened and closed with **L3 + Square**, with controller navigation and a virtual keyboard for text fields. It is built for GTA VI PPSA38500 01.002.001 but has not yet been tested on a console. A separate native **Online Mode** entry in GTA VI's main/pause menu and on-screen notifications remain planned; neither is required for the launcher flow.
 
 The shared menu logic is implemented in `client/core/src/ngm_menu.c` and can be tried without a console:
 
