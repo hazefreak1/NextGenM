@@ -23,16 +23,18 @@
  *                         in the log, resource files in /data/nextgenm/cache.
  *                         Written against the same proven functions as above;
  *                         not yet tested on the console.
- *   5. hooks            – add an "Online Mode" item to the main menu, draw
- *                         ngm_menu_view, forward buttons, open the system
- *                         keyboard for the server address.
- * Game calls must run on the game's main thread. The network thread
- * (main.c) must only queue work; see the TODO in ps5_game_poll. */
+ *   5. hooks            – native in-game overlay, controller input, menu view
+ *                         and controller-operated text keyboard. The overlay
+ *                         is toggled with L3 + Square; server selection and
+ *                         account/chat input use the shared ngm_menu core.
+ * Game natives are executed on the GTA VI script thread through gta6_ped.c;
+ * the payload main loop owns networking, polling and menu state. */
 #include "game_ps5.h"
 #include "gta6_offsets.h"
 #include "gta6_ped.h"
 #include "ngm_drive.h"
 #include "ngm_loco.h"
+#include "ngm_menu_loader.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -356,9 +358,10 @@ static void leftovers_remove(void) {
 
 static void peds_process_changed(void) {
     if (g_peds_pid == g_game.pid) return;
-    /* All pointers and validation results belong to the previous process,
-       even if the OS happens to reuse its PID for the next game instance. */
+    /* All pointers and validation results belong to the previous PID.
+       A process exit/restart observed by find_game() resets these caches. */
     gta6_ped_process_reset();
+    ps5_menu_process_reset();
     memset(g_peds, 0, sizeof(g_peds));
     g_peds_pid = g_game.pid;
     g_natives_ok = 0;
@@ -963,18 +966,17 @@ void ps5_game_api(ngm_game_api *api) {
 
 int ps5_game_install_hooks(ngm_menu *menu) {
     (void)menu;
-    /* TODO(game): install menu/input/draw hooks for the supported game build. */
-    return NGM_ERR_UNIMPLEMENTED;
+    if (!g_game.off || g_game.pid <= 0) return NGM_ERR_STATE;
+    return ps5_menu_install(g_game.pid, g_game.off);
 }
 
 void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
     int i;
     uint64_t now = mono_ms();
     /* Notice process exit/restart even when no network callback is touching
-       the game. Do not install hooks here; readiness is checked on demand. */
+       the game. Menu installation waits until the local player is in-world. */
     peds_process_changed();
-    (void)menu;
-    (void)now_ms;
+    if (g_game.off) ps5_menu_poll(g_game.pid, g_game.off, menu, now_ms);
     if (g_entities_dirty && g_game.off && now - g_entities_saved_ms >= 1000) {
         g_entities_dirty = 0;
         g_entities_saved_ms = now;
@@ -988,9 +990,5 @@ void ps5_game_poll(ngm_menu *menu, uint64_t now_ms) {
                 now - r->last_ms < STEP_MAX_AGE_MS)
                 remote_step(r, (uint32_t)(now - r->last_ms));
         }
-    /* TODO(game): drain a lock-free queue filled by the game-thread hooks:
-     *   button  -> ngm_menu_input(menu, ..., now_ms)
-     *   "Online Mode" chosen -> ngm_menu_open(menu, now_ms)
-     *   keyboard result -> ngm_menu_text(menu, text, now_ms)
-     * and publish ngm_menu_view for the draw hook. */
+    /* The menu overlay and controller bridge are handled by ngm_menu_loader.c. */
 }
