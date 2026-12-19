@@ -315,6 +315,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerp
     uint64_t allocation_size;
     uint64_t player = 0, original_pad = 0, installed_pad;
     uint64_t call_address = 0, script_target;
+    uint64_t verify_bridge_ptr = 0, verify_magic = 0, verify_fingerprint = 0, verify_slot = 0;
     int32_t original_rel = 0, new_rel;
     uint8_t stub[13] = {0x57, 0xff, 0x15, 0x39, 0x00, 0x00, 0x00, 0x5f, 0xe9};
     uint8_t trampoline_old[0x48], trampoline_code[0x48] = {0};
@@ -403,7 +404,13 @@ static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerp
     b.original_script_rel = original_rel;
     b.magic = NGM_MENU_BRIDGE_MAGIC;
     if (remote_write(pid, bridge_addr, &b, sizeof(b)) != 0 ||
-        remote_write(pid, image + sym.bridge_address, &bridge_addr, sizeof(bridge_addr)) != 0)
+        remote_write(pid, image + sym.bridge_address, &bridge_addr, sizeof(bridge_addr)) != 0 ||
+        remote_read(pid, bridge_addr + offsetof(ngm_menu_bridge, magic), &verify_magic, sizeof(verify_magic)) != 0 ||
+        remote_read(pid, bridge_addr + offsetof(ngm_menu_bridge, module_fingerprint),
+                    &verify_fingerprint, sizeof(verify_fingerprint)) != 0 ||
+        remote_read(pid, image + sym.bridge_address, &verify_bridge_ptr, sizeof(verify_bridge_ptr)) != 0 ||
+        verify_magic != NGM_MENU_BRIDGE_MAGIC || verify_fingerprint != fingerprint ||
+        verify_bridge_ptr != bridge_addr)
         return NGM_ERR_IO;
     trampoline_written = 1;
     if (write_code(pid, trampoline, trampoline_code, sizeof(trampoline_code)) != 0)
@@ -418,7 +425,9 @@ static int menu_install_fresh(int pid, const gta6_offsets *off, uint64_t fingerp
         goto rollback;
 
     slot_published = 1;
-    if (remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0)
+    if (remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0 ||
+        remote_read(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &verify_slot, sizeof(verify_slot)) != 0 ||
+        verify_slot != bridge_addr)
         goto rollback;
 
     g_menu_pid = pid;
