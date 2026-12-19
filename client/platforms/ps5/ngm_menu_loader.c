@@ -109,7 +109,8 @@ static int protect_image_segments(int pid, const uint8_t *elf, size_t elf_size,
             if (ph[i].p_flags & PF_W) prot |= 2;
             if (ph[i].p_flags & PF_X) prot |= 4;
         }
-        if (mapped && kernel_mprotect(pid, (intptr_t)(image + page_off), MENU_PAGE_SIZE, prot) != 0)
+        if (!mapped) prot = MENU_READ_PROT;
+        if (kernel_mprotect(pid, (intptr_t)(image + page_off), MENU_PAGE_SIZE, prot) != 0)
             return -1;
     }
     return 0;
