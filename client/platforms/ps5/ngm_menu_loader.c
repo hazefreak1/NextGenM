@@ -61,7 +61,7 @@ static int remote_write(int pid, uint64_t address, const void *data, size_t size
 static int write_code(int pid, uint64_t address, const void *data, size_t size) {
     uint64_t page = address & ~(uint64_t)(MENU_PAGE_SIZE - 1);
     int write_rc, restore_rc;
-    if (!size || size > 64 || ((address + size - 1) & ~(uint64_t)(MENU_PAGE_SIZE - 1)) != page)
+    if (!size || size > 128 || ((address + size - 1) & ~(uint64_t)(MENU_PAGE_SIZE - 1)) != page)
         return -1;
     if (kernel_mprotect(pid, (intptr_t)page, MENU_PAGE_SIZE, MENU_RWX_PROT) != 0) return -1;
     write_rc = remote_write(pid, address, data, size);
@@ -248,8 +248,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
         free(local_image);
         return NGM_ERR_IO;
     }
-    if ((image & (MENU_PAGE_SIZE - 1)) || (trampoline & (MENU_PAGE_SIZE - 1)) ||
-        (bridge_addr & (MENU_PAGE_SIZE - 1)) ||
+    if ((image & (MENU_PAGE_SIZE - 1)) || (bridge_addr & (MENU_PAGE_SIZE - 1)) ||
         kernel_mprotect(pid, (intptr_t)image, image_size, MENU_RWX_PROT) != 0 ||
         kernel_mprotect(pid, (intptr_t)bridge_addr, MENU_PAGE_SIZE, MENU_RW_PROT) != 0) {
         printf("[NextGenM] in-game menu: could not prepare executable game memory\n");
@@ -353,6 +352,7 @@ rollback:
 #endif
 
 void ps5_menu_process_reset(void) {
+#ifdef NGM_PS5
     g_menu_pid = -1;
     g_bridge_addr = 0;
     g_last_pad_seq = 0;
@@ -368,6 +368,7 @@ void ps5_menu_process_reset(void) {
     g_install_failed_pid = -1;
     memset(&g_last_published, 0, sizeof(g_last_published));
     g_have_published = 0;
+#endif
 }
 
 int ps5_menu_install(int pid, const gta6_offsets *off) {
@@ -402,6 +403,7 @@ int ps5_menu_install(int pid, const gta6_offsets *off) {
 #endif
 }
 
+#ifdef NGM_PS5
 static void copy_string(char *dst, size_t cap, const char *src) {
     if (!cap) return;
     if (!src) src = "";
@@ -593,3 +595,4 @@ void ps5_menu_poll(int pid, const gta6_offsets *off, ngm_menu *menu, uint64_t no
     (void)pid; (void)off; (void)menu; (void)now_ms;
 #endif
 }
+#endif
