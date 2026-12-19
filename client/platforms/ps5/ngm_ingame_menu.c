@@ -46,10 +46,13 @@ static uint32_t g_hud_retry_frame;
 
 static int contains_text(const char *haystack, const char *needle) {
     if (!haystack || !needle || !*needle) return 0;
-    for (const char *p = haystack; *p; ++p) {
-        const char *a = p, *b = needle;
-        while (*a && *b && *a == *b) { ++a; ++b; }
-        if (!*b) return 1;
+    for (size_t i = 0; i < 0x80 && haystack[i]; ++i) {
+        size_t a = i, b = 0;
+        while (a < 0x80 && haystack[a] && needle[b] && haystack[a] == needle[b]) {
+            ++a;
+            ++b;
+        }
+        if (!needle[b]) return 1;
     }
     return 0;
 }
