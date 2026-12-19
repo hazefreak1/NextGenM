@@ -43,7 +43,8 @@ static int g_field_ready;
 static int g_last_visible;
 static uint32_t g_last_revision;
 static uint32_t g_last_rendered_revision = UINT32_MAX;
-static uint32_t g_last_revision_frame;
+static uint32_t g_last_heartbeat_seq;
+static volatile uint32_t g_last_heartbeat_frame;
 static volatile uint32_t g_payload_active;
 static uint32_t g_hud_retry_frame;
 
@@ -309,6 +310,12 @@ int pad_hook(int handle, uint32_t *pad) {
 
     int combo = (buttons & 0x8002u) == 0x8002u;
     uint32_t active = __atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE);
+    uint32_t heartbeat_frame = __atomic_load_n(&g_last_heartbeat_frame, __ATOMIC_ACQUIRE);
+    if (active && (uint32_t)(frame - heartbeat_frame) > 180) {
+        __atomic_store_n(&g_payload_active, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&b->menu_open, 0, __ATOMIC_RELEASE);
+        active = 0;
+    }
     if (active) {
         if (combo && !g_prev_combo) {
             __atomic_add_fetch(&b->toggle_seq, 1, __ATOMIC_RELEASE);
@@ -334,15 +341,15 @@ void script_hook(void) {
     if (g_script_frame == frame) return;
     g_script_frame = frame;
 
-    uint32_t revision = __atomic_load_n(&b->view_revision, __ATOMIC_ACQUIRE);
-    if (revision != g_last_revision) {
-        g_last_revision = revision;
-        g_last_revision_frame = frame;
+    uint32_t heartbeat = __atomic_load_n(&b->heartbeat_seq, __ATOMIC_ACQUIRE);
+    if (heartbeat != g_last_heartbeat_seq) {
+        g_last_heartbeat_seq = heartbeat;
+        __atomic_store_n(&g_last_heartbeat_frame, frame, __ATOMIC_RELEASE);
         __atomic_store_n(&g_payload_active, 1, __ATOMIC_RELEASE);
     } else if (__atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE) &&
-               (uint32_t)(frame - g_last_revision_frame) > 180) {
-        /* If the payload is unloaded or crashes, do not leave the menu open
-           or keep swallowing the player's controls indefinitely. */
+               (uint32_t)(frame - __atomic_load_n(&g_last_heartbeat_frame, __ATOMIC_ACQUIRE)) > 180) {
+        /* If the payload is unloaded or the script thread stalls, do not
+           leave the overlay visible or keep swallowing controls indefinitely. */
         __atomic_store_n(&g_payload_active, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&b->menu_open, 0, __ATOMIC_RELEASE);
         if (g_field_ready && g_last_visible)
@@ -358,7 +365,13 @@ void script_hook(void) {
         }
         return;
     }
-    if (!__atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&g_payload_active, __ATOMIC_ACQUIRE)) {
+        if (g_field_ready && g_last_visible) {
+            set_value((void *)g_movie, g_field, "visible", 2, 0);
+            g_last_visible = 0;
+        }
+        return;
+    }
 
     if ((!g_hud && (g_hud_retry_frame == 0 || (uint32_t)(frame - g_hud_retry_frame) >= 60)) ||
         (g_hud && (uint32_t)(frame - g_hud_retry_frame) >= 60)) {
