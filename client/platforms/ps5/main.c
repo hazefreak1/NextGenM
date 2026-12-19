@@ -326,8 +326,8 @@ int main(void) {
     ngm_serverlist_set_cache(ngm_menu_servers(menu), NGM_CACHE_DIR);
 
     hooks = ps5_game_install_hooks(menu);
-    printf("[NextGenM] loaded as \"%s\", game menu hooks: %s\n", cfg.name,
-           hooks == NGM_OK ? "active" : "not yet (autoconnect only)");
+    printf("[NextGenM] loaded as \"%s\", in-game menu hooks: %s\n", cfg.name,
+           hooks == NGM_OK ? "active" : "waiting for GTA VI");
 
     read_line(NGM_AUTOCONNECT_FILE, autoconnect, sizeof(autoconnect));
     if (autoconnect[0]) autoconnect_try(client, autoconnect);
