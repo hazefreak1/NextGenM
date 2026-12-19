@@ -16,6 +16,9 @@ typedef struct ngm_menu_bridge {
     uint64_t image_size;
     uint64_t trampoline;
     uint64_t original_pad;
+    uint64_t script_call_address;
+    int32_t original_script_rel;
+    uint32_t reserved_01;
 
     volatile uint32_t pad_seq;
     volatile uint32_t pad_buttons;
