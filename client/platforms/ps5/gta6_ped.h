@@ -109,6 +109,10 @@ int gta6_veh_wheels(int pid, const gta6_offsets *o, const gta6_ref *veh, float s
 /* Model key of an entity (ped or vehicle), 0 when unreadable. */
 uint64_t gta6_entity_model(int pid, uint64_t ent);
 
+/* Reset process-bound hook/native/pool caches after GTA VI exits or restarts.
+ * Does not attempt to modify a process that may already be gone. */
+void gta6_ped_process_reset(void);
+
 /* Last error text (for the payload log). */
 const char *gta6_ped_error(void);
 
