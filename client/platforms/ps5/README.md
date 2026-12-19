@@ -63,7 +63,7 @@ In `/data/nextgenm/`:
 
 ## Still missing
 
-The launcher remains the primary PS5 entry point: add/select a server there, and it starts GTA VI after joining and preparing files. The L3 + Square in-game overlay and controller keyboard are now implemented in source and included in the CI-built payload, but still need testing on a real console. A separate native **Online Mode** item inside the game's main/pause menus and on-screen notifications are not implemented; they are not required for joining through the launcher.
+The launcher remains the primary PS5 entry point: add/select a server there, and it starts GTA VI after joining and preparing files. The L3 + Square in-game overlay and controller keyboard are now implemented in source and included in the CI-built payload, but still need testing on a real console. The overlay's Chat page can send messages; incoming chat and system notifications still go to `client.log`, not an on-screen feed. A separate native **Online Mode** item inside the game's main/pause menus and on-screen notifications are not implemented; they are not required for joining through the launcher.
 
 Other work:
 
