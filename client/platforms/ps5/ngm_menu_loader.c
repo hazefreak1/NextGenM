@@ -266,7 +266,6 @@ static int install_existing(int pid, const gta6_offsets *off, const menu_symbols
         !bridge_addr || remote_read(pid, bridge_addr, &b, sizeof(b)) != 0 ||
         b.magic != NGM_MENU_BRIDGE_MAGIC || b.module_fingerprint != fingerprint ||
         !b.image_base || !b.image_size || !b.original_pad ||
-        b.trampoline != expected_trampoline_address ||
         b.trampoline != expected_trampoline_address)
         return -1;
     if (remote_read(pid, b.image_base + sym->bridge_address, &bridge_ptr, sizeof(bridge_ptr)) != 0 ||
@@ -280,7 +279,8 @@ static int install_existing(int pid, const gta6_offsets *off, const menu_symbols
         b.script_call_address + 5 + (int64_t)rel != b.trampoline ||
         b.script_call_address + 5 + (int64_t)b.original_script_rel != GAME_NATIVE_LOCK ||
         sym->pad_hook >= b.image_size || sym->script_hook >= b.image_size ||
-        sym->bridge_address >= b.image_size)
+        b.image_size < sizeof(uintptr_t) ||
+        sym->bridge_address > b.image_size - sizeof(uintptr_t))
         return -1;
     int64_t lock_rel64 = (int64_t)GAME_NATIVE_LOCK - (int64_t)(b.trampoline + sizeof(stub));
     if (lock_rel64 < INT32_MIN || lock_rel64 > INT32_MAX) return -1;
