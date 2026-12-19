@@ -110,16 +110,16 @@ static void value_init(UiValue *v, uint32_t type, uint64_t value) {
     v->extra = 0;
 }
 
-static void set_value(void *movie, uintptr_t object, const char *name, uint32_t type, uint64_t value) {
+static int set_value(void *movie, uintptr_t object, const char *name, uint32_t type, uint64_t value) {
     UiValue v;
     value_init(&v, type, value);
-    ((UiMemberFn)(uintptr_t)GAME_UI_SET_MEMBER)(movie, object, name, &v, 0, 0);
+    return ((UiMemberFn)(uintptr_t)GAME_UI_SET_MEMBER)(movie, object, name, &v, 0, 0);
 }
 
-static void set_number(void *movie, uintptr_t object, const char *name, double number) {
+static int set_number(void *movie, uintptr_t object, const char *name, double number) {
     union { double d; uint64_t u; } bits;
     bits.d = number;
-    set_value(movie, object, name, 5, bits.u);
+    return set_value(movie, object, name, 5, bits.u);
 }
 
 static void ensure_field(uintptr_t hud, uintptr_t movie) {
@@ -186,7 +186,7 @@ static void append_html(char *out, size_t cap, size_t *used, const char *s) {
 
 static char g_html[12000];
 
-static void render_view(volatile ngm_menu_bridge *b) {
+static int render_view(volatile ngm_menu_bridge *b) {
     size_t used = 0;
     g_html[0] = 0;
     append_text(g_html, sizeof(g_html), &used,
@@ -286,7 +286,7 @@ static void render_view(volatile ngm_menu_bridge *b) {
         append_html(g_html, sizeof(g_html), &used, (const char *)b->status);
         append_text(g_html, sizeof(g_html), &used, "</font>");
     }
-    set_value((void *)g_movie, g_field, "htmlText", 6, (uintptr_t)g_html);
+    return set_value((void *)g_movie, g_field, "htmlText", 6, (uintptr_t)g_html);
 }
 
 int pad_hook(int handle, uint32_t *pad) {
@@ -399,10 +399,8 @@ void script_hook(void) {
         set_value((void *)g_movie, g_field, "visible", 2, 1);
         g_last_visible = 1;
     }
-    if (revision != g_last_rendered_revision) {
-        render_view(b);
+    if (revision != g_last_rendered_revision && render_view(b))
         g_last_rendered_revision = revision;
-    }
 }
 
 /* The loader resolves these two exported symbols from this ET_DYN image. */
