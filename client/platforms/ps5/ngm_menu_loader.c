@@ -35,6 +35,8 @@ static uint32_t g_prev_buttons;
 static uint64_t g_repeat_at;
 static int g_text_active;
 static char g_text[NGM_MENU_BRIDGE_TEXT_LEN];
+static ngm_menu_bridge g_last_published;
+static int g_have_published;
 static int g_kb_row = 1;
 static int g_kb_col;
 static int g_kb_shift;
@@ -292,6 +294,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     b.original_pad = original_pad;
     b.script_call_address = call_address;
     b.original_script_rel = original_rel;
+    b.magic = NGM_MENU_BRIDGE_MAGIC;
     if (remote_write(pid, bridge_addr, &b, sizeof(b)) != 0 ||
         remote_write(pid, image + sym.bridge_address, &bridge_addr, sizeof(bridge_addr)) != 0 ||
         remote_write(pid, trampoline, stub, sizeof(stub)) != 0 ||
@@ -306,9 +309,6 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
         goto rollback;
     script_patched = 1;
 
-    b.magic = NGM_MENU_BRIDGE_MAGIC;
-    if (remote_write(pid, bridge_addr, &b, sizeof(b)) != 0)
-        goto rollback;
     if (remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0)
         goto rollback;
     slot_published = 1;
@@ -353,6 +353,8 @@ void ps5_menu_process_reset(void) {
     g_kb_shift = 0;
     g_retry_after_ms = 0;
     g_install_failed_pid = -1;
+    memset(&g_last_published, 0, sizeof(g_last_published));
+    g_have_published = 0;
 }
 
 int ps5_menu_install(int pid, const gta6_offsets *off) {
@@ -378,7 +380,9 @@ int ps5_menu_install(int pid, const gta6_offsets *off) {
         g_install_failed_pid = pid;
         return NGM_ERR_STATE;
     }
-    return menu_install_fresh(pid, off);
+    int rc = menu_install_fresh(pid, off);
+    if (rc != NGM_OK && rc != NGM_ERR_STATE) g_install_failed_pid = pid;
+    return rc;
 #else
     (void)pid; (void)off;
     return NGM_ERR_UNIMPLEMENTED;
@@ -514,16 +518,25 @@ static int publish_view(int pid, ngm_menu *menu) {
     copy_string(b.text_prompt, sizeof(b.text_prompt), view.text_prompt);
     copy_string(b.text_value, sizeof(b.text_value), g_text);
 
-    /* Keep the producer-owned counters and allocation metadata untouched. */
-    if (remote_write(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_visible),
-                     (const uint8_t *)&b + offsetof(ngm_menu_bridge, view_visible),
-                     sizeof(b) - offsetof(ngm_menu_bridge, view_visible)) != 0)
-        return -1;
-    uint32_t revision = 0;
-    if (remote_read(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_revision), &revision, sizeof(revision)) != 0)
-        return -1;
-    ++revision;
-    return remote_write(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_revision), &revision, sizeof(revision));
+    /* Publish the view first and its revision last. The script-thread reader
+       uses the revision as an acquire barrier and redraws only on change. */
+    size_t off = offsetof(ngm_menu_bridge, view_visible);
+    if (!g_have_published ||
+        memcmp((const uint8_t *)&g_last_published + off,
+               (const uint8_t *)&b + off, sizeof(b) - off) != 0) {
+        if (remote_write(pid, g_bridge_addr + off, (const uint8_t *)&b + off, sizeof(b) - off) != 0)
+            return -1;
+        uint32_t revision = 0;
+        if (remote_read(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_revision), &revision, sizeof(revision)) != 0)
+            return -1;
+        ++revision;
+        if (remote_write(pid, g_bridge_addr + offsetof(ngm_menu_bridge, view_revision), &revision, sizeof(revision)) != 0)
+            return -1;
+        g_last_published = b;
+        g_have_published = 1;
+    }
+    uint32_t open = b.view_visible;
+    return remote_write(pid, g_bridge_addr + offsetof(ngm_menu_bridge, menu_open), &open, sizeof(open));
 }
 
 void ps5_menu_poll(int pid, const gta6_offsets *off, ngm_menu *menu, uint64_t now_ms) {
