@@ -37,6 +37,7 @@ static int g_text_active;
 static char g_text[NGM_MENU_BRIDGE_TEXT_LEN];
 static ngm_menu_bridge g_last_published;
 static int g_have_published;
+_Static_assert(NGM_MENU_MAX_LINES == NGM_MENU_BRIDGE_MAX_LINES, "menu bridge line count mismatch");
 static int g_kb_row = 1;
 static int g_kb_col;
 static int g_kb_shift;
@@ -503,7 +504,7 @@ static int publish_view(int pid, ngm_menu *menu) {
     b.view_visible = view.visible != 0;
     b.count = view.count;
     if (b.count < 0) b.count = 0;
-    if (b.count > NGM_MENU_MAX_LINES) b.count = NGM_MENU_MAX_LINES;
+    if (b.count > NGM_MENU_BRIDGE_MAX_LINES) b.count = NGM_MENU_BRIDGE_MAX_LINES;
     b.selected = view.selected;
     b.wants_text = view.wants_text != 0;
     b.text_secret = view.text_secret != 0;
