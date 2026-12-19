@@ -251,6 +251,7 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
     menu_symbols sym = {0};
     uint8_t *local_image = NULL;
     uint64_t image_size = 0, image = 0, trampoline = off->ped.script_cave + 0x100, bridge_addr = 0;
+    uint64_t allocation_size;
     uint64_t player = 0, original_pad = 0, installed_pad;
     uint64_t call_address = 0, script_target;
     int32_t original_rel = 0, new_rel;
@@ -270,12 +271,14 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
         return NGM_ERR_IO;
     }
 
-    if (gta6_game_alloc(pid, off, image_size, MENU_PAGE_SIZE, &image) != 0 ||
-        gta6_game_alloc(pid, off, MENU_PAGE_SIZE, MENU_PAGE_SIZE, &bridge_addr) != 0) {
+    allocation_size = image_size + MENU_PAGE_SIZE;
+    if (allocation_size < image_size ||
+        gta6_game_alloc(pid, off, allocation_size, MENU_PAGE_SIZE, &image) != 0) {
         printf("[NextGenM] in-game menu: game heap allocation failed: %s\n", gta6_ped_error());
         free(local_image);
         return NGM_ERR_IO;
     }
+    bridge_addr = image + image_size;
     if ((image & (MENU_PAGE_SIZE - 1)) || (bridge_addr & (MENU_PAGE_SIZE - 1)) ||
         kernel_mprotect(pid, (intptr_t)image, image_size, MENU_RWX_PROT) != 0 ||
         kernel_mprotect(pid, (intptr_t)bridge_addr, MENU_PAGE_SIZE, MENU_RW_PROT) != 0) {
