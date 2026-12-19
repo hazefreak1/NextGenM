@@ -302,16 +302,16 @@ static int menu_install_fresh(int pid, const gta6_offsets *off) {
         return NGM_ERR_IO;
 
     installed_pad = image + sym.pad_hook;
-    if (remote_write(pid, GAME_PAD_CALLBACK_SLOT, &installed_pad, sizeof(installed_pad)) != 0)
-        return NGM_ERR_IO;
     pad_patched = 1;
-    if (write_code(pid, call_address + 1, &new_rel, sizeof(new_rel)) != 0)
+    if (remote_write(pid, GAME_PAD_CALLBACK_SLOT, &installed_pad, sizeof(installed_pad)) != 0)
         goto rollback;
     script_patched = 1;
+    if (write_code(pid, call_address + 1, &new_rel, sizeof(new_rel)) != 0)
+        goto rollback;
 
+    slot_published = 1;
     if (remote_write(pid, off->ped.mailbox + MENU_BRIDGE_SLOT_OFFSET, &bridge_addr, sizeof(bridge_addr)) != 0)
         goto rollback;
-    slot_published = 1;
 
     g_menu_pid = pid;
     g_bridge_addr = bridge_addr;
