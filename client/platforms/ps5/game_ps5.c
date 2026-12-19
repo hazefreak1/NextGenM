@@ -61,9 +61,10 @@ typedef struct game_state {
     float prev[3];
     uint64_t prev_ms;
     float heading;
+    uint64_t process_start_us;     /* ki_start: distinguishes a reused PID */
 } game_state;
 
-static game_state g_game = {-1, NULL, 0, 0, 0, {0, 0, 0}, 0, 0};
+static game_state g_game = {-1, NULL, 0, 0, 0, {0, 0, 0}, 0, 0, 0};
 
 static uint64_t mono_ms(void) {
     struct timespec ts;
@@ -84,6 +85,7 @@ static void find_game(void) {
     char *buf, *p;
     g_game.pid = -1;
     g_game.off = NULL;
+    g_game.process_start_us = 0;
     if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0) return;
     len = len * 4 / 3;
     buf = malloc(len);
@@ -98,6 +100,8 @@ static void find_game(void) {
                     g_game.pid = ki->ki_pid;
                     if (game_read(GTA6_OFFSETS[i].sig_addr, &v, 8) == 0 && v == GTA6_OFFSETS[i].sig_value) {
                         g_game.off = &GTA6_OFFSETS[i];
+                        g_game.process_start_us = (uint64_t)ki->ki_start.tv_sec * 1000000u +
+                                                  (uint64_t)ki->ki_start.tv_usec;
                         printf("[NextGenM] GTA VI %s found (pid %d)\n", g_game.off->version, g_game.pid);
                         free(buf);
                         return;
@@ -357,13 +361,14 @@ static void leftovers_remove(void) {
 }
 
 static void peds_process_changed(void) {
-    if (g_peds_pid == g_game.pid) return;
+    if (g_peds_pid == g_game.pid && g_peds_start_time_us == g_game.process_start_us) return;
     /* All pointers and validation results belong to the previous PID.
        A process exit/restart observed by find_game() resets these caches. */
     gta6_ped_process_reset();
     ps5_menu_process_reset();
     memset(g_peds, 0, sizeof(g_peds));
     g_peds_pid = g_game.pid;
+    g_peds_start_time_us = g_game.process_start_us;
     g_natives_ok = 0;
     g_vehicles_ok = 0;
     memset(&g_local, 0, sizeof(g_local));
